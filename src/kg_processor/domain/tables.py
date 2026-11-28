@@ -227,11 +227,29 @@ def render_chart(chart: ChartData) -> str:
         details.append(f"values: {clean_cell(chart.value_axis_title)}")
     if chart.estimated:
         details.append("values estimated from an image")
+    if _series_unnamed(chart):
+        details.append("series unnamed; labels near the chart may list them in another order")
     if details:
         head += f" ({'; '.join(details)})"
     table = chart.as_table().model_copy(update={"caption": None})
     body = render_table(table)
     return f"{head}\n{body}" if body else head
+
+
+# The names Office gives a series no one named: "Series 1", "Column2".
+_PLACEHOLDER_SERIES_RE = re.compile(r"^(series|column)\s*\d+$", re.IGNORECASE)
+
+
+def _series_unnamed(chart: ChartData) -> bool:
+    """Whether a chart plots several series and names none of them.
+
+    A slide often labels a chart's series with text boxes beside it rather
+    than a legend, and the chart keeps Office's placeholders; read top to
+    bottom, the boxes beside a stacked column name its series last first.
+    """
+
+    names = [series.name.strip() for series in chart.series]
+    return len(names) > 1 and all(not name or _PLACEHOLDER_SERIES_RE.match(name) for name in names)
 
 
 def _markdown_row(cells: list[str]) -> str:
