@@ -10,6 +10,9 @@ import { createAskTools, type AskQuestionContext, type AskToolSession } from "./
 
 export { AskModelMissingError } from "./errors";
 
+// The steps after the first that still ask for the documents to be read, before
+// the model is left to choose: a few at most, each one tool call.
+const MAX_READ_ATTEMPTS = 3;
 const ANSWER_NOW =
   "Stop searching and write your final answer now from what the tools returned. Say plainly what you could not find or check.";
 
@@ -55,19 +58,25 @@ Rules:
     // A question that runs out of steps, evidence or time still gets an answer
     // from what was found. The instruction goes last so the prompt keeps the
     // prefix the engine may already hold.
-    prepareStep: async ({ stepNumber, messages }) => {
+    prepareStep: async ({ stepNumber, steps, messages }) => {
       if (stepNumber === 0) {
         // Decided once, before any search: whether the answer must account
         // for document after document, and what the question takes for
         // granted. Such a question starts by reading the documents one by one.
         question.scope = await classifyQuestion(lastUserText(messages));
-        const note = scopeNote(question.scope);
-        if (spansDocuments(question.scope)) {
-          return {
-            toolChoice: { type: "tool", toolName: "readEachDocument" },
-            ...(note ? { messages: [...messages, { role: "user", content: note }] } : {}),
-          };
-        }
+      }
+      const note = question.scope ? scopeNote(question.scope) : null;
+      // An engine may call another tool than the one a step is limited to -
+      // Inkling's does for one question in four, and that tool still runs - so
+      // until the documents have been read, the next steps ask for it again.
+      const read = steps.some((step) => step.toolCalls.some((call) => call.toolName === "readEachDocument"));
+      if (question.scope && spansDocuments(question.scope) && !read && stepNumber <= MAX_READ_ATTEMPTS) {
+        return {
+          ...only("readEachDocument"),
+          ...(note ? { messages: [...messages, { role: "user", content: note }] } : {}),
+        };
+      }
+      if (stepNumber === 0) {
         return note ? { messages: [...messages, { role: "user", content: note }] } : undefined;
       }
       const lastStep = stepNumber >= AGENT_MAX_STEPS - 1;
@@ -79,6 +88,17 @@ Rules:
   });
 }
 
+
+/**
+ * A step that must call one tool is offered only that tool and required to
+ * call one. An engine may stream past a forced choice, as vLLM does for some
+ * models, and call a tool it was not offered, which still runs; required to
+ * call that one by name, the stream would also report the step as failed, and
+ * the answer lose what each document says.
+ */
+function only<T extends string>(toolName: T) {
+  return { toolChoice: "required" as const, activeTools: [toolName] };
+}
 
 /** The text of the last thing the user said, which is the question being answered. */
 function lastUserText(messages: readonly { role: string; content: unknown }[]): string {
