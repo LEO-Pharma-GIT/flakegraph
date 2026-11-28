@@ -1,3 +1,4 @@
+import { simulateStreamingMiddleware, wrapLanguageModel } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it, vi } from "vitest";
 import type { AskModel } from "./model";
@@ -47,7 +48,21 @@ function scriptedModel(): AskModel {
     },
   });
   return {
-    languageModel,
+    // The reader streams its calls - a model that thinks for minutes before it
+    // writes would otherwise send nothing, and fetch gives up on a silent
+    // response - and each is answered whole, as scripted.
+    languageModel: wrapLanguageModel({
+      model: languageModel,
+      middleware: [
+        {
+          specificationVersion: "v4",
+          wrapGenerate: async () => {
+            throw new Error("a reading is streamed");
+          },
+        },
+        simulateStreamingMiddleware(),
+      ],
+    }),
     provider: "openai",
     modelId: "llm-interactive",
     billed: false,

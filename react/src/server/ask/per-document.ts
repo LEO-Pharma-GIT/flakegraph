@@ -1,4 +1,4 @@
-import { generateText, Output } from "ai";
+import { Output, streamText } from "ai";
 import { z } from "zod";
 import { errorMessage } from "./errors";
 import { FairGate } from "./gate";
@@ -252,8 +252,12 @@ async function readOne(
     return { ...base, relevant: false, answer: "", facts: [] };
   }
   const timeout = AbortSignal.timeout(PER_DOCUMENT_CALL_TIMEOUT_MS);
+  // Streamed although the reading is used whole: a model that thinks before
+  // it writes sends nothing meanwhile, and fetch gives up on a response that
+  // is silent for 300 seconds. A failed stream keeps its own error as reason.
+  let failed: unknown;
   try {
-    const result = await generateText({
+    const result = streamText({
       model: model.languageModel,
       output: Output.object({ schema: FindingSchema }),
       ...model.structuredOptions,
@@ -268,8 +272,13 @@ async function readOne(
       ]
         .filter(Boolean)
         .join("\n\n"),
+      onError: ({ error }) => {
+        failed ??= error;
+      },
     });
-    const output = result.output;
+    const output = await Promise.resolve(result.output).catch((error: unknown) => {
+      throw failed ?? error;
+    });
     if (!output) {
       return { ...base, relevant: false, answer: "", facts: [], failure: "the model returned nothing" };
     }
