@@ -79,6 +79,9 @@ class ChartSeries(BaseModel):
     # Scatter and bubble series plot against numbers of their own.
     x_values: list[float | None] | None = None
     number_format: str | None = None
+    # What each point is, where the chart labels its points from cells: a
+    # scatter of attributes names each one only there.
+    point_labels: list[str] = Field(default_factory=list)
 
 
 class ChartData(BaseModel):
@@ -129,14 +132,22 @@ class ChartData(BaseModel):
 
         x_label = self.category_axis_title or "X"
         y_label = self.value_axis_title or "Y"
-        rows = [["Series", x_label, y_label]]
+        labelled = any(series.point_labels for series in self.series)
+        rows = [["Series", *(["Point"] if labelled else []), x_label, y_label]]
         for index, series in enumerate(self.series):
             name = series.name or f"Series {index + 1}"
             xs = series.x_values or []
+            labels = series.point_labels
             for point, value in enumerate(series.values):
                 x_value = xs[point] if point < len(xs) else None
+                label = [labels[point] if point < len(labels) else ""] if labelled else []
                 rows.append(
-                    [name, format_value(x_value, None), format_value(value, series.number_format)]
+                    [
+                        name,
+                        *label,
+                        format_value(x_value, None),
+                        format_value(value, series.number_format),
+                    ]
                 )
         return TableData(caption=self.title, header_rows=1, rows=rows, source=self._table_source())
 

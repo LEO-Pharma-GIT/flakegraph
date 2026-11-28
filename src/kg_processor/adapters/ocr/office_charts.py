@@ -155,9 +155,31 @@ def _read_series(node: Element, *, xy: bool, epoch: date) -> tuple[ChartSeries, 
         category_node = _child(node, "cat")
         labels = _labels(category_node, epoch) if category_node is not None else None
     return (
-        ChartSeries(name=name, values=values, x_values=x_values, number_format=number_format),
+        ChartSeries(
+            name=name,
+            values=values,
+            x_values=x_values,
+            number_format=number_format,
+            point_labels=_point_labels(node) if xy else [],
+        ),
         labels,
     )
+
+
+def _point_labels(node: Element) -> list[str]:
+    """The labels a series shows on its points from cells, if it has any.
+
+    Office 2013 and later label points from a cell range (data labels'
+    "value from cells") and cache that range's text in the series' extension
+    list, as ``c15:datalabelsRange``; an older reader skips it, so the
+    points of a scatter that names its attributes this way stay unnamed.
+    """
+
+    for child in node.iter():
+        if _local_name(child.tag) == "datalabelsRange":
+            labels = _point_texts(_child(child, "dlblRangeCache"))
+            return labels if any(labels) else []
+    return []
 
 
 def _series_name(tx: Element | None) -> str:

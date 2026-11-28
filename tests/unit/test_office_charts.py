@@ -176,6 +176,31 @@ def test_a_scatter_chart_plots_y_against_numeric_x() -> None:
     assert "| Trial | 4 | 35 |" in render_chart(chart)
 
 
+def test_a_scatter_names_its_points_with_the_labels_it_takes_from_cells() -> None:
+    labels = "".join(
+        f'<c:pt idx="{index}"><c:v>{text}</c:v></c:pt>'
+        for index, text in enumerate(["Is easy to reach", "Answers quickly"])
+    )
+    plot = (
+        "<c:scatterChart>"
+        f"<c:ser><c:tx><c:v>Drivers</c:v></c:tx><c:xVal>{num_cache(0.41, 0.29)}</c:xVal>"
+        f"<c:yVal>{num_cache(0.36, 0.31)}</c:yVal>"
+        '<c:extLst><c:ext uri="{02D57815-91ED-43cb-92C2-25804820EDAC}" '
+        'xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart">'
+        "<c15:datalabelsRange><c15:f>Sheet1!$D$2:$D$3</c15:f><c15:dlblRangeCache>"
+        f'<c:ptCount val="2"/>{labels}</c15:dlblRangeCache></c15:datalabelsRange>'
+        "</c:ext></c:extLst></c:ser>"
+        "</c:scatterChart>"
+    )
+
+    chart = read_chart(chart_space(plot))
+
+    assert chart.series[0].point_labels == ["Is easy to reach", "Answers quickly"]
+    rendered = render_chart(chart)
+    assert "| Series | Point | X | Y |" in rendered
+    assert "| Drivers | Answers quickly | 0.29 | 0.31 |" in rendered
+
+
 def test_a_combo_chart_keeps_every_series_and_names_each_plot_kind() -> None:
     plot = (
         '<c:barChart><c:barDir val="col"/>'
