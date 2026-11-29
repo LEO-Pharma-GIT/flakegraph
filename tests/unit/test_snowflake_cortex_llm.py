@@ -64,7 +64,8 @@ def test_snowflake_cortex_sends_a_structured_completion_to_the_rest_endpoint() -
         {"role": "user", "content": "Extract grounded entities.\n\nDocument text"}
     ]
     assert body["temperature"] == 0.0
-    assert body["max_tokens"] == 4096
+    # The request's budget and room to think, at what Cortex allows.
+    assert body["max_tokens"] == 8192
     assert body["stream"] is True
     assert body["response_format"]["type"] == "json"
     schema = body["response_format"]["schema"]

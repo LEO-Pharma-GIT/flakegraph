@@ -7,6 +7,7 @@ import pytest
 from http_fakes import ScriptedClient
 
 from kg_processor.adapters.llm.ollama import OllamaLlmProvider
+from kg_processor.adapters.llm.openai_common import THINKING_MAX_OUTPUT_TOKENS
 from kg_processor.ports.llm import StructuredCompletionRequest
 
 
@@ -50,7 +51,7 @@ def test_ollama_uses_native_schema_and_disables_thinking(
     assert payload["format"] == schema
     assert payload["options"] == {
         "temperature": 0.0,
-        "num_predict": 128,
+        "num_predict": min(128 + THINKING_MAX_OUTPUT_TOKENS, 8192),
         "num_ctx": 32768,
     }
     assert result.payload == {"ok": True}
