@@ -22,6 +22,7 @@ from kg_processor.serving.balancer import (
     _Memory,
     lane_for,
     ocr_lanes,
+    open_lanes,
     plan,
     role_for,
     standby_names,
@@ -39,14 +40,18 @@ def _engine(
     ready: bool = True,
     reachable: bool = True,
     role: str = ROLE_BATCH,
+    lane: str = "",
+    waiting: int = 0,
 ) -> EngineState:
     return EngineState(
         name=name,
         address=f"10.0.0.{name[-1]}",
         ready=ready,
         role=role,
+        lane=lane,
         interactive_in_flight=interactive,
         batch_in_flight=batch,
+        batch_waiting=waiting,
         batch_cap=cap,
         cap_expires_in_seconds=cap_expires_in,
         neighbours=neighbours,
@@ -410,6 +415,49 @@ def test_serving_engines_can_be_left_to_batch_when_throughput_wins() -> None:
     assert BalancerConfig.from_env({"FLAKEGRAPH_BALANCER_SERVING_LANE": "batch"}).serving_lane == (
         "batch"
     )
+
+
+def test_people_get_every_machine_while_there_is_no_batch_work() -> None:
+    """A machine kept for batch work that does not exist would serve nobody."""
+
+    config, memory = _config(cooldown_seconds=600), _Memory()
+    engines = [_engine("vllm-0", interactive=3), _engine("vllm-1")]
+    lanes = {"vllm-0": LANE_PEOPLE, "vllm-1": LANE_BATCH}
+    everyone = {"vllm-0": LANE_PEOPLE, "vllm-1": LANE_PEOPLE}
+    plan(engines, config, memory, now=0.0)
+    assert open_lanes(engines, lanes, config, memory, now=0.0) == everyone
+
+    # Batch comes in waves: a lull shorter than the cooldown gives nothing away.
+    plan([engines[0], _engine("vllm-1", batch=1)], config, memory, now=10.0)
+    assert open_lanes(engines, lanes, config, memory, now=600.0) == lanes
+    assert open_lanes(engines, lanes, config, memory, now=610.0) == everyone
+
+    # Nobody here, or batch sharing the people's engines: nothing to open.
+    idle = {"vllm-0": LANE_BATCH, "vllm-1": LANE_BATCH}
+    assert open_lanes(engines, idle, config, _Memory(), now=0.0) == idle
+    shared = _config(serving_lane="batch")
+    assert open_lanes(engines, lanes, shared, _Memory(), now=0.0) == lanes
+
+
+def test_batch_work_gets_a_machine_back_when_people_are_on_all_of_them() -> None:
+    config, memory = _config(), _Memory()
+    lanes = dict.fromkeys(("vllm-0", "vllm-1", "vllm-2"), LANE_PEOPLE)
+    engines = [
+        _engine("vllm-0", interactive=3, waiting=2),
+        _engine("vllm-1", interactive=1),
+        _engine("vllm-2", interactive=2),
+    ]
+    plan(engines, config, memory, now=0.0)
+    given = open_lanes(engines, lanes, config, memory, now=0.0)
+    assert given == {**lanes, "vllm-1": LANE_BATCH}
+
+    # It stays the one, rather than another being given each pass.
+    engines = [
+        _engine("vllm-0", interactive=1),
+        _engine("vllm-1", interactive=2, lane=LANE_BATCH),
+        _engine("vllm-2", interactive=1),
+    ]
+    assert open_lanes(engines, lanes, config, memory, now=5.0) == given
 
 
 def test_the_standby_is_reserved_on_the_quietest_node() -> None:

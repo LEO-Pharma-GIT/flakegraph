@@ -495,8 +495,10 @@ interactive request, because agentic sessions are bursty and an engine handed
 back to batch between turns would cancel that batch again on the next one. If
 people are sharing machines for longer than `growAfterSeconds`, an extra one
 is kept ready, up to `maxReserved`; after `decayAfterSeconds` of no sharing it
-is given back. At least one machine always stays with batch work, whatever the
-demand.
+is given back. While there is batch work, at least one machine always stays with
+it, whatever the demand. While there is none, and has been none for
+`cooldownSeconds`, the people lane takes every machine: one kept for work that is
+not there would serve nobody.
 
 Nothing restarts: reserving a machine sets its sidecar's batch admission,
 which takes effect at once. Every cap carries a time to live in the sidecar, so a balancer
