@@ -1190,6 +1190,13 @@ embeddingServing:
     # Must match config.embedding.model: the application image carries this
     # checkpoint for the local path, and the server is seeded from it.
     name: Qwen/Qwen3-Embedding-0.6B
+  # The vLLM build this server and the poolingServers run. An empty repository
+  # takes modelServing.image; name one to move the engines to another build
+  # without restarting these.
+  image:
+    repository: ""
+    tag: ""
+    digest: ""
   # The gateway model the pipeline embeds with: empty for this server's, or
   # the name of a poolingServers entry in embedding mode. It is part of the
   # configuration digest, so changing it strands queued and running runs, and

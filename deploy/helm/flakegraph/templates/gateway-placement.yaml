@@ -331,7 +331,9 @@ spec:
       labels:
         {{- include "flakegraph.selectorLabels" (dict "root" . "component" "inference-router") | nindent 8 }}
       annotations:
-        checksum/inference-router: {{ $placement | toJson | sha256sum }}
+        # The picker reads its configuration once, at start: everything it is
+        # rendered from, the served model's name included, has to restart it.
+        checksum/inference-router: {{ dict "placement" $placement "model" .Values.modelServing.model "service" .Values.modelServing.service "kvEvents" .Values.modelServing.kvEvents | toJson | sha256sum }}
     spec:
       {{- if .Values.scheduling.priorityClasses.enabled }}
       priorityClassName: {{ include "flakegraph.servingPriorityClassName" . }}

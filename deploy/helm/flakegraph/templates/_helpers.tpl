@@ -109,6 +109,11 @@ x-flakegraph-lane
 {{- printf "%s-embedding" (include "flakegraph.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{/* The vLLM build embedding and pooling servers run: their own, or the engines'. */}}
+{{- define "flakegraph.poolingImage" -}}
+{{- include "flakegraph.componentImage" (ternary .Values.embeddingServing.image .Values.modelServing.image (ne .Values.embeddingServing.image.repository "")) -}}
+{{- end -}}
+
 {{/* A further pooling server's in-cluster name: (dict "root" $ "server" $server). */}}
 {{- define "flakegraph.poolingServerName" -}}
 {{- printf "%s-%s" (include "flakegraph.fullname" .root) .server.name | trunc 63 | trimSuffix "-" -}}

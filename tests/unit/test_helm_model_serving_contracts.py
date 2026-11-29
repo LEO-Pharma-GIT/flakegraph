@@ -365,6 +365,19 @@ def test_the_picker_can_tokenize_prompts_on_every_engine() -> None:
     assert "--enable-scale-out" not in engine["args"]
 
 
+def test_a_change_to_the_pickers_configuration_restarts_it() -> None:
+    """A picker left on the old model's name tokenizes nothing and routes blind."""
+
+    def checksum(*settings: str) -> str:
+        router = _one(_render((*_SERVING, *settings)), "Deployment", _ROUTER)
+        annotations = router["spec"]["template"]["metadata"]["annotations"]
+        return str(annotations["checksum/inference-router"])
+
+    assert checksum() != checksum("modelServing.model.name=example/another-model")
+    assert checksum() != checksum("modelServing.kvEvents.blockSizeTokens=64")
+    assert checksum() == checksum("modelServing.replicas=5")
+
+
 def test_prefix_checkpoints_stay_off_until_a_hybrid_model_asks() -> None:
     default = _container(_pod(_one(_render(_SERVING), "StatefulSet", _VLLM)), "vllm")["args"]
     assert "--prefix-cache-retention-interval" not in default
@@ -2460,6 +2473,27 @@ def test_pooling_servers_are_named_in_the_gateway_by_mode(tmp_path: Path) -> Non
     before = _one(_render(_SERVING), "StatefulSet", _VLLM)["spec"]["template"]
     after = _one(rendered, "StatefulSet", _VLLM)["spec"]["template"]
     assert before == after
+
+
+def test_pooling_servers_keep_their_own_build_when_the_engines_move(tmp_path: Path) -> None:
+    """Moving the engines to another vLLM build must not restart the servers beside them."""
+
+    digest = "sha256:" + "b" * 64
+    values = _pooling_values(tmp_path)
+    engines = ("modelServing.image.digest=" + digest,)
+    own = ("embeddingServing.enabled=true", "embeddingServing.image.repository=example/vllm")
+
+    def images(*extra: str) -> list[str]:
+        rendered = _render(
+            (*_SERVING, *engines, "embeddingServing.enabled=true", *extra), values=(values,)
+        )
+        names = [f"{_FULLNAME}-embedding", f"{_FULLNAME}-embedder-large", f"{_FULLNAME}-reranker"]
+        return [
+            _container(_pod(_one(rendered, "Deployment", name)), "vllm")["image"] for name in names
+        ]
+
+    assert all(image.endswith(digest) for image in images())
+    assert set(images(*own, "embeddingServing.image.tag=v1")) == {"example/vllm:v1"}
 
 
 def test_the_pipeline_can_embed_with_a_pooling_server(tmp_path: Path) -> None:
