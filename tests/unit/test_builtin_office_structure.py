@@ -329,6 +329,159 @@ def test_what_stands_on_a_slide_panel_is_read_with_it(tmp_path: Path) -> None:
     assert parse(cells).pages[0].markdown == expected
 
 
+def arrow(shape: str, x: int, y: int, attrs: str = "") -> str:
+    return (
+        "<p:sp><p:nvSpPr><p:cNvPr id='8' name='arrow'/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>"
+        f"<a:xfrm {attrs}><a:off x='{x}' y='{y}'/><a:ext cx='1000' cy='1000'/></a:xfrm>"
+        f"<a:prstGeom prst='{shape}'/></p:spPr></p:sp>"
+    )
+
+
+def picture(relationship: str, x: int, y: int) -> str:
+    return (
+        "<p:pic><p:nvPicPr><p:cNvPr id='7' name='p'/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>"
+        f"<p:blipFill><a:blip r:embed='{relationship}'/></p:blipFill><p:spPr><a:xfrm>"
+        f"<a:off x='{x}' y='{y}'/><a:ext cx='1000' cy='1000'/></a:xfrm></p:spPr></p:pic>"
+    )
+
+
+def test_pictures_and_arrows_laid_over_a_slide_table_are_read_in_its_cells(tmp_path: Path) -> None:
+    def cell(text: str) -> str:
+        return f"<a:tc><a:txBody>{para(text) if text else '<a:p/>'}</a:txBody></a:tc>"
+
+    def row(*texts: str) -> str:
+        return '<a:tr h="200000">' + "".join(cell(text) for text in texts) + "</a:tr>"
+
+    columns = "".join(f'<a:gridCol w="{width}"/>' for width in (400000, 400000, 100000, 400000))
+    frame = (
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id='4' name='t'/><p:cNvGraphicFramePr/>"
+        "<p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x='0' y='0'/>"
+        "<a:ext cx='1300000' cy='600000'/></p:xfrm><a:graphic>"
+        f"<a:graphicData uri='{A}/table'><a:tbl><a:tblGrid>{columns}</a:tblGrid>"
+        + row("", "", "", "")
+        + row("Yield", "10%", "", "12%")
+        + row("Rain", "low", "", "7%")
+        + "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    )
+    group = (
+        "<p:grpSp><p:nvGrpSpPr><p:cNvPr id='9' name='g'/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"
+        "<p:grpSpPr/>" + picture("rId1", 500000, 50000) + "</p:grpSp>"
+    )
+    # A name grouped with its icon, overhanging the cell a little: the name is the heading.
+    box = "x='880000' y='100000'/><a:{}xt cx='400000' cy='120000'/>"
+    named = group.replace("id='9'", "id='10'").replace(
+        "<p:grpSpPr/>",
+        "<p:grpSpPr><a:xfrm><a:off "
+        + box.format("e")
+        + "<a:chOff "
+        + box.format("chE")
+        + "</a:xfrm></p:grpSpPr>"
+        + sp(para("South"), x=1000000, y=110000),
+    )
+    laid_over = (
+        group
+        + named
+        + arrow("upArrow", 840000, 250000)  # beside its value
+        + arrow("downArrow", 1100000, 250000, "rot='10800000'")  # turned: it points up
+        + arrow("upArrow", 500000, 450000)  # on words, not a value
+    )
+    path = tmp_path / "laid.pptx"
+    write_pptx(
+        path,
+        [(frame + laid_over, [("rId1", "image", "../media/flag.png")])],
+        {"ppt/media/flag.png": png_bytes()},
+    )
+
+    document = parse(path)
+    block = next(block for block in document.pages[0].blocks if block.kind == "table")
+    assert TableData.model_validate(block.metadata["table"]).rows == [
+        ["", "(picture 1)", "", "South"],
+        ["Yield", "10%", "▲", "12% ▲"],
+        ["Rain", "low", "", "7%"],
+    ]
+    assert [asset.metadata.get("heading") for asset in document.assets] == ["picture 1", None]
+    assert_exact_offsets(document.pages[0])
+
+
+def test_labels_set_in_a_band_above_a_slide_table_head_its_columns(tmp_path: Path) -> None:
+    def row(*texts: str) -> str:
+        cells = "".join(f"<a:tc><a:txBody>{para(text)}</a:txBody></a:tc>" for text in texts)
+        return f'<a:tr h="200000">{cells}</a:tr>'
+
+    columns = "".join(f'<a:gridCol w="{width}"/>' for width in (400000, 300000, 300000))
+    frame = (
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id='4' name='t'/><p:cNvGraphicFramePr/>"
+        "<p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x='0' y='500000'/>"
+        "<a:ext cx='1000000' cy='400000'/></p:xfrm><a:graphic>"
+        f"<a:graphicData uri='{A}/table'><a:tbl><a:tblPr firstRow='1'/>"
+        f"<a:tblGrid>{columns}</a:tblGrid>"
+        + row("Buyers", "12", "9")
+        + row("Sellers", "4", "6")
+        + "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    )
+    # A flag over each value column, a little above the table; a title higher up stays text.
+    above = (
+        picture("rId1", 500000, 400000)
+        + picture("rId2", 800000, 400000)
+        + sp(para("Who we spoke to"), x=0, y=0)
+    )
+    path = tmp_path / "band.pptx"
+    write_pptx(
+        path,
+        [
+            (
+                frame + above,
+                [("rId1", "image", "../media/a.png"), ("rId2", "image", "../media/b.png")],
+            )
+        ],
+        {"ppt/media/a.png": png_bytes(), "ppt/media/b.png": png_bytes(4, 3)},
+    )
+
+    document = parse(path)
+    block = next(block for block in document.pages[0].blocks if block.kind == "table")
+    table = TableData.model_validate(block.metadata["table"])
+    assert table.rows == [
+        ["", "(picture 1)", "(picture 2)"],
+        ["Buyers", "12", "9"],
+        ["Sellers", "4", "6"],
+    ]
+    assert table.header_rows == 1
+    assert [asset.metadata.get("heading") for asset in document.assets] == [
+        "picture 1",
+        "picture 2",
+    ]
+    assert "Who we spoke to" in document.pages[0].markdown
+
+
+def test_a_number_set_by_a_label_on_a_chart_is_read_with_it(tmp_path: Path) -> None:
+    def label(text: str, x: int, y: int) -> str:
+        box = sp(para(text), x=x, y=y)
+        return box.replace('cx="1000" cy="1000"', 'cx="200000" cy="150000"')
+
+    frame = (
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id='5' name='c'/><p:cNvGraphicFramePr/>"
+        "<p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x='0' y='0'/>"
+        "<a:ext cx='2000000' cy='2000000'/></p:xfrm><a:graphic>"
+        f"<a:graphicData uri='{C}'><c:chart r:id='rId1'/></a:graphicData></a:graphic>"
+        "</p:graphicFrame>"
+    )
+    labels = (
+        label("Dry", 300000, 800000)
+        + label("North 62%", 300000, 1000000)
+        + label("Wet", 1500000, 1010000)
+        + label("Plot Q2", 1500000, 1200000)
+    )
+    path = tmp_path / "chart.pptx"
+    write_pptx(
+        path,
+        [(frame + labels, [("rId1", "chart", "../charts/chart1.xml")])],
+        {"ppt/charts/chart1.xml": CHART_XML},
+    )
+
+    lines = parse(path).pages[0].markdown.splitlines()
+    assert lines[-3:] == ["Dry North 62%", "Wet", "Plot Q2"]
+
+
 def test_a_slide_hidden_from_the_show_says_so(tmp_path: Path) -> None:
     path = tmp_path / "hidden.pptx"
     title = sp(para("Draft totals"), x=0, y=0, ph='<p:ph type="title"/>')

@@ -88,9 +88,14 @@ _PROVIDER_OCR_CACHE_FIELDS = {
 #   builtin_text 4: raised numbers in Office text are set off from what they
 #     follow; what stands on a slide's shape is read with it; a hidden slide
 #     says so.
+#   builtin_text 5: a picture heading a table's column or row, an arrow beside
+#     a table's value and a number above or below a chart's label are read there.
+#   builtin_text 6: a label grouped with its icon, or overhanging its cell, is
+#     the cell's text; what a picture heading a table stands for is too.
+#   builtin_text 7: labels set in a band above a slide table head its columns.
 #   MinerU 2: HTML table blocks rendered as markdown tables with structure.
 OCR_PARSER_REVISIONS: dict[str, int] = {
-    "builtin_text": 4,
+    "builtin_text": 7,
     "mineru_internal": 2,
     "mineru_api": 2,
 }

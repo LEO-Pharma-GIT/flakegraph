@@ -22,6 +22,7 @@ import base64
 import io
 import json
 import logging
+import re
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -50,6 +51,7 @@ from kg_processor.ports.llm import (
 logger = logging.getLogger(__name__)
 
 FIGURE_READING_TASK = "figure_reading"
+HEADING_PICTURE_TASK = "heading_picture"
 FigureKind = Literal[
     "chart", "table", "diagram", "photo", "screenshot", "text", "decoration", "other"
 ]
@@ -194,7 +196,8 @@ def figure_candidates(
     small to hold content or too large to send, when it appears on so many
     pages that it is the document's template, or when the same bytes were
     already chosen. What remains past the per-document limit is counted, not
-    read.
+    read. A picture that heads a table's column or row is read however small,
+    and wherever it stands again, since it says what the values are of.
     """
 
     images = [asset for asset in document.assets if asset.kind == "image"]
@@ -213,7 +216,8 @@ def figure_candidates(
         if reason is not None:
             skipped[reason] += 1
             continue
-        seen.add(_digest(asset))
+        if not _heading(asset):
+            seen.add(_digest(asset))
         chosen.append(asset)
     return chosen, skipped
 
@@ -229,6 +233,10 @@ def _skip_reason(
     size = _int(metadata.get("size_bytes"))
     width, height = _int(metadata.get("width_px")), _int(metadata.get("height_px"))
     digest = _digest(asset)
+    if _heading(asset):
+        if media_type not in READABLE_MEDIA_TYPES:
+            return "unreadable_format"
+        return "too_large" if size is not None and size > policy.max_bytes else None
     checks: tuple[tuple[bool, SkipReason], ...] = (
         (media_type not in READABLE_MEDIA_TYPES, "unreadable_format"),
         (size is not None and size < policy.min_bytes, "too_small"),
@@ -272,8 +280,9 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
     """Read a document's pictures and write what they show onto their pages.
 
     Each picture's reading is appended to the end of its page, so the offsets
-    of everything the parser wrote stay where they were. A picture that cannot
-    be loaded or read is counted and left out; it never fails the document.
+    of everything the parser wrote stay where they were; what a picture heading
+    a table stands for is written into its cell. A picture that cannot be loaded
+    or read is counted and left out; it never fails the document.
     """
 
     candidates, skipped = figure_candidates(document, policy)
@@ -286,6 +295,9 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
 
     def read_one(_index: int, asset: ParsedAsset) -> tuple[FigureReading | None, str]:
         digest = _digest(asset)
+        if digest and _heading(asset):
+            # What a picture stands for as a heading is asked apart from what it shows.
+            digest = f"{digest}:{get_prompt_template(HEADING_PICTURE_TASK).checksum}"
         cached = cached_reading(digest) if cached_reading is not None and digest else None
         if cached is not None:
             try:
@@ -329,7 +341,7 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
         if reading is None:
             continue
         report.kinds[reading.kind] += 1
-        if reading.kind == "decoration":
+        if reading.kind == "decoration" and not _heading(asset):
             continue
         by_page.setdefault(asset.page_number or 0, []).append((asset, reading))
     pages = [
@@ -354,10 +366,21 @@ def _with_readings(
 
     if not readings:
         return page
+    page = _with_headings(
+        page,
+        {
+            f"({name})": shown
+            for asset, reading in readings
+            if (name := _heading(asset))
+            and (shown := clean_cell(reading.description or reading.text))
+        },
+    )
     markdown = page.markdown
     raw_text = page.raw_text
     blocks = list(page.blocks)
     for asset, reading in readings:
+        if _heading(asset):
+            continue
         for kind, text, metadata in _reading_parts(reading):
             separator = "\n\n" if markdown.strip() else ""
             start = len(markdown) + len(separator)
@@ -379,6 +402,44 @@ def _with_readings(
                 )
             )
     return page.model_copy(update={"markdown": markdown, "raw_text": raw_text, "blocks": blocks})
+
+
+def _with_headings(page: ParsedPage, shown: Mapping[str, str]) -> ParsedPage:
+    """Write what the pictures heading a page's tables stand for into their cells."""
+
+    if not shown:
+        return page
+    marks = re.compile("|".join(re.escape(mark) for mark in shown))
+
+    def named(value: Any) -> Any:
+        if isinstance(value, str):
+            return marks.sub(lambda match: shown[match.group()], value)
+        if isinstance(value, list):
+            return [named(item) for item in value]
+        if isinstance(value, dict):
+            return {key: named(item) for key, item in value.items()}
+        return value
+
+    # A block after a name moves by what the name is longer or shorter than its mark.
+    moves = [
+        (match.end(), len(shown[match.group()]) - len(match.group()))
+        for match in marks.finditer(page.markdown)
+    ]
+
+    def moved(block: LayoutBlock) -> LayoutBlock:
+        metadata = named(block.metadata)
+        for key in ("start_offset", "end_offset"):
+            if isinstance(offset := metadata.get(key), int):
+                metadata[key] = offset + sum(by for end, by in moves if end <= offset)
+        return block.model_copy(update={"text": named(block.text), "metadata": metadata})
+
+    return page.model_copy(
+        update={
+            "markdown": named(page.markdown),
+            "raw_text": named(page.raw_text),
+            "blocks": [moved(block) for block in page.blocks],
+        }
+    )
 
 
 def _reading_parts(reading: FigureReading) -> list[tuple[str, str, dict[str, Any]]]:
@@ -433,7 +494,8 @@ def _reading_request(
     image: ImageInput,
     policy: FigurePolicy,
 ) -> StructuredCompletionRequest:
-    template = get_prompt_template(FIGURE_READING_TASK)
+    task = HEADING_PICTURE_TASK if _heading(asset) else FIGURE_READING_TASK
+    template = get_prompt_template(task)
     page = next((item for item in document.pages if item.page_number == asset.page_number), None)
     context = {
         "document": document.source_uri.rsplit("/", 1)[-1],
@@ -442,7 +504,7 @@ def _reading_request(
         "page_text": (page.markdown[:_MAX_PAGE_CONTEXT_CHARACTERS] if page is not None else ""),
     }
     return StructuredCompletionRequest(
-        task_name=FIGURE_READING_TASK,
+        task_name=task,
         model=policy.model,
         system=template.text,
         user=json.dumps({"page_context": context}, ensure_ascii=False),
@@ -558,6 +620,12 @@ def _prepared_image(payload: bytes, max_side_px: int) -> ImageInput:
     return ImageInput(
         media_type=media_type, data_base64=base64.b64encode(buffer.getvalue()).decode("ascii")
     )
+
+
+def _heading(asset: ParsedAsset) -> str:
+    """What a picture that heads a table's column or row is called there, else empty."""
+
+    return str(asset.metadata.get("heading") or "")
 
 
 def _digest(asset: ParsedAsset) -> str:
