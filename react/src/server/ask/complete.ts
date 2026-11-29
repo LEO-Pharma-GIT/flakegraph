@@ -1,5 +1,6 @@
 import "server-only";
 
+import { answerCheckEnabled, checkAnswer, evidenceFromOutput, readOneByOne } from "./answer-check";
 import { ASK_STREAM_TIMEOUT_MS } from "./constants";
 import { createAskAgent } from "./agent";
 import { answerFromGrounding, groundingFromGenerateSteps } from "./grounding";
@@ -73,14 +74,24 @@ export async function completeAsk(args: {
   // As the streamed answer does: every document read one by one that bears on
   // the question follows the answer with what it says.
   const studies = new Map<string, StudyFinding>();
+  const evidence: string[] = [];
+  let read = false;
   for (const step of steps) {
     for (const toolResult of step.toolResults) {
       for (const study of studyFindingsFromOutput(toolResult.output)) {
         studies.set(study.documentId, study);
       }
+      const found = evidenceFromOutput(toolResult.output);
+      if (found) evidence.push(found);
+      read ||= readOneByOne(toolResult.output);
     }
   }
-  const written = (await result.text).trim();
+  let written = (await result.text).trim();
+  if (written && read && answerCheckEnabled()) {
+    const checked = await checkAnswer({ question: args.question, answer: written, evidence, signal: args.abortSignal });
+    args.onToolEvent?.({ name: "checkAnswer", state: "done", output: { revised: checked !== written } });
+    written = checked.trim();
+  }
   const appendix = written ? renderStudies([...studies.values()]) : "";
   const summary = (appendix ? `${written}\n\n${appendix}` : written) || "No answer was generated from this graph.";
   return answerFromGrounding({

@@ -259,6 +259,30 @@ function mergeShortNames(groups: Map<string, { value: string; documents: Catalog
   }
 }
 
+const ROLE_WORDS: Partial<Record<OrganizationRole, string>> = { author: "prepared by", commissioner: "made for" };
+
+/**
+ * The documents whose records say they were prepared by, or made for, an
+ * organization a question names, for a reading of documents one by one. A
+ * reader can take the organization asked about for one its document does
+ * name - an agency's initials, a parent company - and the answer then counts
+ * it; the records count only what each document states, and a document they
+ * miss is counted from its own words. Null when the question names no such
+ * organization or no record matches.
+ */
+export function recordedRole(dataset: GraphDataset, filter: { organizations: readonly string[]; role: OrganizationRole | null }): string | null {
+  const words = filter.role ? ROLE_WORDS[filter.role] : undefined;
+  if (!words || !filter.organizations.length) return null;
+  const { matches } = queryCatalogue(dataset, { organizations: filter.organizations, role: filter.role! });
+  if (!matches.length) return null;
+  const named = filter.organizations.join(" or ");
+  return [
+    `By their records, ${matches.length} document${matches.length === 1 ? " is" : "s are"} ${words} ${named}:`,
+    ...matches.map((match, index) => `${index + 1}. ${match.card.name}${match.card.folder ? ` [folder ${match.card.folder}]` : ""}`),
+    `Count another document as ${words} ${named} only where a quote from it says so; a reading that says so without such a quote is not enough.`,
+  ].join("\n");
+}
+
 /** A catalogue query's result as the agent reads it: the counts first, then each document's record. */
 export function renderCatalogueQuery(result: CatalogueQueryResult, groupBy?: CatalogueGroup): string {
   const folders = new Set(result.matches.map((match) => match.card.folder ?? match.card.documentId));
@@ -267,17 +291,20 @@ export function renderCatalogueQuery(result: CatalogueQueryResult, groupBy?: Cat
       (result.withoutRecord ? ` ${result.withoutRecord} documents have no record and match only by text.` : ""),
   ];
   if (result.groups && groupBy) {
-    lines.push("", `By ${groupBy}:`);
+    lines.push(
+      "",
+      `By ${groupBy} - counted from the documents' records, which can miss what a document states: where a reading of a document names one its record lacks, count it too.`,
+    );
     for (const group of result.groups) {
       lines.push(`- ${group.value}: ${group.documents.length} (${group.documents.map((match) => match.card.name).join("; ")})`);
     }
   }
   lines.push("", "Documents:");
-  for (const match of result.matches.slice(0, CATALOGUE_MAX_CARDS)) {
+  result.matches.slice(0, CATALOGUE_MAX_CARDS).forEach((match, index) => {
     const fields = match.record ? renderRecord(match.record) : "no record";
     const folder = match.card.folder ? ` [folder ${match.card.folder}]` : "";
-    lines.push(`- ${match.card.name} (${match.card.documentId})${folder}: ${fields}`);
-  }
+    lines.push(`${index + 1}. ${match.card.name} (${match.card.documentId})${folder}: ${fields}`);
+  });
   if (result.matches.length > CATALOGUE_MAX_CARDS) {
     lines.push(`... and ${result.matches.length - CATALOGUE_MAX_CARDS} more.`);
   }

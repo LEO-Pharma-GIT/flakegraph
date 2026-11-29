@@ -892,14 +892,22 @@ controlPlane:
     # sent as `reasoning_effort`. They are classification tasks; a reasoning
     # model's free-form thinking multiplies their latency (15 s against 2.7 s
     # for one plan) without changing the verdict. `inherit` sends nothing and
-    # lets the model decide; the answer itself always reasons as the model
-    # sees fit.
+    # lets the model decide; the answer itself reasons as the model sees fit.
     structuredReasoning: none
-    # The embedding model Ask embeds questions with to search passages by
-    # meaning as well as by words, through the same gateway and key. It must
-    # be the model the graphs' chunks were embedded with, and the key must be
-    # allowed to call it; empty searches by words alone.
+    # Reasoning effort for writing the answer, checking it and choosing the
+    # documents it rests on, with output room for the thinking. Empty leaves it
+    # to the model. Worth setting for a model that does not think unless told to.
+    answerReasoning: ""
+    # The embedding models Ask embeds questions with to search passages by
+    # meaning as well as by words, through the same gateway and key,
+    # comma-separated: each graph is searched with the one its chunks were
+    # embedded with, and the key must be allowed to call each. Empty searches
+    # by words alone.
     embeddingModel: ""
+    # A reranker (a gateway model in rerank mode, such as a poolingServers
+    # entry) that orders each passage search's candidates; the key must be
+    # allowed to call it. Empty keeps the fused order of words and meaning.
+    rerankModel: ""
   resources:
     requests:
       cpu: 250m
@@ -1194,7 +1202,7 @@ embeddingServing:
   # the name of a poolingServers entry in embedding mode. It is part of the
   # configuration digest, so changing it strands queued and running runs, and
   # graphs it embeds are comparable only with questions embedded by the same
-  # model (Ask's controlPlane.ask.embeddingModel must name it).
+  # model (Ask's controlPlane.ask.embeddingModel must list it).
   pipelineModel: ""
   # A share of one device. On a unified-memory part the engine's share and this
   # one come out of the same pool - see modelServing.server.gpuMemoryUtilization.

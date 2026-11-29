@@ -634,6 +634,8 @@ def test_the_console_runs_the_fleet_the_way_the_workers_do() -> None:
     # Helper calls (planning, scoring, suggestions) ask the reasoning model
     # for no reasoning: measured 15 s against 2.7 s for one plan.
     assert env["FLAKEGRAPH_ASK_STRUCTURED_REASONING"]["value"] == "none"
+    # Writing the answer reasons as the model sees fit unless a value says so.
+    assert "FLAKEGRAPH_ASK_ANSWER_REASONING" not in env
     # Passage search by meaning is opt-in: it needs the graphs' embedding model.
     assert "FLAKEGRAPH_ASK_EMBEDDING_MODEL" not in env
     embedding = _env(

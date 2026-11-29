@@ -25,7 +25,7 @@ export const RERANK_SCORE_MAX = 10;
 export const RERANK_CHUNK_PROMPT_CHAR_LIMIT = 1_500;
 export const RERANK_COMMUNITY_PROMPT_CHAR_LIMIT = 1_500;
 export const RERANK_ENTITY_PROMPT_CHAR_LIMIT = 800;
-export const RERANK_LLM_CALL_TIMEOUT_MS = 5 * 60_000;
+export const RERANK_LLM_CALL_TIMEOUT_MS = 10 * 60_000;
 // The gateway keeps a request running after its caller gives up, and a model
 // that never closes its JSON writes until the context window is full: about an
 // hour holding one of an engine's slots. So every helper call has a ceiling
@@ -33,10 +33,14 @@ export const RERANK_LLM_CALL_TIMEOUT_MS = 5 * 60_000;
 export const RERANK_MAX_OUTPUT_TOKENS = 32;
 export const PLANNER_MAX_OUTPUT_TOKENS = 512;
 export const DRIFT_MAX_OUTPUT_TOKENS = 1_024;
-export const HELPER_LLM_CALL_TIMEOUT_MS = 5 * 60_000;
+export const HELPER_LLM_CALL_TIMEOUT_MS = 10 * 60_000;
 export const LLM_RERANK_CONCURRENCY = 4;
 
 export const GRAPH_SEARCH_CONTEXT_CHAR_BUDGET = 40_000;
+// The findings of documents read one by one are a question's main evidence,
+// and are fitted to this by giving each document a fair share (renderFindings)
+// rather than cut off after the first documents.
+export const FINDINGS_CHAR_BUDGET = 150_000;
 export const TOOL_COMMUNITY_FINDINGS_SLICE = 5;
 export const TOOL_ENTITY_RESULTS_SLICE = 15;
 export const TOOL_RELATION_RESULTS_SLICE = 20;
@@ -72,18 +76,18 @@ export const DRIFT_MAX_RELATIONS = 24;
 export const DRIFT_FOLLOWUP_PRUNE_DISTANCE = 0.75;
 
 export const ACCESSIBLE_RELATIONS_LIMIT = 200;
-export const AGENT_MAX_STEPS = 8;
+export const AGENT_MAX_STEPS = 12;
 // Roughly 80,000 tokens, leaving a long way to the 131,072-token context window.
 export const ASK_EVIDENCE_CHAR_BUDGET = 200_000;
 export const ASK_ANSWER_MAX_OUTPUT_TOKENS = 8_192;
 // When the model stops searching and answers from what it has. Well inside the
 // stream's limit, because on a busy engine the answer itself takes minutes.
-export const ASK_ANSWER_BY_MS = 10 * 60_000;
+export const ASK_ANSWER_BY_MS = 30 * 60_000;
 // How long one question may take, tool calls and reasoning included. Generous,
 // because a question that reads its documents one by one waits for shared
 // reading slots while others are read, a reasoning model on a busy engine takes
 // minutes, and a question cut short has no answer at all.
-export const ASK_STREAM_TIMEOUT_MS = 60 * 60_000;
+export const ASK_STREAM_TIMEOUT_MS = 90 * 60_000;
 // The longest an NDJSON answer stays silent: while the model reads and writes,
 // a status repeats at this interval, so no client or proxy between the console
 // and its caller takes a long answer for a dead connection.
@@ -112,12 +116,18 @@ export const BM25_B = 0.75;
 // even when every passage is expanded.
 export const PASSAGE_DEFAULT_TOP_K = 12;
 export const PASSAGE_FUSION_DEPTH = 100;
+// With a reranker, a search fuses this many times the passages it returns,
+// within these bounds, and the reranker picks among them.
+export const PASSAGE_RERANK_FACTOR = 3;
+export const PASSAGE_RERANK_MIN = 16;
+export const PASSAGE_RERANK_MAX = 40;
 export const PASSAGE_NEIGHBOUR_CHAR_LIMIT = 400;
 export const PASSAGE_CHAR_LIMIT = 4_000;
 
-// The query embedding is one short request; a slow endpoint must cost a
-// question a moment, not its answer, so past this it is searched lexically.
-export const ASK_EMBEDDING_TIMEOUT_MS = 5_000;
+// The query embedding is one short request, but it queues behind whatever else
+// the embedding server is doing, bulk embedding included; searching by words
+// alone costs the search its meaning, so it waits rather than gives up.
+export const ASK_EMBEDDING_TIMEOUT_MS = 5 * 60_000;
 
 export const DEFAULT_AZURE_API_VERSION = "2024-12-01-preview";
 export const DEFAULT_AZURE_DEPLOYMENT = "gpt-4.1-mini-2025-04-14";

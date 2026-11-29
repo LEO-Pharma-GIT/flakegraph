@@ -3,7 +3,7 @@ import { completeAsk } from "./complete";
 import { POST } from "@/app/api/ask/route";
 import { lexicalAsk } from "./lexical";
 import { mergeAskScope, scopeDataset } from "./scope";
-import { createAskTools } from "./tools";
+import { createAskTools, readingQuestion } from "./tools";
 import type { GraphDataset } from "../protocol/schema";
 
 vi.mock("./model", () => ({
@@ -236,4 +236,17 @@ it("keeps document scope through the authorized HTTP Ask route", async () => {
   expect(answer?.summary).toContain(selectedQuote);
   expect(JSON.stringify(events)).not.toContain(excludedFact);
   expect(fetch).not.toHaveBeenCalled();
+});
+
+describe("the question documents are read for", () => {
+  it("keeps what the asker said when the model rewords it", () => {
+    expect(readingQuestion("Across our surveys and interviews, what do buyers value?", "What do buyers value?")).toBe(
+      "Across our surveys and interviews, what do buyers value?\n(What do buyers value?)",
+    );
+  });
+
+  it("is the model's wording when it is the asked question or nothing was asked", () => {
+    expect(readingQuestion("What do buyers value?", " What do buyers value? ")).toBe(" What do buyers value? ");
+    expect(readingQuestion(undefined, "What do buyers value?")).toBe("What do buyers value?");
+  });
 });

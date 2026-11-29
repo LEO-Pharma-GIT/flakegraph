@@ -20,8 +20,9 @@ export class EvidenceBudget {
     this.left = chars;
   }
 
-  charge(toolCallId: string, text: string): void {
-    const allowed = Math.min(this.left, GRAPH_SEARCH_CONTEXT_CHAR_BUDGET);
+  /** Charge a tool's text, shown up to `cap` and what the question has left. */
+  charge(toolCallId: string, text: string, cap: number = GRAPH_SEARCH_CONTEXT_CHAR_BUDGET): void {
+    const allowed = Math.min(this.left, cap);
     const view = text.length > allowed ? `${text.slice(0, allowed)}${SPENT_NOTE}` : text;
     this.left -= Math.min(text.length, allowed);
     this.views.set(toolCallId, view);
@@ -131,7 +132,8 @@ export function budgetedTools<TOOLS extends ToolSet>(tools: TOOLS, budget: Evide
         ...tool,
         execute: async (input: unknown, options: Parameters<typeof execute>[1]) => {
           const output = await execute(input, options);
-          budget.charge(options.toolCallId, renderForModel(output));
+          // Findings are already fitted to their own, larger budget, and end with what to write from them.
+          budget.charge(options.toolCallId, renderForModel(output), name === "readEachDocument" ? Number.POSITIVE_INFINITY : undefined);
           return output;
         },
         toModelOutput: ({ toolCallId, output }: { toolCallId: string; output: unknown }) => ({

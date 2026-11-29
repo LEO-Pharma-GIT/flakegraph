@@ -1160,7 +1160,14 @@
                 "inherit"
               ]
             },
+            "answerReasoning": {
+              "type": "string",
+              "enum": ["", "minimal", "low", "medium", "high"]
+            },
             "embeddingModel": {
+              "type": "string"
+            },
+            "rerankModel": {
               "type": "string"
             }
           }

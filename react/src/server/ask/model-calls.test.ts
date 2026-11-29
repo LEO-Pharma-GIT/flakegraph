@@ -1,5 +1,7 @@
+import { generateText, Output } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import type { LanguageModelV4CallOptions } from "@ai-sdk/provider";
 import type { AskModel } from "./model";
 import type { CommunityHit, EntityHit } from "./types";
@@ -57,6 +59,7 @@ vi.mock("./model", async (importOriginal) => {
   };
 });
 
+const { answerModel, withThinkingRoom } = await import("./model");
 const { planQueryRetrieval } = await import("./planner");
 const { rerankEntities } = await import("./rerank");
 const { generateDriftFollowUps } = await import("./drift");
@@ -147,5 +150,36 @@ describe("console calls to the language model", () => {
     expect(proposal.relations).toEqual(["SPONSORS", "RELATED_TO"]);
     expect(proposal.descriptions.DRUG).toBe("An investigational product.");
     expect(calls[0]?.maxOutputTokens).toBeGreaterThan(0);
+  });
+
+  it("asks for reasoning only where the answer is written and only when told to", async () => {
+    calls.length = 0;
+    answers.push("plain", "reasoned");
+    const write = () => generateText({ model: answerModel(jsonModel()), maxOutputTokens: 100, prompt: "Write." });
+
+    await write();
+    vi.stubEnv("FLAKEGRAPH_ASK_ANSWER_REASONING", "high");
+    await write();
+    vi.unstubAllEnvs();
+
+    expect(calls[0]?.providerOptions?.openai?.reasoningEffort).toBeUndefined();
+    expect(calls[0]?.maxOutputTokens).toBe(100);
+    expect(calls[1]?.providerOptions?.openai?.reasoningEffort).toBe("high");
+    expect(calls[1]?.maxOutputTokens).toBeGreaterThan(1_000);
+  });
+
+  it("leaves every call room to think before what it writes, except on Cortex", async () => {
+    calls.length = 0;
+    answers.push('{"n":1}', "plain");
+    const model = withThinkingRoom(jsonModel())!.languageModel;
+
+    answers.push("cortex");
+    await generateText({ model, output: Output.object({ schema: z.object({ n: z.number() }) }), maxOutputTokens: 100, prompt: "Classify." });
+    await generateText({ model, maxOutputTokens: 100, prompt: "Write." });
+    await generateText({ model: withThinkingRoom({ ...jsonModel(), provider: "snowflake" })!.languageModel, maxOutputTokens: 100, prompt: "Write." });
+
+    expect(calls[0]?.maxOutputTokens).toBeGreaterThan(1_000);
+    expect(calls[1]?.maxOutputTokens).toBeGreaterThan(1_000);
+    expect(calls[2]?.maxOutputTokens).toBe(100);
   });
 });

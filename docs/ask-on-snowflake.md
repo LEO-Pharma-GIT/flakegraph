@@ -11,6 +11,8 @@ and what an operator sets up.
 | A model that calls tools | An OpenAI-compatible gateway or Azure deployment (`FLAKEGRAPH_ASK_*`) | Cortex Chat Completions (`/api/v2/cortex/v1/chat/completions`), with the service's own OAuth token (`FLAKEGRAPH_ASK_CORTEX_MODEL`) |
 | The reader model for each document | `FLAKEGRAPH_ASK_READER_*`, else the Ask model | `FLAKEGRAPH_ASK_READER_CORTEX_MODEL`, else the Ask model |
 | Passage search, by words and meaning | In-memory BM25 fused with the chunks' vectors | In-memory BM25 fused with a Cortex Search service over `KG_CHUNK` (`FLAKEGRAPH_CORTEX_SEARCH_SERVICE`) |
+| Choosing which documents to read | Records, the graph's entities, search, a screen of cards | The same, over the graph's rows loaded for answering |
+| Document records for counting | `documents.card` | `KG_DOCUMENT.CARD` (VARIANT) |
 | Chunks and entities | The run's artifact files | `KG_CHUNK` (without its vector) and `KG_NODE`, loaded when a graph is opened for answering |
 | An answer that takes minutes | One streamed request | A job the page polls (`POST /api/ask/jobs`, `GET /api/ask/jobs/{id}`): the ingress ends every request after about 90 seconds |
 

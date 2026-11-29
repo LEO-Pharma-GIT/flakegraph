@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { createAzure } from "@ai-sdk/azure";
 import { createOpenAI } from "@ai-sdk/openai";
 import type { SharedV4ProviderOptions as ProviderOptions } from "@ai-sdk/provider";
-import type { LanguageModel } from "ai";
+import { wrapLanguageModel, type LanguageModel } from "ai";
 import {
   DEFAULT_AZURE_API_VERSION,
   DEFAULT_AZURE_DEPLOYMENT,
@@ -44,6 +44,61 @@ export interface AskModel {
   structuredOptions: { providerOptions?: ProviderOptions };
 }
 
+/** Room added to a call asked to think, beyond what every call has. */
+const REASONING_MAX_OUTPUT_TOKENS = 16_384;
+
+/**
+ * The model as it writes the answer, checks it, and chooses the documents it
+ * rests on: thinking first when `FLAKEGRAPH_ASK_ANSWER_REASONING` names an
+ * effort. Weighing what many documents show is where a model gains from it; the
+ * other helper calls do not.
+ */
+export function answerModel(model: AskModel): LanguageModel {
+  const effort = askEnv().FLAKEGRAPH_ASK_ANSWER_REASONING?.trim();
+  if (!effort || typeof model.languageModel === "string") {
+    return model.languageModel;
+  }
+  // Asked to think, a model weighing many documents may think past the room
+  // every call has for it - 23,600 tokens before one answer - and the answer
+  // it then writes is cut off. Cortex refuses the larger limit.
+  const room = model.provider === "snowflake" ? 0 : REASONING_MAX_OUTPUT_TOKENS;
+  return wrapLanguageModel({
+    model: model.languageModel,
+    middleware: {
+      transformParams: async ({ params }) => ({
+        ...params,
+        // A model that thinks takes no temperature.
+        temperature: undefined,
+        maxOutputTokens: params.maxOutputTokens === undefined ? undefined : params.maxOutputTokens + room,
+        providerOptions: { ...params.providerOptions, openai: { ...params.providerOptions?.openai, reasoningEffort: effort } },
+      }),
+    },
+  });
+}
+
+// Some models think before they answer whatever is asked of them, and what they
+// think counts against the limit: a call cut off mid-thought returns nothing,
+// and its caller falls back to working without it. Every limit below is for
+// what a call writes; this is added for what it thinks first, and costs
+// nothing to a model that does not use it.
+const THINKING_MAX_OUTPUT_TOKENS = 16_384;
+
+/** The model with room to think before whatever a call asks it to write. */
+export function withThinkingRoom(model: AskModel | null): AskModel | null {
+  // Cortex refuses more output than its model allows, as low as 8,192 tokens.
+  if (!model || model.provider === "snowflake" || typeof model.languageModel === "string") {
+    return model;
+  }
+  const languageModel = wrapLanguageModel({
+    model: model.languageModel,
+    middleware: {
+      transformParams: async ({ params }) =>
+        params.maxOutputTokens === undefined ? params : { ...params, maxOutputTokens: params.maxOutputTokens + THINKING_MAX_OUTPUT_TOKENS },
+    },
+  });
+  return { ...model, languageModel };
+}
+
 const STRUCTURED_REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "inherit"] as const;
 type StructuredReasoning = (typeof STRUCTURED_REASONING_EFFORTS)[number];
 
@@ -58,6 +113,13 @@ function structuredOptions(env: Record<string, string | undefined>): AskModel["s
   // Azure serves the same chat model class, so both read the openai options.
   return effort === "inherit" ? {} : { providerOptions: { openai: { reasoningEffort: effort } } };
 }
+
+/**
+ * The options of a structured call that must not think, whatever effort the
+ * others are given: one that keeps whatever it cannot rule out argues itself
+ * out of keeping when it reasons first.
+ */
+export const WITHOUT_REASONING: AskModel["structuredOptions"] = structuredOptions({});
 
 let cached: AskModel | null | undefined;
 // Whether the resolved model answered a probe. A local engine is assumed
@@ -76,7 +138,7 @@ export function resolveAskModel(): AskModel | null {
   if (cached !== undefined) {
     return cached;
   }
-  cached = loadAskModel();
+  cached = withThinkingRoom(loadAskModel());
   return cached;
 }
 
@@ -191,18 +253,20 @@ export function resolveReaderModel(): AskModel | null {
   const env = askEnv();
   const cortexReader = first(env, ["FLAKEGRAPH_ASK_READER_CORTEX_MODEL"]);
   if (cortexReader) {
-    cachedReader = snowflakeCortexModel(env, cortexReader, readerStructured(env));
+    cachedReader = withThinkingRoom(snowflakeCortexModel(env, cortexReader, readerStructured(env)));
     return cachedReader;
   }
   const model = first(env, ["FLAKEGRAPH_ASK_READER_MODEL"]);
   cachedReader = model
-    ? hostedModel(env, {
-        key: first(env, ["FLAKEGRAPH_ASK_READER_API_KEY"]) ?? first(env, ASK_KEY_VARIABLES),
-        base: first(env, ["FLAKEGRAPH_ASK_READER_BASE_URL"]) ?? first(env, ASK_BASE_VARIABLES),
-        model,
-        azureApi: first(env, ["FLAKEGRAPH_ASK_READER_AZURE_API"]) ?? first(env, ["FLAKEGRAPH_ASK_AZURE_API"]),
-        structured: readerStructured(env),
-      })
+    ? withThinkingRoom(
+        hostedModel(env, {
+          key: first(env, ["FLAKEGRAPH_ASK_READER_API_KEY"]) ?? first(env, ASK_KEY_VARIABLES),
+          base: first(env, ["FLAKEGRAPH_ASK_READER_BASE_URL"]) ?? first(env, ASK_BASE_VARIABLES),
+          model,
+          azureApi: first(env, ["FLAKEGRAPH_ASK_READER_AZURE_API"]) ?? first(env, ["FLAKEGRAPH_ASK_AZURE_API"]),
+          structured: readerStructured(env),
+        }),
+      )
     : resolveAskModel();
   return cachedReader;
 }
