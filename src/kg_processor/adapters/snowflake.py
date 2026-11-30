@@ -24,6 +24,12 @@ from kg_processor.ports.auth import AuthProvider
 _UNQUOTED_STAGE_RE = re.compile(
     r"^@[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2}(?:/[A-Za-z0-9_./=$-]*)?$"
 )
+# A staged file: an unquoted stage name, then a path that may hold spaces and
+# most punctuation, as uploaded folder and file names do. Quotes, backslashes
+# and control characters are refused, so the path is safe inside a SQL string.
+_STAGE_FILE_RE = re.compile(
+    r"^@[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2}/[^'\\\x00-\x1f\x7f]+$"
+)
 _LIKE_META_CHARS_RE = re.compile(r"([\\_%])")
 _SNOWFLAKE_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
@@ -344,10 +350,26 @@ def validate_stage_location(value: str) -> str:
     return value
 
 
-def split_stage_uri(source_uri: str) -> tuple[str, str]:
-    """Split an @stage/path URI into the stage name and relative path."""
+def validate_stage_file_uri(value: str) -> str:
+    """Validate an @stage/path file URI whose path may hold spaces, before quoting it.
 
-    value = validate_stage_location(source_uri)
+    The stage name is held to an unquoted identifier; the path may hold what
+    file names do except quotes, backslashes and control characters. Use it
+    only where the URI travels as a bound value or a quoted SQL string.
+    """
+
+    if not _STAGE_FILE_RE.fullmatch(value):
+        raise ValueError(f"Not a safe Snowflake stage file location: {value}")
+    return value
+
+
+def split_stage_uri(source_uri: str) -> tuple[str, str]:
+    """Split an @stage/path URI into the stage name and relative path.
+
+    Both travel as bound values, so the path may hold spaces.
+    """
+
+    value = validate_stage_file_uri(source_uri)
     without_at = value[1:]
     if "/" not in without_at:
         raise ValueError(f"Stage file URI must include a relative path: {source_uri}")

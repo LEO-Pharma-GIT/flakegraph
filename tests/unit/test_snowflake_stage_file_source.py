@@ -3,14 +3,20 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
 from snowflake_fakes import CONFIG, FakeConnection, FakeCursor
 
 from kg_processor.adapters.files.common import build_local_input_file
 from kg_processor.adapters.files.manifest import ManifestFileSource
-from kg_processor.adapters.files.snowflake_stage import SnowflakeStageFileSource
+from kg_processor.adapters.files.snowflake_stage import (
+    SnowflakeStageFileSource,
+    download_stage_file,
+)
+from kg_processor.adapters.snowflake import ReusableSnowflakeConnections
 from kg_processor.config.settings import Settings
 from kg_processor.domain.ids import stable_id
 from kg_processor.factories import build_file_source
@@ -136,8 +142,10 @@ class DownloadingCursor(FakeCursor):
         super().execute(sql, params, timeout=timeout)
         if sql.startswith("GET "):
             self.get_statements.append(sql)
-            _, source_uri, destination = sql.split(" ", 2)
-            target = Path(destination.removeprefix("file://"))
+            match = re.fullmatch(r"GET '(?P<source>[^']+)' 'file://(?P<target>[^']+)'", sql)
+            assert match is not None, sql
+            source_uri = match["source"]
+            target = Path(match["target"])
             target.mkdir(parents=True, exist_ok=True)
             self.materialize(source_uri, target)
         return None
@@ -342,3 +350,32 @@ def test_auto_compressed_stage_paths_hash_the_document_they_hold() -> None:
 
     assert file.source_uri == uri
     assert file.checksum == hashlib.sha256(payload).hexdigest()
+
+
+def test_a_staged_file_with_spaces_in_its_folder_is_fetched_quoted(tmp_path: Path) -> None:
+    uri = "@kg_docs/market-research/127 - Study (r)_Agency & Co/20-Study, Wave 2.pptx"
+    cursor = DownloadingCursor([], {uri: b"deck"})
+    connections = ReusableSnowflakeConnections(CONFIG, lambda **_: FakeConnection(cursor=cursor))
+
+    downloaded = download_stage_file(connections, uri, tmp_path)
+
+    assert downloaded.read_bytes() == b"deck"
+    assert cursor.get_statements == [f"GET '{uri}' 'file://{tmp_path}'"]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "@kg_docs/a' file:///etc --.pdf",
+        "@kg_docs/a\\b.pdf",
+        "@kg docs/a.pdf",
+        "@kg_docs/line\nbreak.pdf",
+    ],
+)
+def test_a_staged_name_that_could_leave_its_quotes_is_refused(tmp_path: Path, uri: str) -> None:
+    cursor = DownloadingCursor([], {})
+    connections = ReusableSnowflakeConnections(CONFIG, lambda **_: FakeConnection(cursor=cursor))
+
+    with pytest.raises(ValueError):
+        download_stage_file(connections, uri, tmp_path)
+    assert cursor.get_statements == []

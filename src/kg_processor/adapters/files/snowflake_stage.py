@@ -26,8 +26,9 @@ from kg_processor.adapters.snowflake import (
     ConnectorFactory,
     ReusableSnowflakeConnections,
     SnowflakeConnectionConfig,
+    quote_sql_string,
     stage_path,
-    validate_stage_location,
+    validate_stage_file_uri,
 )
 from kg_processor.domain.documents import InputFile
 from kg_processor.domain.ids import sha256_file, stable_id
@@ -120,12 +121,16 @@ def download_stage_file(
     The object's name inside the stage decides this statement, and anyone who
     can write to the stage chooses it. Unvalidated, a name carrying a second
     ``file://`` target and a comment redirects the download to a path of the
-    writer's choosing inside the worker.
+    writer's choosing inside the worker. Both locations are quoted, as Snowflake
+    documents for names with spaces, and a name that could close the quote is
+    refused.
     """
 
-    validate_stage_location(source_uri)
+    validate_stage_file_uri(source_uri)
     with connections.cursor() as cursor:
-        cursor.execute(f"GET {source_uri} file://{directory}")
+        cursor.execute(
+            f"GET {quote_sql_string(source_uri)} {quote_sql_string(f'file://{directory}')}"
+        )
     downloaded = sorted(directory.glob("*"))
     if not downloaded:
         raise FileNotFoundError(f"Snowflake GET returned no file for {source_uri}")
