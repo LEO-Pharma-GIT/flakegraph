@@ -5,7 +5,7 @@ import { AGENT_MAX_STEPS, ASK_ANSWER_BY_MS, ASK_ANSWER_MAX_OUTPUT_TOKENS } from 
 import { dataTableOverview, dataTableReminder, dataTablesNamed, graphDataTables } from "./data-tables";
 import { AskModelMissingError } from "./errors";
 import { budgetedTools, EvidenceBudget } from "./evidence-budget";
-import { answerModel, resolveAskModel } from "./model";
+import { answerModel, refusesForcedTool, resolveAskModel } from "./model";
 import { classifyQuestion, scopeNote, spansDocuments } from "./question-scope";
 import { scopedDocumentIds } from "./scope";
 import { createAskTools, type AskQuestionContext, type AskToolSession } from "./tools";
@@ -43,6 +43,7 @@ export function createAskAgent(session: AskToolSession) {
   // data tables: a question about a data file's numbers starts by finding its
   // columns as readily as by reading.
   const dataTools = dataTables ? DATA_TOOL_NAMES : [];
+  const only = oneTool(refusesForcedTool(model) ? "auto" : "required");
   const preferred = session.preferredMode
     ? `The operator selected retrieval mode "${session.preferredMode}". Pass that mode to searchGraph unless a different level is clearly required.`
     : "When you use searchGraph, omit mode so the planner can choose.";
@@ -159,10 +160,11 @@ Rules:
  * required to call one. An engine may stream past a forced choice, as vLLM does for some
  * models, and call a tool it was not offered, which still runs; required to
  * call that one by name, the stream would also report the step as failed, and
- * the answer lose its check.
+ * the answer lose its check. Where the endpoint refuses a forced choice the
+ * step only offers the one tool, with the instruction that asks for it.
  */
-function only<T extends string>(toolName: T, also: readonly T[] = []) {
-  return { toolChoice: "required" as const, activeTools: [toolName, ...also] };
+function oneTool(toolChoice: "required" | "auto") {
+  return <T extends string>(toolName: T, also: readonly T[] = []) => ({ toolChoice, activeTools: [toolName, ...also] });
 }
 
 /** The text of the last thing the user said, which is the question being answered. */

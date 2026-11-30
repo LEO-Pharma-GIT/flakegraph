@@ -84,6 +84,16 @@ export function answerModel(model: AskModel): LanguageModel {
   });
 }
 
+/**
+ * Whether the model's endpoint refuses a step that must call a tool. Cortex's
+ * Messages API rejects tool_choice "any" and "tool" for Claude, and Anthropic's
+ * own rejects them whenever the model thinks: such a step offers its one tool
+ * and lets the model choose, which it does from the instruction.
+ */
+export function refusesForcedTool(model: AskModel): boolean {
+  return model.api === "anthropic";
+}
+
 /** Whether the model's endpoint refuses output beyond its model's own small limit. */
 function refusesThinkingRoom(model: AskModel): boolean {
   return model.provider === "snowflake" && model.api !== "anthropic";

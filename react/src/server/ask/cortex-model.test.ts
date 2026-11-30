@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateText } from "ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { snowflakeCortexModel } from "./model";
+import { refusesForcedTool, snowflakeCortexModel } from "./model";
 
 const STRUCTURED = { providerOptions: { openai: { reasoningEffort: "none" } } };
 
@@ -59,5 +59,11 @@ describe("Ask on Snowflake Cortex", () => {
 
     expect(model.api).toBe("openai");
     expect(model.structuredOptions).toBe(STRUCTURED);
+  });
+
+  it("offers a step's one tool to Claude without forcing it, and forces it elsewhere", () => {
+    const env = { SNOWFLAKE_HOST: "acct.snowflakecomputing.com" };
+    expect(refusesForcedTool(snowflakeCortexModel(env, "claude-sonnet-5-5", STRUCTURED)!)).toBe(true);
+    expect(refusesForcedTool(snowflakeCortexModel(env, "llama4-maverick", STRUCTURED)!)).toBe(false);
   });
 });
