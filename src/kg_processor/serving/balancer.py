@@ -15,7 +15,9 @@ one more machine - or however many ``standby`` says - is kept clear, so the
 next person lands on a machine of their own rather than sharing the first
 one's. When the conversation ends its machine goes back to batch work after a
 cooldown, because agentic sessions are bursty and a machine re-cleared on
-every pause is a machine cleared continuously.
+every pause is a machine cleared continuously. While people are here and there
+is no batch work at all, every machine is open to them; once there is, at least
+one is batch's again.
 
 Two properties make this safe to run unattended:
 
@@ -161,6 +163,8 @@ class EngineState:
     # From the sidecar: who is on this engine right now.
     interactive_in_flight: int = 0
     batch_in_flight: int = 0
+    # Batch requests held back on it, because of a person or a cap.
+    batch_waiting: int = 0
     batch_cap: int | None = None
     # How long the cap it carries still has to run. The cap expires on its own
     # so that a balancer that dies cannot leave the fleet holding batch back
@@ -180,6 +184,7 @@ class _Memory:
     """
 
     last_interactive_at: dict[str, float] = field(default_factory=dict)
+    last_batch_at: float | None = None
     short_since: float | None = None
     last_shortage_at: float | None = None
     grown: int = 0
@@ -253,6 +258,8 @@ def plan(
     for engine in usable:
         if engine.interactive_in_flight > 0:
             memory.last_interactive_at[engine.name] = now
+        if engine.batch_in_flight or engine.batch_waiting:
+            memory.last_batch_at = now
 
     def serving(engine: EngineState) -> bool:
         last = memory.last_interactive_at.get(engine.name)
@@ -381,6 +388,44 @@ def lane_for(
     return LANE_BATCH
 
 
+def open_lanes(
+    engines: Sequence[EngineState],
+    lanes: Mapping[str, str],
+    config: BalancerConfig,
+    memory: _Memory,
+    now: float,
+) -> dict[str, str]:
+    """The lanes with no machine idle while the other lane has work.
+
+    An engine kept for batch work when there is none serves nobody, so people
+    get every engine then. When there is batch work, one engine is always its
+    own, though people may have been on all of them: routing sends no more
+    people there, and batch runs as those already there finish. Batch counts as
+    gone only after ``cooldown_seconds`` without any, as it comes in waves.
+    """
+
+    opened = dict(lanes)
+    if config.serving_lane == LANE_BATCH or LANE_PEOPLE not in opened.values():
+        return opened
+    last = memory.last_batch_at
+    if last is None or now - last >= config.cooldown_seconds:
+        return dict.fromkeys(opened, LANE_PEOPLE)
+    if LANE_BATCH not in opened.values():
+        # The one that is already batch's, so it does not change every pass;
+        # else the one whose people are soonest gone.
+        ours = min(
+            (engine for engine in engines if engine.name in opened),
+            key=lambda engine: (
+                engine.lane != LANE_BATCH,
+                engine.interactive_in_flight,
+                memory.last_interactive_at.get(engine.name, 0.0),
+                engine.name,
+            ),
+        )
+        opened[ours.name] = LANE_BATCH
+    return opened
+
+
 def ocr_lanes(replicas: Sequence[Mapping[str, str]], people_nodes: set[str]) -> dict[str, str]:
     """The lane each parsing replica should carry: its node's.
 
@@ -483,6 +528,7 @@ class Balancer:
             neighbours=neighbours,
             interactive_in_flight=int(state.get("protected_in_flight") or 0),
             batch_in_flight=int(state.get("held_in_flight") or 0),
+            batch_waiting=int(state.get("held_waiting") or 0),
             batch_cap=state.get("batch_cap"),
             cap_expires_in_seconds=state.get("cap_expires_in_seconds"),
         )
@@ -516,18 +562,22 @@ class Balancer:
             # way of the decisions an operator is actually reading for.
             logger.debug("standby renewed: %s", list(decision.renew))
         now = time.monotonic()
-        people_nodes: set[str] = set()
-        for engine in engines:
-            if not engine.ready:
-                continue
+        ready = [engine for engine in engines if engine.ready]
+        lanes: dict[str, str] = {}
+        for engine in ready:
             wanted = role_for(engine, decision, self.memory, now)
             if wanted != engine.role:
                 self.cluster.label(self.config.namespace, engine.name, ROLE_LABEL, wanted)
-            lane = lane_for(engine, wanted, self.config, self.memory, now)
-            if lane != engine.lane:
-                self.cluster.label(self.config.namespace, engine.name, LANE_LABEL, lane)
-            if lane == LANE_PEOPLE and engine.node:
-                people_nodes.add(engine.node)
+            lanes[engine.name] = lane_for(engine, wanted, self.config, self.memory, now)
+        people_nodes = {
+            engine.node for engine in ready if lanes[engine.name] == LANE_PEOPLE and engine.node
+        }
+        lanes = open_lanes(ready, lanes, self.config, self.memory, now)
+        for engine in ready:
+            if lanes[engine.name] != engine.lane:
+                self.cluster.label(
+                    self.config.namespace, engine.name, LANE_LABEL, lanes[engine.name]
+                )
         if self.config.ocr_selector:
             replicas = self.cluster.pods(self.config.namespace, self.config.ocr_selector)
             current = {str(r["name"]): str(r.get("lane") or "") for r in replicas}

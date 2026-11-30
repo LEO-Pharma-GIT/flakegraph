@@ -463,7 +463,8 @@ def test_batch_waits_while_a_person_is_being_answered_and_follows_when_they_are_
 
     async def scenario() -> None:
         upstream = _SlowUpstream()
-        async with _serve(_gated_app(upstream)) as client:
+        app = _gated_app(upstream)
+        async with _serve(app) as client:
             chat = asyncio.create_task(_post(client, "sk-chat", "chat"))
             await asyncio.sleep(0.05)
             assert upstream.started == ["chat"]
@@ -476,6 +477,7 @@ def test_batch_waits_while_a_person_is_being_answered_and_follows_when_they_are_
             scrape = await client.get("/metrics")
             held = samples(scrape.text, "flakegraph_sidecar_requests_held")
             assert held[(("consumer_class", "batch"),)] == 3
+            assert app.state.gate.state()["held_waiting"] == 3  # what the balancer reads
             # A second person is not held by the first.
             tool = asyncio.create_task(_post(client, "sk-tool", "tool"))
             await asyncio.sleep(0.05)

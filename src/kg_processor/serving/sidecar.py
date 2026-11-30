@@ -343,6 +343,7 @@ class AdmissionGate:
         self._trickle_seconds = trickle_seconds
         self._protected_in_flight = 0
         self._held_in_flight = 0
+        self._held_waiting = 0
         # Held-class requests on the engine and not yet answered, by class:
         # what a person's arrival cancels.
         self._preemptible: dict[asyncio.Task[httpx.Response], str] = {}
@@ -402,6 +403,7 @@ class AdmissionGate:
                 else max(0.0, round(self._cap_expires_at - time.monotonic(), 1))
             ),
             "held_in_flight": self._held_in_flight,
+            "held_waiting": self._held_waiting,
             "protected_in_flight": self._protected_in_flight,
             "held_classes": sorted(self._held_classes),
         }
@@ -465,6 +467,7 @@ class AdmissionGate:
         deadline = started + self._hold_seconds
         released_by = "clear"
         self._metrics.held.labels(consumer_class).inc()
+        self._held_waiting += 1
         try:
             async with condition:
                 while self._blocked():
@@ -489,6 +492,7 @@ class AdmissionGate:
             async with condition:
                 self._held_in_flight += 1
         finally:
+            self._held_waiting -= 1
             self._metrics.held.labels(consumer_class).dec()
             self._metrics.hold_duration.labels(consumer_class, released_by).observe(
                 time.monotonic() - started
