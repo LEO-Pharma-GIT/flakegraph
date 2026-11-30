@@ -715,6 +715,36 @@ describe("Snowflake submission", () => {
     expect(failed.binds[0]).toBe("SPCS job submission failed: Compute pool POOL_A is suspended");
   });
 
+  it("counts a stage's readable decks, macro-enabled and legacy ones too, and names what it leaves out", async () => {
+    const sql = new RecordingSql([
+      ...DISCOVERY,
+      [
+        "LIST @KG_DOCS/corpus",
+        [
+          { name: "kg_docs/corpus/a.pdf", size: 3 },
+          { name: "kg_docs/corpus/wave 2/b.pptm", size: 4 },
+          { name: "kg_docs/corpus/wave 1/c.ppt", size: 5 },
+          { name: "kg_docs/corpus/d.doc", size: 1 },
+          { name: "kg_docs/corpus/e.DOC", size: 1 },
+          { name: "kg_docs/corpus/f.zip", size: 1 },
+          { name: "kg_docs/corpus/.DS_Store", size: 1 },
+        ],
+      ],
+    ]);
+    const summary = await Effect.runPromise(
+      runtime(sql).summarizeSource({ kind: "snowflake_stage", stage: "KG_DOCS", prefix: "corpus" }),
+    );
+    expect(summary).toEqual({
+      count: 3,
+      sizeBytes: 12,
+      complete: true,
+      skipped: [
+        { suffix: ".doc", count: 2 },
+        { suffix: ".zip", count: 1 },
+      ],
+    });
+  });
+
   it("refuses a stage prefix with nothing the pipeline can read", async () => {
     const sql = new RecordingSql([...DISCOVERY, OWNED_BY_ALICE]);
     expect((await failure(runtime(sql).submit(request()))).message).toMatch(/no supported files/);

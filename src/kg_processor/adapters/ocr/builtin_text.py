@@ -35,6 +35,7 @@ from defusedxml import ElementTree
 from pypdf import PdfReader
 from pypdf.errors import LimitReachedError
 
+from kg_processor.adapters.ocr.legacy_office import LEGACY_PRESENTATION_SUFFIX, converted_pptx
 from kg_processor.adapters.ocr.office_charts import EmptyChartError, read_chart
 from kg_processor.adapters.ocr.office_images import (
     content_type_for_member,
@@ -60,6 +61,9 @@ from kg_processor.domain.tables import ChartData, TableData, render_chart, rende
 from kg_processor.ports.ocr import NoTextReadError, OcrOptions, parse_page_range
 
 MAX_OFFICE_ENTRY_BYTES = 25 * 1024 * 1024
+# PowerPoint packages read as they are: a macro-enabled deck differs only in its
+# main content type and a macro part the parser never opens.
+PRESENTATION_SUFFIXES = frozenset({".pptx", ".pptm"})
 MAX_OFFICE_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_TEXT_BYTES = 50 * 1024 * 1024
 MAX_PDF_SOURCE_BYTES = 200 * 1024 * 1024
@@ -130,8 +134,11 @@ class BuiltinTextOcrProvider:
             pages = self._parse_docx(file.path, file, parts)
         elif suffix in {".html", ".htm"}:
             pages = self._parse_html(file.path, file, parts)
-        elif suffix == ".pptx":
+        elif suffix in PRESENTATION_SUFFIXES:
+            # A macro-enabled deck is the same package; its macro part is never read.
             pages = self._parse_pptx(file.path, file, parts)
+        elif suffix == LEGACY_PRESENTATION_SUFFIX:
+            pages = self._parse_pptx(converted_pptx(file.path), file, parts)
         elif suffix == ".xlsx":
             pages = self._parse_xlsx(file.path, file, parts)
         else:
@@ -937,7 +944,9 @@ def read_image_bytes(path: Path, asset: ParsedAsset) -> bytes:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
         return _read_pdf_image(path, asset)
-    if suffix not in {".docx", ".pptx", ".xlsx"}:
+    if suffix == LEGACY_PRESENTATION_SUFFIX:
+        path = converted_pptx(path)
+    elif suffix not in {".docx", ".xlsx", *PRESENTATION_SUFFIXES}:
         raise ValueError(f"builtin_text reports no pictures in {suffix} files")
     with zipfile.ZipFile(path) as archive:
         if member not in set(archive.namelist()):
