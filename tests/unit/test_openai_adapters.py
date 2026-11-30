@@ -94,10 +94,11 @@ def _vllm(url: str, headers: dict[str, str], payload: dict[str, Any]) -> httpx.R
     assert url == "http://localhost:8000/v1/chat/completions"
     assert "Authorization" not in headers
     assert payload["model"] == "qwen2.5"
-    assert payload["max_tokens"] == 16384
+    # The request's 16,384 and room to think, at vLLM's ceiling.
+    assert payload["max_tokens"] == 32768
     assert payload["chat_template_kwargs"] == {"enable_thinking": False, "reasoning_effort": "none"}
     # A model that thinks regardless still leaves the answer half the budget.
-    assert payload["thinking_token_budget"] == 8192
+    assert payload["thinking_token_budget"] == 16384
     return _chat(_ENTITIES)
 
 
@@ -109,7 +110,9 @@ def _azure(url: str, headers: dict[str, str], payload: dict[str, Any]) -> httpx.
     if url.endswith("/embeddings?api-version=2025-01-01-preview"):
         return _embedding()
     assert url.endswith("/chat/completions?api-version=2025-01-01-preview"), url
-    assert payload["max_tokens"] == 8192
+    # A structured task's budget gains room to think, up to Azure's ceiling.
+    structured = payload["response_format"]["type"] == "json_schema"
+    assert payload["max_tokens"] == (16384 if structured else 8192)
     assert payload["reasoning_effort"] == "none"
     system = _system_prompt(payload)
     if "merge observed descriptions" in system:
@@ -277,7 +280,7 @@ def test_vllm_local_llm_uses_openai_compatible_chat_without_required_auth(
     assert result.payload["entities"][0]["name"] == "Alice Smith"
     assert result.provider_metadata["provider"] == "vllm_local"
     assert provider.capabilities().supports_seed is True
-    assert provider.capabilities().max_output_tokens == 16384
+    assert provider.capabilities().max_output_tokens == 32768
 
 
 def test_openai_compatible_embeddings_validate_dimension(monkeypatch: pytest.MonkeyPatch) -> None:

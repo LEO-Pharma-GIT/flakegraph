@@ -6,7 +6,7 @@ from __future__ import annotations
 from kg_processor.adapters.llm.openai_compatible import OpenAICompatibleLlmProvider
 from kg_processor.ports.llm import DEFAULT_LLM_TIMEOUT_SECONDS, LlmCapabilities
 
-_VLLM_MAX_OUTPUT_TOKENS = 16384
+_VLLM_MAX_OUTPUT_TOKENS = 32768
 
 
 class VllmLocalLlmProvider(OpenAICompatibleLlmProvider):
@@ -44,7 +44,7 @@ class VllmLocalLlmProvider(OpenAICompatibleLlmProvider):
 
         Dense relation windows can legitimately produce more than 8,192 tokens
         of schema-constrained JSON. The chart-managed server has ample context
-        and KV capacity for a 16,384-token completion, while unrelated
+        and KV capacity for a 32,768-token completion, thinking included, while unrelated
         OpenAI-compatible providers retain their conservative inherited ceiling.
 
         On a fleet shared with interactive callers an operator will often want a

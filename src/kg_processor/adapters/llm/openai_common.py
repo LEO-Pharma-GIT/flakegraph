@@ -202,6 +202,10 @@ _HTTP_READ_TIMEOUT_MAX_ATTEMPTS = 2
 # schema-preserving retries are cheaper than replaying the complete queue task
 # after a burst of HTTP-200 responses with empty or truncated content.
 _STRUCTURED_MAX_ATTEMPTS = 6
+# Some models think before they answer however they are asked not to, and what
+# they think counts against the limit: a request's budget is for the object it
+# writes, and this is added for what comes first, up to the provider's ceiling.
+THINKING_MAX_OUTPUT_TOKENS = 16384
 _HTTP_MAX_RETRY_DELAY_SECONDS = 30.0
 _RETRY_AFTER_SPREAD_SECONDS = 1.0
 _RETRYABLE_HTTP_STATUSES = {408, 409, 425, 429}
@@ -444,6 +448,7 @@ def complete_structured_with_retry(
         },
         user_message,
     ]
+    max_tokens = min(request.max_tokens + THINKING_MAX_OUTPUT_TOKENS, max_output_tokens)
     payload: dict[str, object] | None = None
     first_error: ValueError | json.JSONDecodeError | None = None
     repair_attempts = 0
@@ -455,7 +460,7 @@ def complete_structured_with_retry(
             completion = send(
                 messages,
                 response_format,
-                min(request.max_tokens, max_output_tokens),
+                max_tokens,
                 request.seed if supports_seed else None,
             )
             # Every attempt was billed, including the ones whose output was
@@ -470,7 +475,7 @@ def complete_structured_with_retry(
                 request.model,
                 usage,
                 task_name=request.task_name,
-                max_tokens=min(request.max_tokens, max_output_tokens),
+                max_tokens=max_tokens,
             )
             if attempt == _STRUCTURED_MAX_ATTEMPTS - 1:
                 raise _final_failure(
