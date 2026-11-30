@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -58,6 +59,8 @@ _UNSUPPORTED_SNOWFLAKE_SCHEMA_KEYWORDS = {
     "propertyNames",
     "uniqueItems",
 }
+# A generated identifier: a lowercase prefix, then a long hexadecimal digest.
+_OPAQUE_ID = re.compile(r"^[a-z][a-z0-9_]*_[0-9a-f]{12,}$")
 
 
 class SnowflakeCortexLlmProvider:
@@ -408,6 +411,8 @@ def _snowflake_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
     normalized = strict_json_schema(schema)
     _remove_unsupported_snowflake_constraints(normalized)
+    _remove_id_enums(normalized)
+    _drop_null_alternatives(normalized)
     return normalized
 
 
@@ -430,6 +435,54 @@ def _remove_unsupported_snowflake_constraints(value: object) -> None:
     elif isinstance(value, list):
         for child in value:
             _remove_unsupported_snowflake_constraints(child)
+
+
+def _drop_null_alternatives(value: object) -> None:
+    """Replace, in place, every ``anyOf`` of one schema and ``null`` by that schema.
+
+    Cortex refuses a schema with a nullable field outright ("'type' missing?"),
+    which failed every entity-resolution call. Without the null alternative the
+    model fills the field, and the caller's contract accepts a value as it
+    accepts null.
+    """
+
+    if isinstance(value, dict):
+        alternatives = value.get("anyOf")
+        if isinstance(alternatives, list):
+            kept = [item for item in alternatives if item != {"type": "null"}]
+            if len(kept) == 1 and len(kept) < len(alternatives) and isinstance(kept[0], dict):
+                del value["anyOf"]
+                value.update(kept[0])
+        for child in value.values():
+            _drop_null_alternatives(child)
+    elif isinstance(value, list):
+        for child in value:
+            _drop_null_alternatives(child)
+
+
+def _remove_id_enums(value: object) -> None:
+    """Drop, in place, every enum whose values are all generated ids.
+
+    Cortex decodes a schema's enums under constraint, and a list of long opaque
+    ids - the relations and mentions a verification batch judges - sends it into
+    output that never closes: a batch of thirty verdicts ran past 8,192 tokens
+    and failed validation, so every relation was lost. The caller checks the ids
+    in a reply against those it sent either way. Enums of types and verdicts stay.
+    """
+
+    if isinstance(value, dict):
+        values = value.get("enum")
+        if (
+            isinstance(values, list)
+            and values
+            and all(isinstance(item, str) and _OPAQUE_ID.match(item) for item in values)
+        ):
+            del value["enum"]
+        for child in value.values():
+            _remove_id_enums(child)
+    elif isinstance(value, list):
+        for child in value:
+            _remove_id_enums(child)
 
 
 def _metadata_usage(metadata: Mapping[str, Any]) -> TokenUsage:
