@@ -193,6 +193,7 @@ export async function buildRunConfig(
   sanitizeProviderSections(config, request);
   if (request.runtime === "snowflake") {
     snowflakeDocumentReading(config, request);
+    snowflakeExtraction(config);
   }
   if (fleet) {
     composeAgainstFleet(config, fleet);
@@ -221,6 +222,25 @@ function snowflakeDocumentReading(config: Record<string, unknown>, request: Inge
     ocr.read_figures = true;
   }
   config.ocr = ocr;
+}
+
+/**
+ * The extraction a fleet's profile sets, for a Snowflake run, which has no
+ * fleet profile to compose against: wrong relation types relabelled and
+ * resolved across documents, grounding recovered where an exact quote is
+ * missed, and Leiden communities. A setting the base configuration names is
+ * kept.
+ */
+const SNOWFLAKE_GRAPH_DEFAULTS: Record<string, unknown> = {
+  relation_relabel: true,
+  relation_type_resolution: true,
+  llm_grounding_fallback: true,
+  entity_grounding_fallback: true,
+  community_algorithm: "leiden",
+};
+
+function snowflakeExtraction(config: Record<string, unknown>): void {
+  config.graph = { ...SNOWFLAKE_GRAPH_DEFAULTS, ...asRecord(config.graph) };
 }
 
 /**

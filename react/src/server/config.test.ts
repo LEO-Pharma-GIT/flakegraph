@@ -331,6 +331,18 @@ describe("reading documents inside Snowflake", () => {
     });
   });
 
+  it("extracts as a fleet's profile does", async () => {
+    const config = await buildRunConfig(snowflakeRequest());
+
+    expect(config.graph).toMatchObject({
+      relation_relabel: true,
+      relation_type_resolution: true,
+      llm_grounding_fallback: true,
+      entity_grounding_fallback: true,
+      community_algorithm: "leiden",
+    });
+  });
+
   it("reads no pictures with a model that takes no images", async () => {
     const config = await buildRunConfig(snowflakeRequest({ llm: cortex("llama3.1-70b") }));
 
