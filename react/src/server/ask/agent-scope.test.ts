@@ -6,6 +6,7 @@ import type { GraphDataset } from "../protocol/schema";
 
 const calls: LanguageModelV4CallOptions[] = [];
 let classification = "";
+let forcedInput: object = { question: "q" };
 // Forced calls the engine answers with another tool, as one that ignores a forced choice does.
 let strays = 0;
 const usage = {
@@ -29,7 +30,7 @@ async function respond(options: LanguageModelV4CallOptions): Promise<Awaited<Ret
         };
       }
       return {
-        content: [{ type: "tool-call", toolCallId: "t1", toolName: options.tools?.[0]?.name ?? "", input: JSON.stringify({ question: "q" }) }],
+        content: [{ type: "tool-call", toolCallId: "t1", toolName: options.tools?.[0]?.name ?? "", input: JSON.stringify(forcedInput) }],
         finishReason: { unified: "tool-calls", raw: undefined },
         usage,
         warnings: [],
@@ -55,9 +56,11 @@ const model = new MockLanguageModelV4({
   },
 });
 
+const resolved = () => ({ languageModel: model, provider: "openai", modelId: "test", billed: false, structuredOptions: {} });
 vi.mock("./model", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./model")>()),
-  resolveAskModel: () => ({ languageModel: model, provider: "openai", modelId: "test", billed: false, structuredOptions: {} }),
+  resolveAskModel: resolved,
+  resolveReaderModel: resolved,
 }));
 
 const { createAskAgent } = await import("./agent");
@@ -100,18 +103,59 @@ describe("a question that spans documents", () => {
     for await (const part of result.fullStream) if (part.type === "error") errors.push(part);
     const [steps, text] = [await result.steps, await result.text];
 
-    // Nothing failed: the answer the stray calls lead to keeps what each document says.
+    // Nothing failed: the answer the stray calls lead to is still checked.
     expect(errors).toEqual([]);
+
     const forced = calls.filter((call) => call.toolChoice?.type === "required").map((call) => call.tools?.map((tool) => tool.name));
     expect(forced).toEqual([["readEachDocument"], ["readEachDocument"], ["readEachDocument"]]);
-    expect(steps.flatMap((step) => step.toolCalls.map((call) => call.toolName))).toEqual(["listDocuments", "listDocuments", "readEachDocument"]);
+    expect(JSON.stringify(steps.map((step) => step.toolResults))).toContain("Read 1 document");
     expect(text).toBe("The answer.");
   });
 
-  it("leaves a question about one document to the model's own choice of tools", async () => {
+  it("reads its own selection when every id the model names is made up", async () => {
+    calls.length = 0;
+    classification = JSON.stringify({ scope: "collection", assumptions: [], counts: false });
+    forcedInput = { question: "What did study A find?", documentIds: ["doc_made_up"] };
+    const result = await createAskAgent({ dataset }).generate({ prompt: "Which studies surveyed growers?" });
+    forcedInput = { question: "q" };
+
+    const read = JSON.stringify(result.steps[0]?.toolResults);
+    expect(read).not.toContain("GRAPH_DOCUMENT_SCOPE_MISMATCH");
+    expect(read).toContain("Read 1 document");
+  });
+
+  it("starts a question about one document from its passages, not its card", async () => {
     calls.length = 0;
     classification = JSON.stringify({ scope: "one_document", assumptions: [], counts: false });
     await createAskAgent({ dataset }).generate({ prompt: "What did study A find?" });
+
+    expect(calls[1]?.toolChoice).toEqual({ type: "required" });
+    expect(calls[1]?.tools?.map((tool) => tool.name)).toEqual(["searchPassages"]);
+    // Then the document its passages point to is read for the whole question.
+    expect(calls[2]?.toolChoice).toEqual({ type: "required" });
+    expect(calls[2]?.tools?.map((tool) => tool.name)).toEqual(["readEachDocument"]);
+    // The agent's next step, after any screening the reading makes.
+    const next = calls.slice(3).find((call) => call.tools?.length);
+    expect(next?.toolChoice).toEqual({ type: "auto" });
+    expect(next?.tools?.length).toBeGreaterThan(1);
+  });
+
+  it("adds its own selection when the model names several documents for a question taken to be about one", async () => {
+    calls.length = 0;
+    classification = JSON.stringify({ scope: "one_document", assumptions: [], counts: false });
+    forcedInput = { question: "How did growers differ between the north and the south?", query: "growers", documentIds: ["doc_a", "doc_b"] };
+    const document = (id: string) => ({ id, source_uri: `s3://b/${id}.pdf`, folder: id, summary: `Title: Growers ${id}` });
+    const several = { ...dataset, documents: ["doc_a", "doc_b", "doc_c"].map(document) } as unknown as GraphDataset;
+    const result = await createAskAgent({ dataset: several }).generate({ prompt: "How did growers differ between the north and the south?" });
+    forcedInput = { question: "q" };
+
+    expect(JSON.stringify(result.steps.map((step) => step.toolResults))).toContain("Read 3 documents");
+  });
+
+  it("leaves any other question to the model's own choice of tools", async () => {
+    calls.length = 0;
+    classification = JSON.stringify({ scope: "other", assumptions: [], counts: false });
+    await createAskAgent({ dataset }).generate({ prompt: "What is a lantern?" });
 
     expect(calls[1]?.toolChoice).toEqual({ type: "auto" });
   });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { GraphDataset } from "../protocol/schema";
 import { parseRecord, renderRecord } from "./card-record";
-import { queryCatalogue, renderCatalogueQuery } from "./catalogue";
+import { queryCatalogue, recordedRole, renderCatalogueQuery } from "./catalogue";
 import { renderFindings } from "./per-document";
 
 function dataset(documents: Record<string, unknown>[]): GraphDataset {
@@ -129,5 +129,24 @@ describe("renderFindings with records", () => {
       },
     ]);
     expect(text).toContain("## Orchard trial (doc_orchard)\nRecord: dated 2020-09; prepared by Field Lab\nYield rose 12%.");
+  });
+});
+
+describe("recordedRole", () => {
+  it("lists the documents whose records say who prepared them, and says what else counts", () => {
+    const text = recordedRole(graph, { organizations: ["Field Lab"], role: "author" });
+    expect(text?.split("\n")).toEqual([
+      "By their records, 2 documents are prepared by Field Lab:",
+      "1. orchard-trial.pdf [folder farms/trial]",
+      "2. soil-survey.pdf [folder farms/soil]",
+      "Count another document as prepared by Field Lab only where a quote from it says so; a reading that says so without such a quote is not enough.",
+    ]);
+    expect(recordedRole(graph, { organizations: ["Valley Growers"], role: "commissioner" })).toContain("1 document is made for Valley Growers:");
+  });
+
+  it("says nothing without an organization in a role it counts, or a record that matches", () => {
+    expect(recordedRole(graph, { organizations: ["Field Lab"], role: null })).toBeNull();
+    expect(recordedRole(graph, { organizations: ["Seed Bank"], role: "source" })).toBeNull();
+    expect(recordedRole(graph, { organizations: ["Harbour Board"], role: "author" })).toBeNull();
   });
 });

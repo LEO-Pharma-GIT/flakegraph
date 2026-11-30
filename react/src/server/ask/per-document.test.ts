@@ -1,17 +1,82 @@
+import { simulateStreamingMiddleware, wrapLanguageModel } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { describe, expect, it, vi } from "vitest";
 import type { AskModel } from "./model";
 
 const prompts: string[] = [];
+const formats: unknown[] = [];
 let inFlight = 0;
 let mostInFlight = 0;
 const flaky = new Set<string>();
+/** What the call choosing the documents the answer rests on replies; null when it fails. */
+let chosen: number[] | null = [];
+
+const reply = (text: string, finish: "stop" | "length" = "stop") => ({
+  content: [{ type: "text" as const, text }],
+  finishReason: { unified: finish, raw: undefined },
+  usage: {
+    inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+    outputTokens: { total: 1, text: 1, reasoning: undefined },
+  },
+  warnings: [],
+});
+
+/** Readings that a strict check of the schema, or the reader's verdict alone, would lose. */
+function awkwardReading(prompt: string) {
+  const fact = (statement: string, quote: string) => ({ statement, quote, page: 4, aspect: 1, kind: "result" });
+  if (prompt.includes("Long report")) {
+    // Over every bound: a long answer, a long quote, a page as text and a kind the schema does not know.
+    return reply(
+      JSON.stringify({
+        facts: [{ statement: "Uptake rose in the north.", quote: `Uptake rose in the north. ${"More detail follows here. ".repeat(30)}`, page: "p4", aspect: 1, kind: "finding" }],
+        answer: `Uptake rose in the north. ${"Every region reported a rise in uptake over the period. ".repeat(20)}`,
+        premise_issues: [],
+        relevant: true,
+      }),
+    );
+  }
+  if (prompt.includes("Doubtful report")) {
+    // The verdict says silent, but a fact on the question was found; a gap is no fact.
+    return reply(
+      JSON.stringify({
+        facts: [fact("The report was prepared by Northwind Research.", "Prepared by: Northwind Research"), fact("The document does not state a sample size.", "")],
+        answer: "",
+        premise_issues: [],
+        relevant: false,
+      }),
+    );
+  }
+  if (prompt.includes("Topic report")) {
+    // Silent by its verdict, with only a description of what the document is about.
+    return reply(JSON.stringify({ facts: [], answer: "The report is about soil.", premise_issues: [], relevant: false }));
+  }
+  if (prompt.includes("Cut report")) {
+    // Stopped at the output limit in the middle of its second fact.
+    const whole = JSON.stringify({
+      facts: [fact("Uptake rose in the north.", "Uptake rose in the north."), fact("Uptake fell in the south.", "Uptake fell in the south.")],
+      answer: "Uptake rose in the north.",
+      premise_issues: [],
+      relevant: true,
+    });
+    return reply(whole.slice(0, whole.indexOf("fell in the south") + 4), "length");
+  }
+  return null;
+}
 
 function scriptedModel(): AskModel {
   const languageModel = new MockLanguageModelV4({
     doGenerate: async (options) => {
       const prompt = JSON.stringify(options.prompt);
       prompts.push(prompt);
+      formats.push(options.responseFormat);
+      const awkward = awkwardReading(prompt);
+      if (awkward) {
+        return awkward;
+      }
+      if (prompt.includes("Documents were read one by one")) {
+        if (chosen === null) throw new Error("engine unavailable");
+        return reply(JSON.stringify({ parts: [{ part: 1, documents: chosen }] }));
+      }
       if (prompt.includes("Broken report")) {
         throw new Error("engine unavailable");
       }
@@ -29,8 +94,13 @@ function scriptedModel(): AskModel {
       const relevant = prompt.includes("With irrigation");
       const text = JSON.stringify({
         relevant,
-        answer: relevant ? "Irrigated plots yielded 12% more." : "",
-        facts: relevant ? [{ statement: "Yield rose 12% with irrigation.", quote: "With irrigation the yield rose 12%.", page: 3 }] : [],
+        answer: relevant ? "Irrigated plots yielded 12% more. Rain-fed plots yielded 37% less." : "",
+        facts: relevant
+          ? [
+              { statement: "Yield rose 12% with irrigation.", quote: "With irrigation the yield rose 12%.", page: 3, aspect: 0, kind: "result" },
+              { statement: "Yield fell 37% without it.", quote: "Yield fell without it.", page: 3, aspect: 0, kind: "result" },
+            ]
+          : [],
         premise_issues: prompt.includes("Soil survey")
           ? [{ assumption: "The soil survey covered irrigation", verdict: "contradicted", why: "It measured pH only." }]
           : [],
@@ -47,7 +117,21 @@ function scriptedModel(): AskModel {
     },
   });
   return {
-    languageModel,
+    // The reader streams its calls - a model that thinks for minutes before it
+    // writes would otherwise send nothing, and fetch gives up on a silent
+    // response - and each is answered whole, as scripted.
+    languageModel: wrapLanguageModel({
+      model: languageModel,
+      middleware: [
+        {
+          specificationVersion: "v4",
+          wrapGenerate: async () => {
+            throw new Error("a reading is streamed");
+          },
+        },
+        simulateStreamingMiddleware(),
+      ],
+    }),
     provider: "openai",
     modelId: "llm-interactive",
     billed: false,
@@ -61,7 +145,7 @@ vi.mock("./model", async (importOriginal) => {
 });
 
 process.env.FLAKEGRAPH_ASK_READ_SLOTS = "3";
-const { PER_DOCUMENT_ATTEMPTS, documentContext, readEachDocument, renderFindings, renderStudies, studyFindings, studyFindingsFromOutput, withoutGaps } =
+const { PER_DOCUMENT_ATTEMPTS, documentContext, fairShares, mergeFindings, passagesShown, readEachDocument, renderFindings, renderStudies, sectionSources, studyFindings, studyFindingsFromOutput, withoutGaps } =
   await import("./per-document");
 
 const source = (id: string, name: string, text: string, group: string | null = null) => ({
@@ -103,6 +187,48 @@ describe("readEachDocument", () => {
   });
 });
 
+describe("readEachDocument with further sections", () => {
+  it("finds and reads a document's further sections only once its first reading bears on the question", async () => {
+    const more = { doc_s: 0, doc_t: 0 };
+    const further = (id: "doc_s" | "doc_t") => async () => {
+      more[id] += 1;
+      return [[{ page: 40, sectionPath: ["Annex"], text: "With irrigation the orchard also needed less fertiliser." }]];
+    };
+    const before = prompts.length;
+    const [bearing, silent] = await readEachDocument("What did irrigation change?", [
+      { ...source("doc_s", "Season report", "With irrigation the yield rose 12%."), moreSections: further("doc_s") },
+      { ...source("doc_t", "Soil notes", "Soil pH ranged from 5.5 to 7."), moreSections: further("doc_t") },
+    ]);
+
+    expect(more).toEqual({ doc_s: 1, doc_t: 0 });
+    expect(bearing?.sections).toEqual({ read: 2, failed: 0 });
+    expect(silent?.relevant).toBe(false);
+    expect(prompts.length - before).toBe(3);
+  });
+
+  it("chooses among many that bear on the question the ones the answer rests on, and reads those further", async () => {
+    const read: string[] = [];
+    const sources = ["north", "south", "east", "west"].map((name) => ({
+      ...source(`doc_${name}`, `Report ${name}`, "With irrigation the yield rose 12%."),
+      moreSections: async () => {
+        read.push(name);
+        return [[{ page: 9, sectionPath: ["Later"], text: "With irrigation the soil held." }]];
+      },
+    }));
+    chosen = [2, 4, 9];
+    const findings = await readEachDocument("What did irrigation change?", sources);
+    expect(read).toEqual(["south", "west"]);
+    expect(findings.map((finding) => finding.side ?? false)).toEqual([true, false, true, false]);
+
+    // Without a choice every document counts the same and none is read further.
+    read.length = 0;
+    chosen = null;
+    const unchosen = await readEachDocument("What did irrigation change?", sources);
+    expect(read).toEqual([]);
+    expect(unchosen.some((finding) => finding.side)).toBe(false);
+  });
+});
+
 describe("readEachDocument under load", () => {
   it("reads a document again when its call fails once", async () => {
     const [finding] = await readEachDocument("What did irrigation change?", [
@@ -134,6 +260,31 @@ describe("withoutGaps", () => {
     expect(withoutGaps("There is no information on Japan. The report does not specify a sample size.")).toBe("");
   });
 
+  it("drops what one document cannot settle about the others, and a closing clause saying so", () => {
+    expect(withoutGaps("It does not compare Brand A directly with Brand B.")).toBe("");
+    expect(
+      withoutGaps("Germination is 12% higher overall. The document does not compare its findings with other studies, so consistency cannot be assessed from it."),
+    ).toBe("Germination is 12% higher overall.");
+    expect(withoutGaps("It covers only growers on the plain, so it cannot say how planting differed across regions.")).toBe(
+      "It covers only growers on the plain.",
+    );
+  });
+
+  it("drops what a document holds none of, however it is put", () => {
+    expect(withoutGaps("The document reports no head-to-head comparison of Brand A with Brand B.")).toBe("");
+    expect(withoutGaps("This slide deck does not compare Brand A with Brand B.")).toBe("");
+    expect(withoutGaps("No direct Brand A comparison with Brand B is stated.")).toBe("");
+    expect(withoutGaps("This report does not study the role of Brand A before Brand B.")).toBe("");
+    expect(withoutGaps("The document reports no findings specifically on Brand A in children.")).toBe("");
+    expect(withoutGaps("No collective comparison across studies is made in this document.")).toBe("");
+    expect(withoutGaps("This report does not study Brand C; it surveys two co-operatives on Brand A.")).toBe("It surveys two co-operatives on Brand A.");
+    expect(withoutGaps("Brand B leads sowing in the north; the document does not compare Brand A with Brand C.")).toBe(
+      "Brand B leads sowing in the north.",
+    );
+    const finding = "The study reports no serious adverse events. No difference between arms was found.";
+    expect(withoutGaps(finding)).toBe(finding);
+  });
+
   it("keeps the document's statements about its own scope and gaps that carry a finding", () => {
     const scope = "No, the study did not include beekeepers; it surveyed nine growers.";
     expect(withoutGaps(scope)).toBe(scope);
@@ -150,6 +301,13 @@ describe("renderFindings", () => {
     relevant: true,
     answer: `${name} says yes.`,
     facts: [{ statement: "A fact.", quote: "the exact words", page: 2 }],
+  });
+
+  it("ends with what to write from them when the answer combines several documents", () => {
+    const findings = [finding("doc_a", "Orchard trial", null), finding("doc_b", "Soil survey", null)];
+    expect(renderFindings(findings, undefined, { combines: true }).split("\n").at(-1)).toContain("Write a full answer");
+    expect(renderFindings(findings)).not.toContain("Write a full answer");
+    expect(renderFindings(findings.slice(0, 1), undefined, { combines: true })).not.toContain("Write a full answer");
   });
 
   it("opens with problems in the question's assumptions and lists each document with its quotes", () => {
@@ -176,19 +334,16 @@ describe("renderFindings", () => {
     expect(text).toContain("Could not be read: Broken report");
   });
 
-  it("opens with the problems that documents bearing on the question raise, or those of the rest when none does", () => {
+  it("shows contradictions only when no document bears on the question", () => {
     const issue = { assumption: "It covered irrigation", verdict: "contradicted" as const, why: "pH only." };
     const bearing = renderFindings([{ ...finding("doc_a", "Orchard trial", null), premiseIssues: [issue] }]);
-    expect(bearing).toContain(
-      "## Problems with the question's assumptions - open the answer with these. Each is what one document states about itself; " +
-        "an assumption about the collection as a whole holds when any document listed below supports it\n" +
-        "- contradicted: \"It covered irrigation\" - pH only. (Orchard trial)",
-    );
-    expect(bearing.indexOf("Problems with")).toBeLessThan(bearing.indexOf("## Orchard trial"));
+    expect(bearing).not.toContain("Problems with the question's assumptions");
+    expect(bearing).not.toContain("It covered irrigation");
 
     const silent = renderFindings([
       { documentId: "doc_b", documentName: "Soil survey", relevant: false, answer: "", facts: [], premiseIssues: [issue] },
     ]);
+    expect(silent).toContain("Problems with the question's assumptions");
     expect(silent).toContain("- contradicted: \"It covered irrigation\" - pH only. (Soil survey)");
   });
 
@@ -256,5 +411,260 @@ describe("documentContext", () => {
     expect(context.startsWith("Document: Trial\n\nCard:\nTitle: Trial\n\n[p1]\nFirst passage.")).toBe(true);
     expect(context.length).toBeLessThanOrEqual(1_002);
     expect(context).toContain("[p2] Results");
+  });
+});
+
+describe("the reader's numbers", () => {
+  it("drops a fact or an answer sentence holding a number the document never states", async () => {
+    const [finding] = await readEachDocument("What did irrigation change?", [
+      source("doc_n", "Numbers report", "With irrigation the yield rose 12%."),
+    ]);
+    // 37 is in neither the passage nor the card: the sentence and the fact holding it go.
+    expect(finding?.answer).toBe("Irrigated plots yielded 12% more.");
+    expect(finding?.facts.map((fact) => fact.statement)).toEqual(["Yield rose 12% with irrigation."]);
+    expect(finding?.unverified).toBe(2);
+  });
+
+  it("compares numbers by their digits, so separators and decimals match", async () => {
+    const { numbersIn, verifyNumbers } = await import("./per-document");
+    expect([...numbersIn("1,001 respondents, 4.5% and 2020; 3 waves")]).toEqual(["1001", "45", "2020"]);
+    expect(verifyNumbers("It surveyed 1001 people. It ran 9 waves in 2021.", new Set(["1001"]))).toEqual({
+      text: "It surveyed 1001 people.",
+      dropped: 1,
+    });
+  });
+});
+
+describe("renderFindings with aspects, kinds and counts", () => {
+  it("lists the question's parts, marks each fact's part and kind, and counts the documents in code", () => {
+    const text = renderFindings(
+      [
+        {
+          documentId: "doc_a",
+          documentName: "Orchard trial",
+          group: "trial",
+          relevant: true,
+          answer: "Yield rose.",
+          facts: [{ statement: "Growers expect to irrigate more.", quote: "growers expect", page: 2, aspect: 2, kind: "expectation" }],
+        },
+        { documentId: "doc_b", documentName: "Soil survey", group: "soil", relevant: true, answer: "pH varied.", facts: [] },
+      ],
+      10,
+      { aspects: ["yield", "plans"], counts: true },
+    );
+    expect(text).toContain("chosen from the collection's 10");
+    expect(text).toContain("The question's parts - cover each");
+    expect(text).toContain("1. yield; 2. plans");
+    expect(text).toContain("- [p2] [part 2] (expectation) Growers expect to irrigate more.");
+    expect(text).toContain("The documents that bear on it, counted: 2 documents in 2 folders.");
+    expect(text).toContain("1. Orchard trial [folder trial]\n2. Soil survey [folder soil]");
+  });
+});
+
+describe("a failed reading's second try", () => {
+  it("reads half the passages within half the context", async () => {
+    const { smallerSource, PER_DOCUMENT_CONTEXT_CHAR_LIMIT } = await import("./per-document");
+    const passages = Array.from({ length: 5 }, (_, page) => ({ page, sectionPath: [], text: `p${page}` }));
+    const smaller = smallerSource({ documentId: "d", documentName: "D", card: null, group: null, passages });
+    expect(smaller.passages.map((passage) => passage.text)).toEqual(["p0", "p1", "p2"]);
+    expect(smaller.contextLimit).toBe(Math.floor(PER_DOCUMENT_CONTEXT_CHAR_LIMIT / 2));
+  });
+});
+
+describe("what a reading keeps", () => {
+  const read = (name: string, text = "Uptake rose in the north. Every region reported a rise in uptake over the period.") =>
+    readEachDocument("Where did uptake change?", [source(`doc_${name}`, name, text, "study-9")], { aspects: ["regions"] }).then(
+      (findings) => findings[0]!,
+    );
+
+  it("asks for the facts before the verdict", async () => {
+    await read("Topic report");
+    const format = formats.at(-1) as { schema?: { properties?: Record<string, unknown> } } | undefined;
+    expect(Object.keys(format?.schema?.properties ?? {})).toEqual(["facts", "answer", "premise_issues", "relevant"]);
+  });
+
+  it("cuts a reading over its bounds to them rather than failing it", async () => {
+    const finding = await read("Long report");
+    expect(finding.failure).toBeUndefined();
+    expect(finding.relevant).toBe(true);
+    expect(finding.answer.length).toBeLessThanOrEqual(900);
+    expect(finding.answer.endsWith(".")).toBe(true);
+    expect(finding.facts[0]).toMatchObject({ statement: "Uptake rose in the north.", page: 4, aspect: 1, kind: "other" });
+    expect(finding.facts[0]!.quote.length).toBeLessThanOrEqual(300);
+    expect(finding.facts[0]!.quote.startsWith("Uptake rose in the north.")).toBe(true);
+  });
+
+  it("keeps a document the reader calls silent silent, even when it listed facts, and counts those", async () => {
+    const finding = await read("Doubtful report", "Prepared by: Northwind Research");
+    expect(finding).toMatchObject({ relevant: false, answer: "", facts: [], silentWithFacts: true });
+
+    const topic = await read("Topic report");
+    expect(topic).toMatchObject({ relevant: false, answer: "", facts: [] });
+    expect(topic.silentWithFacts).toBeUndefined();
+  });
+
+  it("keeps the facts a reading cut off at its limit had written, without the one it was writing", async () => {
+    const finding = await read("Cut report");
+    expect(finding.failure).toBeUndefined();
+    expect(finding).toMatchObject({ relevant: true, salvaged: true });
+    expect(finding.facts.map((fact) => fact.statement)).toEqual(["Uptake rose in the north."]);
+    // The reader is shown the document's folder.
+    expect(prompts.at(-1)).toContain("Document: Cut report\\nFolder: study-9");
+  });
+});
+
+describe("readerOutput", () => {
+  it("leaves out malformed facts and issues and fills what is missing", async () => {
+    const { readerOutput } = await import("./per-document");
+    expect(readerOutput("not an object")).toBeNull();
+    expect(
+      readerOutput({
+        facts: [{ statement: "Kept.", page: 2.7 }, { quote: "no statement" }, "text", { statement: " " }],
+        premise_issues: [
+          { assumption: "It ran in 2020", verdict: "maybe", why: "x" },
+          { assumption: "It sampled growers", verdict: "unsupported", why: "not stated" },
+          { assumption: "It covered rice", verdict: "contradicted" },
+        ],
+      }),
+    ).toEqual({
+      facts: [{ statement: "Kept.", quote: "", page: 2, aspect: 0, kind: "other" }],
+      answer: "",
+      // Only a contradiction is an issue: a document that does not state something does not refute it.
+      premiseIssues: [{ assumption: "It covered rice", verdict: "contradicted", why: "" }],
+      relevant: null,
+    });
+  });
+
+  it("drops the sentence a cut-off answer was writing", async () => {
+    const { salvageReading } = await import("./per-document");
+    const salvaged = await salvageReading('Here it is: {"facts": [], "answer": "Uptake rose. It fell in the so');
+    expect(salvaged?.answer).toBe("Uptake rose.");
+    expect(await salvageReading("no json at all")).toBeNull();
+    expect(await salvageReading('{"facts": [], "answer": ""}')).toBeNull();
+  });
+});
+
+describe("reading a long document in sections", () => {
+  const passage = (page: number, text: string) => ({ page, sectionPath: ["Results"], text });
+  const source = {
+    documentId: "doc_manual",
+    documentName: "harbour-manual.pdf",
+    card: "Prepared by: Example Harbour Authority",
+    group: "Manuals",
+    passages: [passage(1, "Lantern sales rose by twelve percent.")],
+    sections: [[passage(400, "Quay traffic doubled in May.")], [], [passage(900, "Kite festivals moved inland.")]],
+  };
+
+  it("reads each section once, the card only with the first, each told its place", () => {
+    const parts = sectionSources(source);
+    expect(parts.map((part) => part.part)).toEqual([
+      { index: 1, of: 3 },
+      { index: 2, of: 3 },
+      { index: 3, of: 3 },
+    ]);
+    expect(parts.map((part) => part.card)).toEqual([source.card, null, null]);
+    expect(parts[1]!.passages[0]!.page).toBe(400);
+    expect(documentContext(parts[2]!)).toContain("This is reading 3 of 3 of this document");
+    expect(sectionSources({ ...source, sections: [] })).toHaveLength(1);
+  });
+
+  it("merges what the readings found, without repeats, and counts them", () => {
+    const fact = (statement: string) => ({ statement, quote: statement, page: 1, aspect: 0, kind: "result" as const });
+    const base = { documentId: "doc_manual", documentName: "harbour-manual.pdf" };
+    const merged = mergeFindings([
+      { ...base, relevant: true, answer: "Sales rose.", facts: [fact("Sales rose 12%.")], premiseIssues: [] },
+      { ...base, relevant: false, answer: "", facts: [] },
+      { ...base, relevant: true, answer: "Traffic doubled.", facts: [fact("Sales rose 12%."), fact("Traffic doubled.")] },
+      { ...base, relevant: false, answer: "", facts: [], failure: "timed out" },
+    ]);
+    expect(merged.relevant).toBe(true);
+    expect(merged.facts.map((item) => item.statement)).toEqual(["Sales rose 12%.", "Traffic doubled."]);
+    const inTurn = mergeFindings([
+      { ...base, relevant: true, answer: "", facts: [fact("Sales rose."), fact("Costs fell.")] },
+      { ...base, relevant: true, answer: "", facts: [fact("Traffic doubled.")] },
+    ]);
+    expect(inTurn.facts.map((item) => item.statement)).toEqual(["Sales rose.", "Traffic doubled.", "Costs fell."]);
+    expect(merged.answer).toBe("Sales rose.");
+    expect(merged.silentWithFacts).toBeUndefined();
+    expect(merged.failure).toBeUndefined();
+    expect(merged.sections).toEqual({ read: 4, failed: 1 });
+    const allFailed = mergeFindings([
+      { ...base, relevant: false, answer: "", facts: [], failure: "timed out" },
+      { ...base, relevant: false, answer: "", facts: [], failure: "timed out" },
+    ]);
+    expect(allFailed.failure).toBe("timed out");
+  });
+});
+
+describe("what a reading is shown", () => {
+  it("counts only the passages its room holds whole, so the rest are still to be read", () => {
+    const passage = (text: string) => ({ page: 1, sectionPath: [], text });
+    const source = { documentId: "d", documentName: "Field notes", card: null, group: null, passages: ["a", "b", "c", "d"].map((letter) => passage(letter.repeat(500))) };
+    expect(passagesShown(source, 1_800)).toBe(3);
+    expect(passagesShown(source, 10_000)).toBe(4);
+    expect(documentContext(source, 1_800)).not.toContain("d".repeat(500));
+  });
+});
+
+describe("packing a document's further passages into sections", () => {
+  it("fills each section to a reading's size and stops at the document's limit", async () => {
+    const { packSections } = await import("./tools");
+    const passage = (text: string) => ({ page: 1, sectionPath: [], text });
+    expect(packSections([passage("a".repeat(600)), passage("b".repeat(600)), passage("c".repeat(600))], 1300).map((section) => section.length)).toEqual([2, 1]);
+    const many = Array.from({ length: 40 }, () => passage("x".repeat(900)));
+    expect(packSections(many, 1000)).toHaveLength(5);
+  });
+});
+
+describe("fitting findings to a budget", () => {
+  it("gives every block what it needs when all fit, and else the same fraction of it", () => {
+    const blocks = (sizes: number[]) => sizes.map((size) => ({ size }));
+    expect(fairShares(blocks([100, 1_000, 5_000]), 6_100)).toEqual([100, 1_000, 5_000]);
+    expect(fairShares(blocks([100, 1_000, 5_000]), 3_050)).toEqual([50, 500, 2_500]);
+    expect(fairShares(blocks([600, 600, 600]), 900)).toEqual([300, 300, 300]);
+  });
+
+  it("serves the documents whose own work is on the question before those that only touch on it", () => {
+    const central = { size: 600 };
+    const side = { size: 1_000, side: true };
+    expect(fairShares([central, side, side], 2_600)).toEqual([600, 1_000, 1_000]);
+    expect(fairShares([central, side, side], 1_600)).toEqual([600, 500, 500]);
+    // Those that touch on it keep a quarter of the room.
+    expect(fairShares([central, central, side, side], 1_000)).toEqual([375, 375, 125, 125]);
+    expect(fairShares([side, side], 1_000)).toEqual([500, 500]);
+  });
+
+  it("keeps every document that bears on the question, however many facts they hold", () => {
+    const fact = (index: number) => ({ statement: `Finding number ${index} about lanterns.`, quote: "x".repeat(200), page: index, aspect: 0, kind: "result" as const });
+    const findings = Array.from({ length: 30 }, (_, index) => ({
+      documentId: `doc_${index}`,
+      documentName: `report-${index}.pdf`,
+      relevant: true,
+      answer: `Report ${index} found that lantern sales rose.`,
+      facts: Array.from({ length: 16 }, (_, at) => fact(at)),
+    }));
+    // Facts lose their quotes before any is left out, and every document stays.
+    const roomy = renderFindings(findings, undefined, { charBudget: 30_000 });
+    expect(roomy.length).toBeLessThan(33_000);
+    expect(roomy).not.toContain("x".repeat(200));
+    expect(roomy).not.toContain("left out for length");
+    const tight = renderFindings(findings, undefined, { charBudget: 12_000 });
+    for (let index = 0; index < 30; index += 1) expect(tight).toContain(`report-${index}.pdf (doc_${index})`);
+    expect(tight).toContain("left out for length");
+  });
+
+  it("leaves a document that found much on the question as much of it as the ones that found little", () => {
+    const fact = (index: number) => ({ statement: `Finding number ${index} about lanterns.`, quote: "", page: index, aspect: 0, kind: "result" as const });
+    const report = (index: number, facts: number) => ({
+      documentId: `doc_${index}`,
+      documentName: `report-${index}.pdf`,
+      relevant: true,
+      answer: `Report ${index} found that lantern sales rose.`,
+      facts: Array.from({ length: facts }, (_, at) => fact(at)),
+    });
+    const findings = [report(0, 60), ...Array.from({ length: 20 }, (_, index) => report(index + 1, 3))];
+    const text = renderFindings(findings, undefined, { charBudget: 4_000 });
+    const block = text.slice(text.indexOf("report-0.pdf"), text.indexOf("report-1.pdf"));
+    expect((block.match(/Finding number/g) ?? []).length).toBeGreaterThan(20);
   });
 });

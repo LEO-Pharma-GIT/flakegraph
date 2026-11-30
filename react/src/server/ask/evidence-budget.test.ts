@@ -3,7 +3,7 @@ import { MockLanguageModelV4 } from "ai/test";
 import type { LanguageModelV4CallOptions } from "@ai-sdk/provider";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { GRAPH_SEARCH_CONTEXT_CHAR_BUDGET } from "./constants";
+import { AGENT_MAX_STEPS, GRAPH_SEARCH_CONTEXT_CHAR_BUDGET } from "./constants";
 import { budgetedTools, EvidenceBudget, renderForModel } from "./evidence-budget";
 import { createAskTools } from "./tools";
 import type { GraphDataset } from "../protocol/schema";
@@ -132,7 +132,7 @@ describe("a question that never stops searching", () => {
 
     expect(result.text).toBe("From what was found.");
     // One call classifies the question, then one per step.
-    expect(calls).toHaveLength(9);
+    expect(calls).toHaveLength(AGENT_MAX_STEPS + 1);
     expect(calls.at(-1)?.toolChoice).toEqual({ type: "none" });
     expect(calls.at(-1)?.prompt.at(-1)).toMatchObject({ role: "user" });
     expect(calls.at(-2)?.toolChoice).not.toEqual({ type: "none" });

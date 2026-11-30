@@ -36,7 +36,7 @@ Given a description of the graph someone wants, propose the entity types and rel
 
 // A reasoning model behind the gateway takes tens of seconds to write a
 // proposal; the button says it is working.
-const PROPOSAL_TIMEOUT_MS = 90_000;
+const PROPOSAL_TIMEOUT_MS = 10 * 60_000;
 const PROPOSAL_MAX_OUTPUT_TOKENS = 4_096;
 
 export interface OntologyProposalResult extends OntologyProposal {

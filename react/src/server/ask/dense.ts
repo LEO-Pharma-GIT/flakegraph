@@ -2,6 +2,7 @@ import { embed } from "ai";
 import { readChunkVectors, type ChunkVectors } from "../chunk-vectors";
 import { retrievalSource } from "../graph-retrieval";
 import type { GraphDataset } from "../protocol/schema";
+import { breakerFor } from "./breaker";
 import { ASK_EMBEDDING_TIMEOUT_MS } from "./constants";
 import type { AskEmbedding } from "./embedding-model";
 import { errorMessage } from "./errors";
@@ -84,6 +85,16 @@ export function chunkVectors(dataset: GraphDataset): Promise<ChunkVectors | null
   return pending;
 }
 
+/**
+ * The configured question embedding model for a graph: the one its chunks were
+ * embedded with, else the first configured, which dense search then refuses
+ * with the reason.
+ */
+export function askEmbeddingFor(dataset: GraphDataset, embeddings: readonly AskEmbedding[]): AskEmbedding | null {
+  const recorded = recordedEmbedding(dataset).model;
+  return (recorded ? embeddings.find((embedding) => sameEmbeddingModel(embedding.modelId, recorded)) : undefined) ?? embeddings[0] ?? null;
+}
+
 /** Why dense search cannot run for this graph and model, before any vector is read; null when it can. */
 export function denseBlocker(dataset: GraphDataset, embedding: AskEmbedding | null): DenseFallback | null {
   if (!embedding) {
@@ -108,6 +119,50 @@ export interface DenseRankingOptions {
   limit: number;
   allow?: (chunk: number) => boolean;
   abortSignal?: AbortSignal;
+}
+
+const QUERY_EMBEDDINGS_KEPT = 512;
+// Per model object: two models configured under one name are still two vector spaces.
+const queryEmbeddingsByModel = new WeakMap<object, Map<string, Promise<number[]>>>();
+
+/**
+ * A query's embedding, kept for the queries asked most recently: a question
+ * reading many documents searches each with the same words, and each part of
+ * the question again, so most searches would otherwise embed text already
+ * embedded. A failed embedding is not kept.
+ */
+export async function queryEmbedding(embedding: AskEmbedding, query: string, abortSignal?: AbortSignal): Promise<number[]> {
+  let queryEmbeddings = queryEmbeddingsByModel.get(embedding.model as object);
+  if (!queryEmbeddings) {
+    queryEmbeddings = new Map();
+    queryEmbeddingsByModel.set(embedding.model as object, queryEmbeddings);
+  }
+  const kept = queryEmbeddings;
+  let pending = kept.get(query);
+  if (!pending) {
+    // A server that just failed is not waited on again: every search would wait out the timeout.
+    const breaker = breakerFor(`question embedding with ${embedding.modelId}`);
+    if (!breaker.allows()) {
+      throw new Error("the embedding server failed moments ago");
+    }
+    const signal = abortSignal
+      ? AbortSignal.any([abortSignal, AbortSignal.timeout(ASK_EMBEDDING_TIMEOUT_MS)])
+      : AbortSignal.timeout(ASK_EMBEDDING_TIMEOUT_MS);
+    // One attempt: a retry would spend the time the timeout is there to save.
+    pending = embed({ model: embedding.model, value: query, abortSignal: signal, maxRetries: 0 }).then((result) => result.embedding);
+    pending.then(
+      () => breaker.succeeded(),
+      (error: unknown) => {
+        kept.delete(query);
+        if (!abortSignal?.aborted) breaker.failed(errorMessage(error));
+      },
+    );
+    kept.set(query, pending);
+    if (kept.size > QUERY_EMBEDDINGS_KEPT) {
+      kept.delete(kept.keys().next().value!);
+    }
+  }
+  return pending;
 }
 
 /**
@@ -140,11 +195,7 @@ export async function denseRanking(
   }
   let queryVector: number[];
   try {
-    const signal = options.abortSignal
-      ? AbortSignal.any([options.abortSignal, AbortSignal.timeout(ASK_EMBEDDING_TIMEOUT_MS)])
-      : AbortSignal.timeout(ASK_EMBEDDING_TIMEOUT_MS);
-    // One attempt: a retry would spend the time the timeout is there to save.
-    queryVector = (await embed({ model: options.embedding.model, value: query, abortSignal: signal, maxRetries: 0 })).embedding;
+    queryVector = await queryEmbedding(options.embedding, query, options.abortSignal);
   } catch (error) {
     return fallBack("embed_failed", dataset, errorMessage(error));
   }

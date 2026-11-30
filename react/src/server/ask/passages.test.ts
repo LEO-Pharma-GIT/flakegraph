@@ -1,12 +1,14 @@
 import { MockEmbeddingModelV4 } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { VectorBuilder } from "../chunk-vectors";
+import { resetBreakers } from "./breaker";
 import { attachRetrievalSource } from "../graph-retrieval";
 import type { GraphDataset } from "../protocol/schema";
-import { attachChunkVectors, recordedEmbedding, resetDenseReports, sameEmbeddingModel } from "./dense";
+import { askEmbeddingFor, attachChunkVectors, recordedEmbedding, resetDenseReports, sameEmbeddingModel } from "./dense";
 import { resetAskEmbedding, type AskEmbedding } from "./embedding-model";
 import { renderForModel } from "./evidence-budget";
 import { groundingFromToolOutput } from "./grounding";
+import type { PassageReranker } from "./passage-rerank";
 import { leadingContext, searchPassages, trailingContext } from "./passages";
 import { searchEvidence } from "./retrieve";
 import { ASK_TOOL_NAMES, createAskTools } from "./tools";
@@ -108,6 +110,57 @@ describe("passage search", () => {
   });
 });
 
+describe("reranking", () => {
+  const reverse = (calls: string[][]): PassageReranker => ({
+    modelId: "test-reranker",
+    async rerank(_query, texts) {
+      calls.push([...texts]);
+      return texts.map((_, index) => ({ position: texts.length - 1 - index, score: index === 0 ? 0.9 : 0.1 }));
+    },
+  });
+
+  it("lets the reranker order more candidates than are returned", async () => {
+    const calls: string[][] = [];
+    const fused = ids(await searchPassages(fixture(), { query: "lantern harbour dunes kelp", topK: 2, embedding: null, reranker: null }));
+    const reranked = ids(await searchPassages(fixture(), { query: "lantern harbour dunes kelp", topK: 2, embedding: null, reranker: reverse(calls) }));
+    expect(calls[0]!.length).toBeGreaterThan(2);
+    expect(reranked).toHaveLength(2);
+    expect(reranked).not.toEqual(fused);
+    // The reranker sees each passage under its document's name and its headings.
+    expect(calls[0]!.some((text) => /^[\w-]+\.\w+\nResults\n/.test(text))).toBe(true);
+  });
+
+  it("keeps only passages the reranker scores at least the minimum, and says it reranked", async () => {
+    const result = await searchPassages(fixture(), { query: "lantern harbour dunes kelp", topK: 10, embedding: null, reranker: reverse([]), minScore: 0.5 });
+    expect(result.reranked).toBe(true);
+    expect(result.passages).toHaveLength(1);
+    expect(result.passages[0]!.relevance).toBe(0.9);
+    const without = await searchPassages(fixture(), { query: "lantern harbour", topK: 10, embedding: null, reranker: null, minScore: 0.5 });
+    expect(without.reranked).toBe(false);
+  });
+
+  it("keeps the fused order when the reranker fails", async () => {
+    const failing: PassageReranker = { modelId: "down", rerank: async () => null };
+    const fused = ids(await searchPassages(fixture(), { query: "lantern harbour", topK: 2, embedding: null, reranker: null }));
+    expect(ids(await searchPassages(fixture(), { query: "lantern harbour", topK: 2, embedding: null, reranker: failing }))).toEqual(fused);
+  });
+});
+
+describe("the embedding model for a graph", () => {
+  const model = (modelId: string): AskEmbedding => ({ model: {} as AskEmbedding["model"], modelId, provider: "openai" });
+
+  it("is the configured model the graph's chunks were embedded with", () => {
+    const dataset = { ...fixture(), graphMetrics: { embedding: { model: "Org/Embedder-Large", dimension: 1024 } } };
+    expect(askEmbeddingFor(dataset, [model("org/embedder-small"), model("embedder-large")])?.modelId).toBe("embedder-large");
+  });
+
+  it("is the first configured when none matches, so dense search refuses it", () => {
+    const dataset = { ...fixture(), graphMetrics: { embedding: { model: "Other", dimension: 8 } } };
+    expect(askEmbeddingFor(dataset, [model("a"), model("b")])?.modelId).toBe("a");
+    expect(askEmbeddingFor(dataset, [])).toBeNull();
+  });
+});
+
 describe("neighbour expansion", () => {
   it("adds the neighbours of the same document without repeating what overlaps", async () => {
     const result = await searchPassages(fixture(), { query: "harbour traffic quay", expand: true, topK: 1, embedding: null });
@@ -177,6 +230,7 @@ describe("dense retrieval", () => {
   let info: MockInstance<typeof console.info>;
   beforeEach(() => {
     resetDenseReports();
+    resetBreakers();
     info = vi.spyOn(console, "info").mockImplementation(() => {});
   });
   afterEach(() => info.mockRestore());
@@ -216,6 +270,15 @@ describe("dense retrieval", () => {
     await searchPassages(cases[0]![1], { query: "estuary", embedding: null });
     expect(info.mock.calls).toHaveLength(6);
     expect(logged.every((line) => line.includes("BM25 alone"))).toBe(true);
+  });
+
+  it("embeds a query once however many searches ask it", async () => {
+    const model = embedding([0, 1, 0]);
+    const dataset = withVectors(fixture());
+    await searchPassages(dataset, { query: "estuary once", embedding: model });
+    await searchPassages(dataset, { query: "estuary once", embedding: model });
+    await searchPassages(dataset, { query: "estuary twice", embedding: model });
+    expect((model.model as MockEmbeddingModelV4).doEmbedCalls).toHaveLength(2);
   });
 
   it("reads the recorded model from graph metrics, then the run report", () => {
@@ -270,6 +333,16 @@ describe("the searchPassages tool", () => {
       code: "GRAPH_DOCUMENT_SCOPE_MISMATCH",
       unknownDocumentIds: ["doc_missing"],
     });
+    const named = (await tools.searchPassages.execute!({ query: "dunes", documentIds: ["doc_b", "doc_missing"] }, options)) as {
+      passages: { documentId: string }[];
+    };
+    expect(named.passages.length).toBeGreaterThan(0);
+    expect(named.passages.every((passage) => passage.documentId === "doc_b")).toBe(true);
+    // The name a passage gives a document, where its id belongs, means that document.
+    for (const given of ["dune-notes.pdf", "Field notes/dune-notes.pdf", "dune-notes.pdf (doc_b)"]) {
+      const byName = (await tools.searchPassages.execute!({ query: "dunes", documentIds: [given] }, options)) as { passages: { documentId: string }[] };
+      expect(byName.passages.every((passage) => passage.documentId === "doc_b")).toBe(true);
+    }
     expect(await tools.searchPassages.execute!({ query: "zeppelin" }, options)).toMatchObject({ code: "GRAPH_EMPTY_RESULT" });
   });
 

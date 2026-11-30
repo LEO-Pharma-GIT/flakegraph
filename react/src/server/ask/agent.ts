@@ -4,23 +4,26 @@ import { isStepCount, ToolLoopAgent } from "ai";
 import { AGENT_MAX_STEPS, ASK_ANSWER_BY_MS, ASK_ANSWER_MAX_OUTPUT_TOKENS } from "./constants";
 import { AskModelMissingError } from "./errors";
 import { budgetedTools, EvidenceBudget } from "./evidence-budget";
-import { resolveAskModel } from "./model";
+import { answerModel, resolveAskModel } from "./model";
 import { classifyQuestion, scopeNote, spansDocuments } from "./question-scope";
 import { createAskTools, type AskQuestionContext, type AskToolSession } from "./tools";
 
 export { AskModelMissingError } from "./errors";
 
+const ANSWER_NOW =
+  "Stop searching and write your final answer now from what the tools returned. Say plainly what you could not find or check.";
 // The steps after the first that still ask for the documents to be read, before
 // the model is left to choose: a few at most, each one tool call.
 const MAX_READ_ATTEMPTS = 3;
-const ANSWER_NOW =
-  "Stop searching and write your final answer now from what the tools returned. Say plainly what you could not find or check.";
+const READ_THE_DOCUMENT =
+  "Read the document this question is about with readEachDocument: pass its documentId from the passages found, and the question as asked.";
 
 export function createAskAgent(session: AskToolSession) {
   const model = resolveAskModel();
   if (!model) {
     throw new AskModelMissingError();
   }
+  const writer = answerModel(model);
   const budget = new EvidenceBudget();
   const question: AskQuestionContext = {};
   const tools = budgetedTools(createAskTools({ ...session, question }), budget);
@@ -45,8 +48,10 @@ Rules:
 - If the user names a document, find its exact id with findDocuments or listDocuments and pass it in documentIds. Do not guess ids.
 - For an answer that spans documents, account for every document that bears on it: name each one and what it says. Count by listing, never by estimate.
 - Give numbers exactly as the documents state them, with their units, base and period. A chart value marked as estimated from an image is approximate; say so.
-- If the question assumes something the documents contradict or do not support - a study, a result, a number, a comparison - say so plainly in your first sentence, then answer only what the documents do support. Never answer as if a false assumption were true. An assumption about what the collection holds stands when any document supports it: one document that does not mention it does not contradict it.
-- Documents that sit in one folder are usually one study, project or case. When a question counts studies, projects or cases, count folders, not files, list them, and say what you counted. When it counts or ranks documents by who prepared them, when, where or whom they sampled, take the number from countDocuments and name the documents.
+- If the question assumes something a document states the opposite of - a study, a result, a number, a comparison - say so plainly in your first sentence, then answer only what the documents do support. Never answer as if a false assumption were true. An assumption the documents do not mention is not false: answer with what they do show, and say plainly what they do not cover. An assumption about what the collection holds stands when any document supports it: one document that does not mention it does not contradict it.
+- Read the question in its plain sense, never more narrowly. A study qualifies when the documents show it did or covered what the question names, even as one part of a broader study or for one group among several; add no condition the question does not state. A question about what studies show together or consistently asks for what recurs across them, with their differences - not for identical results, or for one study that measured exactly that.
+- Give something as a reason for, cause of or effect of something else only when a document presents it so. What holds people back from starting, extending or adopting something is not a reason they stop it, a preference for an alternative is not a switch away, and a change reported without a reason has none: say so.
+- Documents that sit in one folder are usually one study, project or case. When a question counts studies, projects or cases, count folders, not files, list them, and say what you counted. When it counts or ranks documents by who prepared them, when, where or whom they sampled, take the number from countDocuments and name the documents. A total you state is the number of items you list: number the list, and count it again before you give the total.
 - If the documents do not contain the answer, say it is not in this graph. Never answer from general knowledge.
 - Cite only what tools returned. Name entities exactly as returned. Keep answers concise.
 - Write only the final answer as text. Do not narrate your searches or plans.
@@ -63,27 +68,41 @@ Rules:
         // Decided once, before any search: whether the answer must account
         // for document after document, and what the question takes for
         // granted. Such a question starts by reading the documents one by one.
-        question.scope = await classifyQuestion(lastUserText(messages));
+        question.asked = lastUserText(messages);
+        question.scope = await classifyQuestion(question.asked);
+        const note = scopeNote(question.scope);
+        // One about a single document starts from its text: a catalogue card
+        // summarises a document, and an answer written from it alone denies
+        // what the card leaves out.
+        const first = spansDocuments(question.scope) ? "readEachDocument" : question.scope.scope === "one_document" ? "searchPassages" : null;
+        if (first) {
+          return {
+            ...only(first),
+            ...(note ? { messages: [...messages, { role: "user", content: note }] } : {}),
+          };
+        }
+        return note ? { messages: [...messages, { role: "user", content: note }] } : undefined;
       }
-      const note = question.scope ? scopeNote(question.scope) : null;
-      // An engine may call another tool than the one a step is limited to -
-      // Inkling's does for one question in four, and that tool still runs - so
-      // until the documents have been read, the next steps ask for it again.
-      const read = steps.some((step) => step.toolCalls.some((call) => call.toolName === "readEachDocument"));
-      if (question.scope && spansDocuments(question.scope) && !read && stepNumber <= MAX_READ_ATTEMPTS) {
+      // Whichever tool it called first, a question whose answer spans documents
+      // reads them one by one, and one about a single document reads it once
+      // its passages show which document that is: one search answers the part
+      // its words name and misses the rest. An engine may call another tool
+      // than the one a step is limited to - Inkling's does for one question in
+      // four - so the read is asked for again until it is made.
+      const scope = question.scope;
+      const read = !scope ? null : spansDocuments(scope) ? scopeNote(scope) : scope.scope === "one_document" ? READ_THE_DOCUMENT : null;
+      const made = steps.some((step) => step.toolCalls.some((call) => call.toolName === "readEachDocument"));
+      if (read && !made && stepNumber <= MAX_READ_ATTEMPTS) {
         return {
           ...only("readEachDocument"),
-          ...(note ? { messages: [...messages, { role: "user", content: note }] } : {}),
+          messages: [...messages, { role: "user", content: read }],
         };
-      }
-      if (stepNumber === 0) {
-        return note ? { messages: [...messages, { role: "user", content: note }] } : undefined;
       }
       const lastStep = stepNumber >= AGENT_MAX_STEPS - 1;
       if (!lastStep && !budget.spent && Date.now() - startedAt < ASK_ANSWER_BY_MS) {
-        return undefined;
+        return { model: writer };
       }
-      return { toolChoice: "none", messages: [...messages, { role: "user", content: ANSWER_NOW }] };
+      return { model: writer, toolChoice: "none", messages: [...messages, { role: "user", content: ANSWER_NOW }] };
     },
   });
 }
@@ -94,7 +113,7 @@ Rules:
  * call one. An engine may stream past a forced choice, as vLLM does for some
  * models, and call a tool it was not offered, which still runs; required to
  * call that one by name, the stream would also report the step as failed, and
- * the answer lose what each document says.
+ * the answer lose its check.
  */
 function only<T extends string>(toolName: T) {
   return { toolChoice: "required" as const, activeTools: [toolName] };

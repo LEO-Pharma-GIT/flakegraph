@@ -15,21 +15,31 @@ import {
   TOOL_NEIGHBORHOOD_RELATION_MAX,
   TOOL_RELATION_SEGMENT_CHAR_LIMIT,
 } from "./constants";
-import { prepareDense } from "./dense";
-import { resolveAskEmbedding } from "./embedding-model";
+import { askEmbeddingFor, prepareDense } from "./dense";
+import { resolveAskEmbeddings } from "./embedding-model";
 import { formatGraphSearch, hasGraphHit } from "./format";
 import { graphSearch } from "./graph-search";
 import { structuredObservation } from "./observations";
-import { searchPassages } from "./passages";
+import { documentPassageCount, searchPassages, type PassageHit } from "./passages";
 import { documentRecords, ORGANIZATION_ROLES, renderRecord } from "./card-record";
-import { CATALOGUE_GROUPS, findDocuments, queryCatalogue, renderCards, renderCatalogueQuery } from "./catalogue";
-import type { QuestionScope } from "./question-scope";
+import { selectDocuments } from "./select-documents";
+import { CATALOGUE_GROUPS, findDocuments, queryCatalogue, recordedRole, renderCards, renderCatalogueQuery } from "./catalogue";
+import { spansDocuments, type QuestionScope } from "./question-scope";
 import {
+  PER_DOCUMENT_CONTEXT_CHAR_LIMIT,
   PER_DOCUMENT_MAX_DOCUMENTS,
+  PER_DOCUMENT_MAX_SECTIONS,
   PER_DOCUMENT_PASSAGES,
+  PER_DOCUMENT_PASSAGES_PER_ASPECT,
+  REREAD_PASSAGES,
+  REREAD_CONTEXT_CHAR_LIMIT,
+  SECTION_CANDIDATES,
+  SECTION_MIN_SCORE,
+  passagesShown,
   readEachDocument,
   renderFindings,
   studyFindings,
+  type DocumentPassage,
   type PerDocumentSource,
 } from "./per-document";
 import {
@@ -51,6 +61,8 @@ import type { AskScope, QueryMode, SearchProgressUpdate } from "./types";
  * filled in on its first step and read by the tools that need it.
  */
 export interface AskQuestionContext {
+  /** The question as the user asked it. */
+  asked?: string;
   scope?: QuestionScope;
 }
 
@@ -88,7 +100,7 @@ export function createAskTools(input: AskToolSession) {
   // Passages are searched in the graph as loaded, whose index is built once
   // and kept, and narrowed to the scope by id: a scoped copy would rebuild
   // the index for every question and lose the chunks' section headings.
-  const embedding = resolveAskEmbedding();
+  const embedding = askEmbeddingFor(input.dataset, resolveAskEmbeddings());
   prepareDense(input.dataset, embedding);
   const scopedChunkIds = input.scope?.search || input.scope?.communityIds?.length
     ? new Set(session.dataset.chunks.map((chunk) => String(chunk.id ?? chunk.chunk_id ?? "")))
@@ -96,10 +108,22 @@ export function createAskTools(input: AskToolSession) {
   const documentScope = (documentIds: string[] | undefined) => {
     const available = listGraphDocuments(session.dataset);
     const availableIds = new Set(available.map((document) => document.id));
+    // A model often passes what a passage or card calls a document - its name,
+    // alone or with its folder or id - where the id belongs.
+    documentIds = documentIds?.map((given) => {
+      if (availableIds.has(given)) return given;
+      const meant = available.filter(
+        (document) => given === document.title || given.endsWith(`/${document.title}`) || given.includes(document.id) || (given.length >= 16 && document.id.includes(given)),
+      );
+      return meant.length === 1 ? meant[0]!.id : given;
+    });
     const unknownDocumentIds = (documentIds ?? []).filter((id) => !availableIds.has(id));
-    if (unknownDocumentIds.length > 0) {
+    // An id the graph does not hold, beside ones it does, is passed over: a
+    // model that misremembers one id still reads the documents it named right.
+    if (unknownDocumentIds.length > 0 && unknownDocumentIds.length === documentIds?.length) {
       return { mismatch: { requestedDocumentIds: documentIds, unknownDocumentIds, availableDocuments: available } };
     }
+    documentIds = documentIds?.filter((id) => availableIds.has(id));
     // An empty list from the model means no restriction, as an omitted one does.
     const merged = intersectIds(documentIds?.length ? documentIds : undefined, session.scope?.documentIds);
     if (documentIds?.length && session.scope?.documentIds?.length && (!merged || merged.length === 0)) {
@@ -120,32 +144,6 @@ export function createAskTools(input: AskToolSession) {
       citation.documentId || (citation.entityId ? (entityDocuments.get(citation.entityId) ?? "") : "");
     const documentName = documentNames.get(documentId);
     return { ...citation, documentId, ...(documentName ? { documentName } : {}) };
-  };
-  // The documents a question spanning several of them reads, when it names
-  // none: all of them when the graph is small enough, otherwise those whose
-  // cards match its words, then those holding its best passages.
-  const candidateDocuments = async (words: string) => {
-    const all = findDocuments(session.dataset, { limit: PER_DOCUMENT_MAX_DOCUMENTS });
-    if (all.total <= PER_DOCUMENT_MAX_DOCUMENTS) {
-      return all.cards;
-    }
-    const byCard = findDocuments(session.dataset, { query: words, limit: PER_DOCUMENT_MAX_DOCUMENTS }).cards;
-    const chosen = new Map(byCard.map((card) => [card.documentId, card]));
-    if (chosen.size < PER_DOCUMENT_MAX_DOCUMENTS) {
-      const found = await searchPassages(input.dataset, {
-        query: words,
-        topK: PER_DOCUMENT_MAX_DOCUMENTS * 2,
-        chunkIds: scopedChunkIds,
-        embedding,
-      });
-      const held = new Set(found.passages.map((passage) => passage.documentId));
-      const cards = findDocuments(session.dataset, { documentIds: [...held], limit: PER_DOCUMENT_MAX_DOCUMENTS }).cards;
-      for (const card of cards) {
-        if (chosen.size >= PER_DOCUMENT_MAX_DOCUMENTS) break;
-        chosen.set(card.documentId, card);
-      }
-    }
-    return [...chosen.values()];
   };
   return {
     searchPassages: tool({
@@ -251,15 +249,45 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
         query: z.string().optional().describe("Words to find each document's relevant passages; defaults to the question."),
         documentIds: z.array(z.string().min(1)).max(PER_DOCUMENT_MAX_DOCUMENTS).optional(),
       }),
-      execute: async ({ question, query, documentIds }, options) => {
-        const scoped = documentScope(documentIds);
+      execute: async ({ question: worded, query, documentIds }, options) => {
+        const question = readingQuestion(session.question?.asked, worded);
+        const named = documentScope(documentIds);
+        // A question that spans documents is read from the pipeline's own
+        // selection before the model has seen any id: ones it made up are
+        // passed over, where refusing the call leaves the question unread.
+        const scoped =
+          named.mismatch && session.question?.scope && spansDocuments(session.question.scope) ? documentScope(undefined) : named;
         if (scoped.mismatch) {
           return structuredObservation("GRAPH_DOCUMENT_SCOPE_MISMATCH", scoped.mismatch);
         }
         const words = query?.trim() || question;
-        const chosen = scoped.documentIds?.length
+        // A question that spans documents always gets the pipeline's own
+        // selection. Documents the model names are read too, first, but never
+        // instead: a model that picks a few from the catalogue would otherwise
+        // decide alone which studies the answer can draw on. Only a scope the
+        // asker set (a perspective, chosen documents) limits what is read.
+        const picked = scoped.documentIds?.length
           ? findDocuments(session.dataset, { documentIds: scoped.documentIds, limit: PER_DOCUMENT_MAX_DOCUMENTS }).cards
-          : await candidateDocuments(words);
+          : [];
+        const askerScoped = Boolean(session.scope?.documentIds?.length);
+        // Naming several documents is the model's own word that the question spans them, whatever it was classified as.
+        const spans = session.question?.scope ? spansDocuments(session.question.scope) || picked.length > 1 : !picked.length;
+        const selection =
+          !askerScoped && (spans || !picked.length)
+            ? await selectDocuments({
+                dataset: session.dataset,
+                question,
+                words,
+                scope: session.question?.scope,
+                embedding,
+                chunkIds: scopedChunkIds,
+                signal: options?.abortSignal,
+              })
+            : null;
+        const seenCards = new Set<string>();
+        const chosen = [...picked, ...(selection?.cards ?? [])]
+          .filter((card) => !seenCards.has(card.documentId) && Boolean(seenCards.add(card.documentId)))
+          .slice(0, PER_DOCUMENT_MAX_DOCUMENTS);
         if (chosen.length === 0) {
           return structuredObservation("GRAPH_EMPTY_RESULT", { question, tool: "readEachDocument" });
         }
@@ -268,38 +296,140 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
           message: `Reading ${chosen.length} documents one by one`,
           detail: question,
         });
-        const sources: PerDocumentSource[] = await Promise.all(
-          chosen.map(async (card) => {
-            const found = await searchPassages(input.dataset, {
-              query: words,
-              topK: PER_DOCUMENT_PASSAGES,
+        const aspects = session.question?.scope?.aspects ?? [];
+        // The question worded as documents may word it: a passage in other words than the question's is still found.
+        const phrasings = session.question?.scope?.phrasings ?? [];
+        // A document is read with its best passages for the question as a whole
+        // and for each of its parts, so a part the whole question's words miss
+        // still reaches the reader.
+        const toPassage = (passage: PassageHit): DocumentPassage => ({ page: passage.pageNumber ?? 0, sectionPath: passage.sectionPath, text: passage.text });
+        const sourceFor = async (card: (typeof chosen)[number], deep: boolean): Promise<PerDocumentSource> => {
+          const search = (query: string, topK: number) =>
+            searchPassages(input.dataset, {
+              query,
+              topK,
               documentIds: [card.documentId],
               chunkIds: scopedChunkIds,
               embedding,
               abortSignal: options?.abortSignal,
             });
-            return {
-              documentId: card.documentId,
-              documentName: card.name,
-              card: card.card,
-              group: card.folder,
-              record: records.get(card.documentId) ? renderRecord(records.get(card.documentId)!) : null,
-              passages: found.passages.map((passage) => ({
-                page: passage.pageNumber ?? 0,
-                sectionPath: passage.sectionPath,
-                text: passage.text,
-              })),
-            };
-          }),
-        );
-        const findings = await readEachDocument(question, sources, {
+          const perAspect = deep ? PER_DOCUMENT_PASSAGES_PER_ASPECT * 2 : PER_DOCUMENT_PASSAGES_PER_ASPECT;
+          const results = await Promise.all([
+            search(words, deep ? REREAD_PASSAGES : PER_DOCUMENT_PASSAGES),
+            ...(aspects.length > 1 ? aspects.map((aspect) => search(aspect, perAspect)) : []),
+            ...phrasings.map((phrasing) => search(phrasing, perAspect)),
+          ]);
+          const seen = new Set<string>();
+          // Taken in turn from each search, so a part's best passage is within
+          // the reading's room whatever the others found.
+          const ranked = Array.from({ length: Math.max(0, ...results.map((result) => result.passages.length)) }, (_, rank) =>
+            results.flatMap((result) => result.passages[rank] ?? []),
+          ).flat();
+          const kept = ranked.filter((passage) => !seen.has(passage.chunkId) && Boolean(seen.add(passage.chunkId)));
+          const source: PerDocumentSource = {
+            documentId: card.documentId,
+            documentName: card.name,
+            card: card.card,
+            group: card.folder,
+            record: records.get(card.documentId) ? renderRecord(records.get(card.documentId)!) : null,
+            passages: kept.map(toPassage),
+            ...(deep ? { contextLimit: REREAD_CONTEXT_CHAR_LIMIT } : {}),
+          };
+          // What the reading had no room for is still to be read.
+          const held = passagesShown(source);
+          const shown = new Set(kept.slice(0, held).map((passage) => passage.chunkId));
+          return { ...source, ...(deep ? {} : { moreSections: () => sectionsFor(card.documentId, shown, kept.slice(held)) }) };
+        };
+        // A document whose first reading bears on the question, with more
+        // passages bearing on it than that reading held, is read in further
+        // sections: the passages the reranker
+        // scores as bearing on the question or a part of it, beyond those
+        // already read, in the document's order, packed one reading's worth to
+        // a section. Without a reranker there is no score to say which bear on
+        // it, and only what the first reading had no room for is read further.
+        const sectionsFor = async (documentId: string, alreadyRead: Set<string>, unread: PassageHit[]): Promise<DocumentPassage[][]> => {
+          if (documentPassageCount(input.dataset, documentId) <= alreadyRead.size) {
+            return [];
+          }
+          const found = await Promise.all(
+            [words, ...(aspects.length > 1 ? aspects : []), ...phrasings].map((query) =>
+              searchPassages(input.dataset, {
+                query,
+                topK: SECTION_CANDIDATES,
+                minScore: SECTION_MIN_SCORE,
+                documentIds: [documentId],
+                chunkIds: scopedChunkIds,
+                embedding,
+                abortSignal: options?.abortSignal,
+              }),
+            ),
+          );
+          if (!found.some((result) => result.reranked)) {
+            // Without a score to say which others bear on it, what the first reading had no room for is read.
+            return packSections(unread.map(toPassage));
+          }
+          // The best-scored passages that fit the sections, each at its best score over the searches, read in the document's order.
+          const best = new Map<string, PassageHit>();
+          for (const passage of found.filter((result) => result.reranked).flatMap((result) => result.passages)) {
+            if (alreadyRead.has(passage.chunkId)) continue;
+            const seen = best.get(passage.chunkId);
+            if (!seen || (passage.relevance ?? 0) > (seen.relevance ?? 0)) best.set(passage.chunkId, passage);
+          }
+          const further = [...best.values()].sort((left, right) => (right.relevance ?? 0) - (left.relevance ?? 0));
+          let room = (PER_DOCUMENT_MAX_SECTIONS - 1) * (PER_DOCUMENT_CONTEXT_CHAR_LIMIT - SECTION_HEADER_ROOM);
+          const kept = further.filter((passage) => (room -= passage.text.length + 16) >= 0);
+          return packSections(
+            kept
+              .sort((left, right) => (left.pageNumber ?? 0) - (right.pageNumber ?? 0))
+              .map(toPassage),
+          );
+        };
+        const sources: PerDocumentSource[] = await Promise.all(chosen.map((card) => sourceFor(card, false)));
+        const readOptions = {
           signal: options?.abortSignal,
           assumptions: session.question?.scope?.assumptions ?? [],
-          onProgress: (done, total) =>
+          aspects,
+          onProgress: (done: number, total: number) =>
             session.onProgress?.({ phase: "searching_evidence", message: `Read ${done} of ${total} documents`, detail: question }),
+        };
+        const findings = await readEachDocument(question, sources, readOptions);
+        // A document chosen because it matches the question exactly - its record
+        // or an entity the question names - that comes back silent is read once
+        // more, with much more of it, before it is set aside.
+        const silentExact = findings.flatMap((finding, index) =>
+          !finding.relevant && !finding.failure && selection?.exact.has(finding.documentId) ? [index] : [],
+        );
+        let reread = 0;
+        if (silentExact.length) {
+          const deeper = await Promise.all(silentExact.map((index) => sourceFor(chosen[index]!, true)));
+          const second = await readEachDocument(question, deeper, readOptions);
+          second.forEach((finding, position) => {
+            if (finding.relevant) {
+              findings[silentExact[position]!] = finding;
+              reread += 1;
+            }
+          });
+        }
+        const recorded = session.question?.scope ? recordedRole(session.dataset, session.question.scope.filter) : null;
+        const read = renderFindings(findings, selection ? selection.trace.total : undefined, {
+          aspects: session.question?.scope?.aspects ?? [],
+          counts: session.question?.scope?.counts ?? false,
+          combines: session.question?.scope?.scope === "several_documents" && !session.question.scope.counts,
         });
         return {
-          text: renderFindings(findings),
+          text: recorded ? `${recorded}\n\n${read}` : read,
+          ...(selection ? { selection: selection.trace } : {}),
+          reread: { silentExact: silentExact.length, recovered: reread },
+          // Readings the reader called silent although it listed facts, and readings kept although they broke off, for diagnosis.
+          silentWithFacts: findings.filter((finding) => finding.silentWithFacts).length,
+          salvaged: findings.filter((finding) => finding.salvaged).length,
+          // Documents read in more than one section, and how many readings that took.
+          sectioned: {
+            documents: findings.filter((finding) => finding.sections).length,
+            readings: findings.reduce((sum, finding) => sum + (finding.sections?.read ?? 0), 0),
+          },
+          // Why each unread document could not be read, for diagnosis; the model reads only the text.
+          unread: findings.flatMap((finding) => (finding.failure ? [{ documentId: finding.documentId, reason: finding.failure.slice(0, 300) }] : [])),
           documentIds: findings.filter((finding) => finding.relevant).map((finding) => finding.documentId),
           // Added to the answer after it is written; the model reads only the text.
           studies: studyFindings(findings),
@@ -633,3 +763,40 @@ Use this for summaries or walkthroughs of a single document when searchGraph is 
 }
 
 export type AskTools = ReturnType<typeof createAskTools>;
+
+/**
+ * The question each document is read for: as the user asked it, with the
+ * model's wording when that differs. A rewording can drop what the asker said
+ * - which studies, groups or sources they mean - and documents are then
+ * screened and read for less than was asked; a follow-up, in turn, needs the
+ * conversation the model's wording resolves.
+ */
+export function readingQuestion(asked: string | undefined, worded: string): string {
+  const own = asked?.trim();
+  return !own || own === worded.trim() ? worded : `${own}\n(${worded.trim()})`;
+}
+
+/** Passages packed into sections of one reading's size, at most the sections a document may add. */
+export function packSections(passages: DocumentPassage[], limit = PER_DOCUMENT_CONTEXT_CHAR_LIMIT - SECTION_HEADER_ROOM): DocumentPassage[][] {
+  const sections: DocumentPassage[][] = [];
+  let current: DocumentPassage[] = [];
+  let used = 0;
+  for (const passage of passages) {
+    const size = passage.text.length + passage.sectionPath.join(" > ").length + 16;
+    if (current.length && used + size > limit) {
+      sections.push(current);
+      if (sections.length >= PER_DOCUMENT_MAX_SECTIONS - 1) {
+        return sections;
+      }
+      current = [];
+      used = 0;
+    }
+    current.push(passage);
+    used += size;
+  }
+  if (current.length) sections.push(current);
+  return sections.slice(0, PER_DOCUMENT_MAX_SECTIONS - 1);
+}
+
+// Room in a section for the document's name, folder and the note on which reading it is.
+const SECTION_HEADER_ROOM = 600;

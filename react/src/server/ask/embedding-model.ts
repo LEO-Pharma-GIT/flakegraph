@@ -29,36 +29,36 @@ export interface AskEmbedding {
 // needs the header to be well formed.
 const KEYLESS_API_KEY = "unused";
 
-let cached: AskEmbedding | null | undefined;
+let cached: AskEmbedding[] | undefined;
 
 export function resetAskEmbedding(): void {
   cached = undefined;
 }
 
 /**
- * The question embedding model, from the environment; null when none is named.
+ * The question embedding models, from the environment; empty when none is named.
  *
- * `FLAKEGRAPH_ASK_EMBEDDING_MODEL` names it and turns dense passage search on.
- * Its endpoint and key are the Ask model's (`FLAKEGRAPH_ASK_BASE_URL`,
+ * `FLAKEGRAPH_ASK_EMBEDDING_MODEL` names them, comma-separated, and turns dense
+ * passage search on. A question about a graph is embedded with the one its
+ * chunks were embedded with (see `askEmbeddingFor`), so graphs embedded with
+ * different models are each searched in their own vector space. Their
+ * endpoint and key are the Ask model's (`FLAKEGRAPH_ASK_BASE_URL`,
  * `FLAKEGRAPH_ASK_API_KEY` and their fallbacks, or the local Ollama) unless
  * `FLAKEGRAPH_ASK_EMBEDDING_BASE_URL` and `FLAKEGRAPH_ASK_EMBEDDING_API_KEY`
  * name others. An embedding endpoint of its own never receives the Ask
  * model's key: a key goes only to the host it was issued for.
  */
-export function resolveAskEmbedding(): AskEmbedding | null {
-  if (cached !== undefined) {
-    return cached;
-  }
-  cached = loadAskEmbedding();
+export function resolveAskEmbeddings(): AskEmbedding[] {
+  cached ??= (first(askEnv(), ["FLAKEGRAPH_ASK_EMBEDDING_MODEL"]) ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean)
+    .flatMap((modelId) => loadAskEmbedding(modelId) ?? []);
   return cached;
 }
 
-function loadAskEmbedding(): AskEmbedding | null {
+function loadAskEmbedding(modelId: string): AskEmbedding | null {
   const env = askEnv();
-  const modelId = first(env, ["FLAKEGRAPH_ASK_EMBEDDING_MODEL"]);
-  if (!modelId) {
-    return null;
-  }
   const askBase = first(env, ASK_BASE_VARIABLES);
   const ownBase = first(env, ["FLAKEGRAPH_ASK_EMBEDDING_BASE_URL"]);
   const base = ownBase ?? askBase;
