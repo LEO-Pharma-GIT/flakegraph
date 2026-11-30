@@ -8,7 +8,9 @@ from __future__ import annotations
 import shutil
 import stat
 import subprocess
+import tempfile
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -20,7 +22,7 @@ from kg_processor.adapters.ocr import legacy_office
 from kg_processor.adapters.ocr.builtin_text import BuiltinTextOcrProvider, read_image_bytes
 from kg_processor.adapters.ocr.fallback import FallbackOcrProvider
 from kg_processor.adapters.ocr.legacy_office import LegacyOfficeUnavailableError
-from kg_processor.domain.documents import ParsedDocument
+from kg_processor.domain.documents import InputFile, ParsedDocument
 from kg_processor.ports.ocr import OCR_SUPPORTED_SUFFIXES, OcrOptions
 
 MACRO_MAIN = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"
@@ -81,7 +83,7 @@ def texts(document: ParsedDocument) -> str:
 
 
 @pytest.fixture(autouse=True)
-def fresh_conversions():
+def fresh_conversions() -> Iterator[None]:
     legacy_office._CONVERSIONS.clear()
     yield
     legacy_office._CONVERSIONS.clear()
@@ -167,7 +169,7 @@ def test_a_legacy_deck_without_libreoffice_fails_with_how_to_read_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv(legacy_office.SOFFICE_ENV, raising=False)
-    monkeypatch.setattr(legacy_office.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
     deck = tmp_path / "docs" / "Orbit wave 2.ppt"
     deck.parent.mkdir()
     deck.write_bytes(b"\xd0\xcf\x11\xe0 invented legacy deck")
@@ -177,7 +179,9 @@ def test_a_legacy_deck_without_libreoffice_fails_with_how_to_read_it(
         BuiltinTextOcrProvider().parse(file, OcrOptions())
 
     class Secondary:
-        def parse(self, file, options):  # pragma: no cover - must not be reached
+        def parse(
+            self, file: InputFile, options: OcrOptions
+        ) -> ParsedDocument:  # pragma: no cover - must not be reached
             raise AssertionError("a legacy deck was routed to the secondary parser")
 
     fallback = FallbackOcrProvider(
@@ -204,7 +208,7 @@ def test_a_failed_or_stuck_conversion_is_an_error_and_leaves_nothing_behind(
     deck.parent.mkdir()
     deck.write_bytes(b"\xd0\xcf\x11\xe0 invented legacy deck")
     file = LocalFileSource(deck.parent).list_files()[0]
-    before = set(Path(legacy_office.tempfile.gettempdir()).glob("kg-ppt-*"))
+    before = set(Path(tempfile.gettempdir()).glob("kg-ppt-*"))
 
     monkeypatch.setenv(
         legacy_office.SOFFICE_ENV, str(write_fake_soffice(tmp_path, converted, exit_code=1))
@@ -219,7 +223,7 @@ def test_a_failed_or_stuck_conversion_is_an_error_and_leaves_nothing_behind(
     with pytest.raises(ValueError, match="within 1 s"):
         BuiltinTextOcrProvider().parse(file, OcrOptions())
 
-    assert set(Path(legacy_office.tempfile.gettempdir()).glob("kg-ppt-*")) == before
+    assert set(Path(tempfile.gettempdir()).glob("kg-ppt-*")) == before
 
 
 FLAT_PRESENTATION = """<?xml version="1.0" encoding="UTF-8"?>
