@@ -141,6 +141,12 @@ export const SourceSummary = Schema.Struct({
   sizeBytes: Schema.Number,
   /** False when counting stopped at the ceiling: the source holds at least `count` objects. */
   complete: Schema.Boolean,
+  /**
+   * Files the run will not read, by extension, most first, so a form can say
+   * what it leaves out rather than only count less. Absent where the source's
+   * listing names only what it can read.
+   */
+  skipped: Schema.optional(Schema.Array(Schema.Struct({ suffix: Schema.String, count: Schema.Number }))),
 });
 export type SourceSummary = Schema.Schema.Type<typeof SourceSummary>;
 

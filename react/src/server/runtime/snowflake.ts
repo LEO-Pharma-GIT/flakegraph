@@ -60,6 +60,7 @@ import {
   listLocalObjects,
   REMOTE_SUMMARY_LIMIT,
   resolveUploadFolder,
+  SkippedFiles,
   summarizeListing,
   summarizeLocalObjects,
   uploadsRoot,
@@ -263,7 +264,7 @@ export class SnowflakeRuntime implements GraphAccessPlane {
       const stage = String(source.stage ?? "");
       const prefix = String(source.prefix ?? "");
       await this.requireReadableStage(stage, prefix);
-      return summarizeListing(await this.listStage(stage, prefix, REMOTE_SUMMARY_LIMIT), REMOTE_SUMMARY_LIMIT);
+      return this.summarizeStage(stage, prefix, REMOTE_SUMMARY_LIMIT);
     }, "Unable to count source objects");
   }
 
@@ -1779,6 +1780,23 @@ export class SnowflakeRuntime implements GraphAccessPlane {
 
   // ---------------------------------------------------------------------------
   // Graph data
+
+  /** The readable objects under a stage prefix, counted up to `limit`, and what the run would leave out. */
+  private async summarizeStage(stage: string, prefix: string, limit: number): Promise<SourceSummary> {
+    const objects: SourceObject[] = [];
+    const skipped = new SkippedFiles();
+    for await (const row of this.sql.stream(`LIST ${stageLocation(stage, prefix)}`)) {
+      const item = sourceObjectFromListRow(row);
+      if (!item) {
+        skipped.add(String(row.name ?? ""));
+      } else if (objects.length < limit) {
+        objects.push(item);
+      } else {
+        break;
+      }
+    }
+    return { ...summarizeListing(objects, limit), skipped: skipped.list() };
+  }
 
   private async listStage(stage: string, prefix: string, limit: number): Promise<SourceObject[]> {
     const objects: SourceObject[] = [];

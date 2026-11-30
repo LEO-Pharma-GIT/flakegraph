@@ -7,7 +7,7 @@ import { cliEnvironment, runFlakegraph } from "./cli";
 import { operatorProviderProfiles, sourceSettings } from "./config";
 import { assertAzureSourceDestination, assertNoRequestInterpolation } from "./provider-credentials";
 import type { SourceKind, SourceObject, SourceSummary } from "./protocol/schema";
-import { SUPPORTED_SUFFIXES } from "./providers";
+import { isReadableFileName } from "./providers";
 
 /**
  * List a bucket or container the way the pipeline itself would read it.
@@ -93,6 +93,30 @@ export function summarizeListing(objects: readonly SourceObject[], limit: number
   };
 }
 
+/**
+ * Counts what a run leaves out, by extension, most first. A hidden or system
+ * file (`.DS_Store`, a `._` resource fork) is nobody's document and is not
+ * counted as left out.
+ */
+export class SkippedFiles {
+  private readonly counts = new Map<string, number>();
+
+  add(name: string): void {
+    const base = path.posix.basename(name.replace(/\\/g, "/"));
+    if (!base || base.startsWith(".")) {
+      return;
+    }
+    const suffix = path.extname(base).toLowerCase() || "(no extension)";
+    this.counts.set(suffix, (this.counts.get(suffix) ?? 0) + 1);
+  }
+
+  list(): { suffix: string; count: number }[] {
+    return [...this.counts.entries()]
+      .map(([suffix, count]) => ({ suffix, count }))
+      .sort((left, right) => right.count - left.count || left.suffix.localeCompare(right.suffix));
+  }
+}
+
 /** Every supported file in a folder and all its subfolders, counted without being listed. */
 export async function summarizeLocalObjects(inputPath: string): Promise<SourceSummary> {
   if (!existsSync(inputPath)) {
@@ -100,13 +124,16 @@ export async function summarizeLocalObjects(inputPath: string): Promise<SourceSu
   }
   let count = 0;
   let sizeBytes = 0;
+  const skipped = new SkippedFiles();
   for await (const file of localFiles(inputPath)) {
-    if (SUPPORTED_SUFFIXES.has(path.extname(file).toLowerCase())) {
+    if (isReadableFileName(file)) {
       count += 1;
       sizeBytes += (await stat(file)).size;
+    } else {
+      skipped.add(file);
     }
   }
-  return { count, sizeBytes, complete: true };
+  return { count, sizeBytes, complete: true, skipped: skipped.list() };
 }
 
 export async function listLocalObjects(inputPath: string, limit = 1_000): Promise<SourceObject[]> {
@@ -115,7 +142,7 @@ export async function listLocalObjects(inputPath: string, limit = 1_000): Promis
   }
   const objects: SourceObject[] = [];
   for await (const file of localFiles(inputPath)) {
-    if (!SUPPORTED_SUFFIXES.has(path.extname(file).toLowerCase())) {
+    if (!isReadableFileName(file)) {
       continue;
     }
     const info = await stat(file);

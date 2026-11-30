@@ -1,8 +1,7 @@
-import path from "node:path";
 import { mayReadStagePath } from "../access/snowflake-access";
 import type { ModelChoices, StageChoice, StageFolder } from "../protocol/runtime";
 import type { Viewer } from "../protocol/schema";
-import { EMBEDDING_MODEL_DIMENSIONS, SUPPORTED_SUFFIXES } from "../providers";
+import { EMBEDDING_MODEL_DIMENSIONS, isReadableFileName } from "../providers";
 import type { SqlRow } from "./client";
 import { qualifiedStage, relativeStageName, UPLOAD_STAGE } from "./stage";
 
@@ -63,7 +62,7 @@ export function documentStageChoices(rows: readonly SqlRow[], database: string, 
 export function readableStageFolders(names: Iterable<string>, stage: string, viewer: Viewer): StageFolder[] {
   const counts = new Map<string, number>();
   for (const name of names) {
-    if (!SUPPORTED_SUFFIXES.has(path.extname(name).toLowerCase())) {
+    if (!isReadableFileName(name)) {
       continue;
     }
     const segments = relativeStageName(name, stage).split("/").slice(0, -1);

@@ -975,6 +975,7 @@ export function IngestionForm({
             {sources.data.complete ? "" : "+"} selectable {sources.data.count === 1 ? "object" : "objects"}
             {sources.data.count === 0 ? ` ${sourcePlace}` : totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ""}
             {sources.data.complete ? "" : " counted so far; the run reads them all"}
+            {skippedNote(sources.data.skipped)}
           </p>
         ) : null
       ) : choice === "snowflake_stage" ? (
@@ -1901,4 +1902,18 @@ function summarizeHits(hits: ReadonlyArray<{ kind: string; source: string }>): s
   const shown = hits.slice(0, 5).map((hit) => `${hit.kind} in ${hit.source}`);
   const more = hits.length - shown.length;
   return more > 0 ? `${shown.join("; ")} and ${more.toLocaleString()} more` : shown.join("; ");
+}
+
+/**
+ * What a source holds that the run will not read, by extension, so a file the
+ * pipeline cannot open is named rather than silently left out of the count.
+ */
+export function skippedNote(skipped: readonly { suffix: string; count: number }[] | undefined): string {
+  const total = (skipped ?? []).reduce((sum, item) => sum + item.count, 0);
+  if (!skipped || total === 0) {
+    return "";
+  }
+  const shown = skipped.slice(0, 3).map((item) => `${item.count} ${item.suffix}`);
+  const more = skipped.length > 3 ? `, ${skipped.length - 3} other types` : "";
+  return ` · ${total.toLocaleString()} ${total === 1 ? "file" : "files"} skipped, not a readable type (${shown.join(", ")}${more})`;
 }

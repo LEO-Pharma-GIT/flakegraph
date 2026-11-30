@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { ProviderSelection, RuntimeMode } from "./protocol/schema";
 
 /** The form uses each deployed transport's endpoint, including separate OCR contracts. */
@@ -161,8 +162,20 @@ export const SUPPORTED_SUFFIXES = new Set([
   ".bmp",
   ".webp",
   ".pptx",
+  ".pptm",
+  ".ppt",
   ".xlsx",
 ]);
+
+/**
+ * Whether the pipeline reads a file of this name, as its own sources decide:
+ * a supported extension, and not a macOS AppleDouble sidecar (`._<name>`),
+ * which inherits its document's extension when files are copied.
+ */
+export function isReadableFileName(name: string): boolean {
+  const base = path.posix.basename(name.replace(/\\/g, "/"));
+  return !base.startsWith("._") && SUPPORTED_SUFFIXES.has(path.extname(base).toLowerCase());
+}
 
 export function embeddingDimension(
   provider: string,

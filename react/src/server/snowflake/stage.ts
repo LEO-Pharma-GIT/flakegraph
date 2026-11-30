@@ -3,7 +3,7 @@ import { copyFile, link, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { SourceObject } from "../protocol/schema";
-import { SUPPORTED_SUFFIXES } from "../providers";
+import { isReadableFileName } from "../providers";
 import type { SnowflakeSql, SqlRow } from "./client";
 
 const SAFE_STAGE = /^[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2}$/;
@@ -79,7 +79,7 @@ export function relativeStageName(rawName: string, stage: string): string {
 /** Normalise one LIST row, discarding objects the pipeline cannot read. */
 export function sourceObjectFromListRow(row: SqlRow): SourceObject | null {
   const name = String(row.name ?? "");
-  if (!name || !SUPPORTED_SUFFIXES.has(path.extname(name).toLowerCase())) {
+  if (!name || !isReadableFileName(name)) {
     return null;
   }
   return {
