@@ -367,6 +367,58 @@ def test_snowflake_cortex_removes_only_unsupported_schema_constraints() -> None:
     }
 
 
+def test_snowflake_cortex_leaves_generated_ids_out_of_schema_enums() -> None:
+    """Cortex runs away decoding long id enums; types and verdicts stay enumerated."""
+
+    ids = ["relation_observation_" + "a" * 32, "relation_observation_" + "b" * 32]
+    schema = _snowflake_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "decisions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "relation_id": {"type": "string", "enum": ids},
+                            "verdict": {"type": "string", "enum": ["supported", "insufficient"]},
+                            "type": {"type": "string", "enum": ["PERSON", "ORGANIZATION"]},
+                        },
+                        "required": ["relation_id", "verdict", "type"],
+                    },
+                }
+            },
+            "required": ["decisions"],
+        }
+    )
+
+    item = schema["properties"]["decisions"]["items"]["properties"]
+    assert item["relation_id"] == {"type": "string"}
+    assert item["verdict"]["enum"] == ["supported", "insufficient"]
+    assert item["type"]["enum"] == ["PERSON", "ORGANIZATION"]
+
+
+def test_snowflake_cortex_sends_a_nullable_field_as_its_value_type() -> None:
+    """Cortex refuses anyOf with null, so a nullable field is sent as its type."""
+
+    schema = _snowflake_json_schema(
+        {
+            "type": "object",
+            "properties": {
+                "canonical_name": {
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                    "title": "Name",
+                },
+                "either": {"anyOf": [{"type": "string"}, {"type": "number"}]},
+            },
+            "required": ["canonical_name", "either"],
+        }
+    )
+
+    assert schema["properties"]["canonical_name"] == {"type": "string", "title": "Name"}
+    assert schema["properties"]["either"] == {"anyOf": [{"type": "string"}, {"type": "number"}]}
+
+
 def _provider(server: FakeCortexServer) -> SnowflakeCortexLlmProvider:
     """Build an adapter bound to a deterministic fake Cortex endpoint."""
 
