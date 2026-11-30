@@ -142,9 +142,9 @@ class DownloadingCursor(FakeCursor):
         super().execute(sql, params, timeout=timeout)
         if sql.startswith("GET "):
             self.get_statements.append(sql)
-            match = re.fullmatch(r"GET '(?P<source>[^']+)' 'file://(?P<target>[^']+)'", sql)
+            match = re.fullmatch(r"GET '(?P<source>(?:[^']|'')+)' 'file://(?P<target>[^']+)'", sql)
             assert match is not None, sql
-            source_uri = match["source"]
+            source_uri = match["source"].replace("''", "'")
             target = Path(match["target"])
             target.mkdir(parents=True, exist_ok=True)
             self.materialize(source_uri, target)
@@ -363,16 +363,27 @@ def test_a_staged_file_with_spaces_in_its_folder_is_fetched_quoted(tmp_path: Pat
     assert cursor.get_statements == [f"GET '{uri}' 'file://{tmp_path}'"]
 
 
+def test_a_staged_name_with_an_apostrophe_is_fetched_with_its_quote_doubled(tmp_path: Path) -> None:
+    uri = "@kg_docs/market-research/Patients' views/a' file:///etc --.pptx"
+    cursor = DownloadingCursor([], {uri: b"deck"})
+    connections = ReusableSnowflakeConnections(CONFIG, lambda **_: FakeConnection(cursor=cursor))
+
+    downloaded = download_stage_file(connections, uri, tmp_path)
+
+    assert downloaded.read_bytes() == b"deck"
+    quoted = uri.replace("'", "''")
+    assert cursor.get_statements == [f"GET '{quoted}' 'file://{tmp_path}'"]
+
+
 @pytest.mark.parametrize(
     "uri",
     [
-        "@kg_docs/a' file:///etc --.pdf",
         "@kg_docs/a\\b.pdf",
         "@kg docs/a.pdf",
         "@kg_docs/line\nbreak.pdf",
     ],
 )
-def test_a_staged_name_that_could_leave_its_quotes_is_refused(tmp_path: Path, uri: str) -> None:
+def test_a_staged_name_that_is_not_a_safe_location_is_refused(tmp_path: Path, uri: str) -> None:
     cursor = DownloadingCursor([], {})
     connections = ReusableSnowflakeConnections(CONFIG, lambda **_: FakeConnection(cursor=cursor))
 

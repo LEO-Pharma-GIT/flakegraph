@@ -25,10 +25,11 @@ _UNQUOTED_STAGE_RE = re.compile(
     r"^@[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2}(?:/[A-Za-z0-9_./=$-]*)?$"
 )
 # A staged file: an unquoted stage name, then a path that may hold spaces and
-# most punctuation, as uploaded folder and file names do. Quotes, backslashes
-# and control characters are refused, so the path is safe inside a SQL string.
+# most punctuation, apostrophes included, as uploaded folder and file names
+# do. Backslashes and control characters are refused; the path travels only as
+# a bound value or through quote_sql_string, which doubles its quotes.
 _STAGE_FILE_RE = re.compile(
-    r"^@[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2}/[^'\\\x00-\x1f\x7f]+$"
+    r"^@[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2}/[^\\\x00-\x1f\x7f]+$"
 )
 _LIKE_META_CHARS_RE = re.compile(r"([\\_%])")
 _SNOWFLAKE_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
@@ -354,8 +355,8 @@ def validate_stage_file_uri(value: str) -> str:
     """Validate an @stage/path file URI whose path may hold spaces, before quoting it.
 
     The stage name is held to an unquoted identifier; the path may hold what
-    file names do except quotes, backslashes and control characters. Use it
-    only where the URI travels as a bound value or a quoted SQL string.
+    file names do except backslashes and control characters. Use it only where
+    the URI travels as a bound value or through quote_sql_string.
     """
 
     if not _STAGE_FILE_RE.fullmatch(value):
