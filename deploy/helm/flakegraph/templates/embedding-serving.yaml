@@ -100,7 +100,7 @@ spec:
               mountPath: /models
       containers:
         - name: vllm
-          image: {{ include "flakegraph.componentImage" .Values.modelServing.image }}
+          image: {{ include "flakegraph.poolingImage" . }}
           imagePullPolicy: {{ .Values.modelServing.image.pullPolicy | default "IfNotPresent" }}
           args:
             - {{ $embed.model.name | quote }}

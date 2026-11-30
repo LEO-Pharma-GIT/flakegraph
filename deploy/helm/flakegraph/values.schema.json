@@ -1396,6 +1396,15 @@
           "properties": { "name": { "type": "string", "minLength": 1 } },
           "required": ["name"]
         },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" },
+            "digest": { "type": "string", "pattern": "^(sha256:[a-f0-9]{64})?$" }
+          }
+        },
         "pipelineModel": {
           "type": "string"
         },
