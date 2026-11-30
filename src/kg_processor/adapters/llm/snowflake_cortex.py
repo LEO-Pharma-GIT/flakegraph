@@ -16,7 +16,11 @@ from kg_processor.adapters.llm.openai_common import (
     optional_string,
 )
 from kg_processor.adapters.snowflake import ConnectorFactory, SnowflakeConnectionConfig
-from kg_processor.adapters.snowflake_cortex_rest import COMPLETE_PATH, CortexRestClient
+from kg_processor.adapters.snowflake_cortex_rest import (
+    COMPLETE_PATH,
+    MESSAGES_PATH,
+    CortexRestClient,
+)
 from kg_processor.application.prompt_registry import (
     community_report_prompt,
     entity_description_merge_prompt,
@@ -61,16 +65,30 @@ _UNSUPPORTED_SNOWFLAKE_SCHEMA_KEYWORDS = {
 }
 # A generated identifier: a lowercase prefix, then a long hexadecimal digest.
 _OPAQUE_ID = re.compile(r"^[a-z][a-z0-9_]*_[0-9a-f]{12,}$")
+# What Cortex allows a reply on ``inference:complete``, and on the Messages API.
+_COMPLETE_MAX_OUTPUT_TOKENS = 8192
+_MESSAGES_MAX_OUTPUT_TOKENS = 64000
+# Anthropic's name for a declined reply, and the shared loop's.
+_STOP_REASONS = {"refusal": "content_filter"}
+_DATA_URI = re.compile(r"^data:(?P<media_type>[^;,]+);base64,(?P<data>.+)$", re.S)
+
+
+def _uses_messages(model: str) -> bool:
+    """Whether Cortex serves this model only through the Messages API."""
+
+    return model.startswith("claude-")
 
 
 class SnowflakeCortexLlmProvider:
-    """Execute provider-neutral LLM tasks through the Cortex REST completion API.
+    """Execute provider-neutral LLM tasks through the Cortex REST APIs.
 
-    ``inference:complete`` is the REST form of ``AI_COMPLETE``: it takes the same
-    ``{"type": "json", "schema": ...}`` response format and enforces it for every
-    model Cortex serves. The OpenAI-style chat endpoint ignores a response format
-    for models outside the Claude and OpenAI families, which would silently drop
-    strict output for the default model, so it is not used here.
+    Claude models go to Cortex's Messages API, the only endpoint that serves
+    Claude 5.x: it takes a system prompt, pictures, and a JSON Schema the model
+    is decoded against. Other models go to ``inference:complete``, the REST form
+    of ``AI_COMPLETE``, which enforces its ``{"type": "json", "schema": ...}``
+    response format for every model Cortex serves. The OpenAI-style chat endpoint
+    ignores a response format outside the Claude and OpenAI families, so it is
+    not used.
     """
 
     def __init__(
@@ -105,9 +123,15 @@ class SnowflakeCortexLlmProvider:
         support is omitted because Cortex model behavior is model-specific.
         """
 
+        if _uses_messages(self.default_model):
+            return LlmCapabilities(
+                supports_seed=False,
+                max_output_tokens=_MESSAGES_MAX_OUTPUT_TOKENS,
+                supports_images=True,
+            )
         return LlmCapabilities(
             supports_seed=False,
-            max_output_tokens=8192,
+            max_output_tokens=_COMPLETE_MAX_OUTPUT_TOKENS,
         )
 
     def complete_structured(
@@ -123,10 +147,9 @@ class SnowflakeCortexLlmProvider:
         schema-conforming object is returned as the task payload.
         """
 
-        if request.images:
+        if request.images and not _uses_messages(request.model):
             raise ValueError(
-                "snowflake_cortex structured completion does not accept images; "
-                "read pictures with an OpenAI-compatible, Azure or Ollama model"
+                f"snowflake_cortex reads pictures only with a Claude model, not {request.model}"
             )
         successful_metadata: dict[str, Any] = {}
 
@@ -138,15 +161,17 @@ class SnowflakeCortexLlmProvider:
         ) -> ChatCompletion:
             """Run one Cortex attempt and expose its reply to the shared parser."""
 
+            system = "\n\n".join(
+                str(message["content"]) for message in messages if message["role"] == "system"
+            )
+            user = [message["content"] for message in messages if message["role"] != "system"]
             completion, metadata = self._complete(
                 model=request.model,
-                prompt="\n\n".join(message["content"] for message in messages),
+                system=system,
+                user=user[0] if len(user) == 1 else "\n\n".join(map(str, user)),
                 temperature=request.temperature,
                 max_tokens=max_tokens,
-                response_format={
-                    "type": "json",
-                    "schema": _snowflake_json_schema(request.json_schema),
-                },
+                schema=_snowflake_json_schema(request.json_schema),
                 timeout_seconds=request.timeout_seconds,
             )
             successful_metadata.clear()
@@ -156,7 +181,11 @@ class SnowflakeCortexLlmProvider:
         result = complete_structured_with_retry(
             request,
             provider_name="snowflake_cortex",
-            max_output_tokens=self.capabilities().max_output_tokens,
+            max_output_tokens=(
+                _MESSAGES_MAX_OUTPUT_TOKENS
+                if _uses_messages(request.model)
+                else _COMPLETE_MAX_OUTPUT_TOKENS
+            ),
             supports_seed=False,
             send=send,
         )
@@ -178,9 +207,10 @@ class SnowflakeCortexLlmProvider:
 
         prompt = entity_description_merge_prompt(request)
         payload, metadata = self._complete_enrichment_with_retry(
-            prompt=f"{prompt.system}\n\n{prompt.user}",
+            system=prompt.system,
+            user=prompt.user,
             max_tokens=1024,
-            response_format=_description_merge_response_format(),
+            schema=_description_merge_schema(),
         )
         return DescriptionMergeResult(
             description=optional_string(payload.get("description")),
@@ -198,9 +228,10 @@ class SnowflakeCortexLlmProvider:
 
         prompt = community_report_prompt(request)
         payload, metadata = self._complete_enrichment_with_retry(
-            prompt=f"{prompt.system}\n\n{prompt.user}",
+            system=prompt.system,
+            user=prompt.user,
             max_tokens=2048,
-            response_format=_community_response_format(),
+            schema=_community_schema(),
         )
         return community_summary_result(
             payload,
@@ -217,9 +248,10 @@ class SnowflakeCortexLlmProvider:
     def _complete_enrichment_with_retry(
         self,
         *,
-        prompt: str,
+        system: str,
+        user: str,
         max_tokens: int,
-        response_format: dict[str, object],
+        schema: dict[str, object],
     ) -> tuple[dict[str, object], dict[str, Any]]:
         """Retry transient Cortex structured-output validation failures."""
 
@@ -228,10 +260,11 @@ class SnowflakeCortexLlmProvider:
         def send() -> ChatCompletion:
             completion, attempt_metadata = self._complete(
                 model=self.default_model,
-                prompt=prompt,
+                system=system,
+                user=user,
                 temperature=0,
                 max_tokens=max_tokens,
-                response_format=response_format,
+                schema=schema,
                 timeout_seconds=self.timeout_seconds,
             )
             metadata.clear()
@@ -245,20 +278,44 @@ class SnowflakeCortexLlmProvider:
         self,
         *,
         model: str,
-        prompt: str,
+        system: str,
+        user: str | list[dict[str, Any]],
         temperature: float,
         max_tokens: int,
-        response_format: dict[str, object],
+        schema: dict[str, object],
         timeout_seconds: int,
     ) -> tuple[ChatCompletion, dict[str, Any]]:
         """Send one completion and separate the reply from Cortex usage metadata.
 
-        The prompt travels as one user message, which is what ``AI_COMPLETE``
-        makes of a string prompt, so the model reads the same thing over REST as
-        over SQL. Metadata stays apart from the reply so traces can show
-        usage and model details without leaking provider response shapes.
+        On ``inference:complete`` the prompt travels as one user message, which
+        is what ``AI_COMPLETE`` makes of a string prompt, so the model reads the
+        same thing over REST as over SQL. Metadata stays apart from the reply so
+        traces can show usage and model details without leaking provider
+        response shapes.
         """
 
+        if _uses_messages(model):
+            # Claude 5.x refuses ``temperature`` outright ("deprecated for this
+            # model"), so the request's sampling setting is not sent.
+            body: dict[str, object] = {
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": _messages_content(user)}],
+                "output_config": {"format": {"type": "json_schema", "schema": schema}},
+                "stream": True,
+            }
+            if system:
+                body["system"] = system
+            events = self._client.post(
+                MESSAGES_PATH,
+                body,
+                timeout_seconds=timeout_seconds,
+                operation=f"completion with model {model}",
+            )
+            return _completion_from_message_events(events)
+        if not isinstance(user, str):
+            raise ValueError(f"snowflake_cortex sends {model} text only")
+        prompt = f"{system}\n\n{user}" if system else user
         events = self._client.post(
             COMPLETE_PATH,
             {
@@ -266,13 +323,114 @@ class SnowflakeCortexLlmProvider:
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": temperature,
                 "max_tokens": max_tokens,
-                "response_format": response_format,
+                "response_format": {"type": "json", "schema": schema},
                 "stream": True,
             },
             timeout_seconds=timeout_seconds,
             operation=f"completion with model {model}",
         )
         return _completion_from_events(events)
+
+
+def _messages_content(user: str | list[dict[str, Any]]) -> str | list[dict[str, Any]]:
+    """A user message as Messages API content: its pictures first, then its text.
+
+    The shared loop writes pictures as OpenAI ``image_url`` data URIs. Anthropic
+    takes base64 image blocks and reads best with pictures ahead of the question.
+    """
+
+    if isinstance(user, str):
+        return user
+    images: list[dict[str, Any]] = []
+    texts: list[dict[str, Any]] = []
+    for part in user:
+        if part.get("type") == "text":
+            texts.append({"type": "text", "text": part["text"]})
+            continue
+        url = part.get("image_url", {}).get("url", "")
+        match = _DATA_URI.match(url)
+        if match is None:
+            raise ValueError("snowflake_cortex sends pictures only as base64 data")
+        images.append(
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": match["media_type"],
+                    "data": match["data"],
+                },
+            }
+        )
+    return [*images, *texts]
+
+
+def _read_message(
+    message: Mapping[str, Any],
+    parts: list[str],
+    usage: dict[str, Any],
+) -> str:
+    """Collect a message's text blocks and usage; return its stop reason, if any."""
+
+    if isinstance(message.get("usage"), Mapping):
+        usage.update(message["usage"])
+    for block in message.get("content") or []:
+        if isinstance(block, Mapping) and block.get("type") == "text":
+            parts.append(str(block.get("text", "")))
+    reason = message.get("stop_reason")
+    return reason if isinstance(reason, str) else ""
+
+
+def _completion_from_message_events(
+    events: list[dict[str, Any]],
+) -> tuple[ChatCompletion, dict[str, Any]]:
+    """Assemble one Messages API reply from its stream, or from a whole message.
+
+    The stream reports input tokens when it starts and output tokens when it
+    ends. Thinking is not part of the reply; only text blocks are.
+    """
+
+    parts: list[str] = []
+    usage: dict[str, Any] = {}
+    stop_reason = ""
+    model: str | None = None
+    for event in events:
+        kind = event.get("type")
+        if kind in {"message_start", "message"}:
+            message = event.get("message") if kind == "message_start" else event
+            if isinstance(message, Mapping):
+                model = message.get("model") if isinstance(message.get("model"), str) else model
+                stop_reason = _read_message(message, parts, usage) or stop_reason
+        elif kind == "content_block_delta":
+            delta = event.get("delta")
+            if isinstance(delta, Mapping) and delta.get("type") == "text_delta":
+                parts.append(str(delta.get("text", "")))
+        elif kind == "message_delta":
+            stop_reason = (
+                _read_message(
+                    {"stop_reason": (event.get("delta") or {}).get("stop_reason"), **event},
+                    parts,
+                    usage,
+                )
+                or stop_reason
+            )
+    finish_reason = _STOP_REASONS.get(stop_reason, stop_reason)
+    usage_payload = dict(usage) or None
+    token_usage = TokenUsage.from_provider_payload(usage_payload)
+    content = "".join(parts)
+    if not content.strip():
+        raise ChatResponseError(
+            "Snowflake Cortex completion returned no content "
+            f"(finish_reason={finish_reason or 'unknown'})",
+            usage=token_usage,
+            finish_reason=finish_reason,
+        )
+    metadata: dict[str, Any] = {"usage": usage_payload}
+    if model is not None:
+        metadata["model"] = model
+    return (
+        ChatCompletion(content=content, usage=token_usage, finish_reason=finish_reason),
+        metadata,
+    )
 
 
 def _completion_from_events(
@@ -349,54 +507,46 @@ def _choice_text(choice: Mapping[str, Any]) -> str:
     return messages if isinstance(messages, str) else ""
 
 
-def _description_merge_response_format() -> dict[str, object]:
+def _description_merge_schema() -> dict[str, object]:
     return {
-        "type": "json",
-        "schema": {
-            "type": "object",
-            "properties": {
-                "description": {"type": "string"},
-            },
-            "required": ["description"],
+        "type": "object",
+        "properties": {
+            "description": {"type": "string"},
         },
+        "required": ["description"],
+        "additionalProperties": False,
     }
 
 
-def _community_response_format() -> dict[str, object]:
-    return {
-        "type": "json",
-        "schema": {
-            "type": "object",
-            "properties": {
-                "title": {"type": "string"},
-                "summary": {"type": "string"},
-                "rating": {"type": "number"},
-                "rating_explanation": {"type": "string"},
-                "findings": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "summary": {"type": "string"},
-                            "explanation": {"type": "string"},
-                        },
-                        "required": ["summary", "explanation"],
-                    },
-                },
-                "suggested_questions": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                },
-            },
-            "required": [
-                "title",
-                "summary",
-                "rating",
-                "rating_explanation",
-                "findings",
-                "suggested_questions",
-            ],
+def _community_schema() -> dict[str, object]:
+    finding = {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string"},
+            "explanation": {"type": "string"},
         },
+        "required": ["summary", "explanation"],
+        "additionalProperties": False,
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "summary": {"type": "string"},
+            "rating": {"type": "number"},
+            "rating_explanation": {"type": "string"},
+            "findings": {"type": "array", "items": finding},
+            "suggested_questions": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": [
+            "title",
+            "summary",
+            "rating",
+            "rating_explanation",
+            "findings",
+            "suggested_questions",
+        ],
+        "additionalProperties": False,
     }
 
 

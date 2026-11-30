@@ -90,7 +90,15 @@ async function accountAppYml(file: string): Promise<string> {
       }
     }
   }
-  for (const name of ["FLAKEGRAPH_ASK_CORTEX_MODEL", "FLAKEGRAPH_ASK_READER_CORTEX_MODEL", "FLAKEGRAPH_CORTEX_SEARCH_SERVICE"]) {
+  // How Ask thinks travels with its model, so a Snowflake console answers as a fleet's does.
+  for (const name of [
+    "FLAKEGRAPH_ASK_CORTEX_MODEL",
+    "FLAKEGRAPH_ASK_READER_CORTEX_MODEL",
+    "FLAKEGRAPH_CORTEX_SEARCH_SERVICE",
+    "FLAKEGRAPH_ASK_STRUCTURED_REASONING",
+    "FLAKEGRAPH_ASK_READER_STRUCTURED_REASONING",
+    "FLAKEGRAPH_ASK_ANSWER_REASONING",
+  ]) {
     const value = process.env[name]?.trim();
     if (value) {
       document.addIn(["environment_variables"], { name, value });

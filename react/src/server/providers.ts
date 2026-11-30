@@ -50,6 +50,16 @@ export const OCR_PROVIDERS: ProviderOption[] = [
   { name: "snowflake_cortex", label: "Snowflake Cortex Parse Document" },
 ];
 
+/**
+ * Inside Snowflake the worker reads a document's own text, tables, charts and
+ * pictures first, as a fleet does, and hands a scan or a sparse page to Cortex
+ * Parse Document; Parse Document alone reads every page as an image of text.
+ */
+const SNOWFLAKE_OCR_PROVIDERS: ProviderOption[] = [
+  { name: "fallback", label: "Native document text, then Cortex Parse Document" },
+  { name: "snowflake_cortex", label: "Snowflake Cortex Parse Document" },
+];
+
 export const LLM_PROVIDERS: ProviderOption[] = [
   {
     name: "ollama",
@@ -81,7 +91,7 @@ export const LLM_PROVIDERS: ProviderOption[] = [
     needsEndpoint: true,
     needsApiKey: true,
   },
-  { name: "snowflake_cortex", label: "Snowflake Cortex", needsModel: true, defaultModel: "mistral-large2" },
+  { name: "snowflake_cortex", label: "Snowflake Cortex", needsModel: true, defaultModel: "claude-sonnet-5-5" },
 ];
 
 export const EMBEDDING_PROVIDERS: ProviderOption[] = [
@@ -235,11 +245,14 @@ function allOptions(kind: ProviderKind): ProviderOption[] {
 /**
  * The providers a runtime can actually reach. Inside Snowflake a worker has no
  * route to an outside model without an external access integration, so Cortex
- * is the only choice offered there.
+ * is the only model offered there, and documents are read in the worker or by
+ * Cortex Parse Document.
  */
 export function providerOptions(kind: ProviderKind, runtime: RuntimeMode = "local"): ProviderOption[] {
-  const options = allOptions(kind);
-  return runtime === "snowflake" ? options.filter((option) => option.name === "snowflake_cortex") : options;
+  if (runtime !== "snowflake") {
+    return allOptions(kind);
+  }
+  return kind === "ocr" ? SNOWFLAKE_OCR_PROVIDERS : allOptions(kind).filter((option) => option.name === "snowflake_cortex");
 }
 
 export function providerSelection(
@@ -268,7 +281,7 @@ export function defaultProvider(
     if (kind === "embedding") {
       return cortexEmbeddingForWidth(embeddingWidth);
     }
-    return selectionFromOption(allOptions(kind).find((item) => item.name === "snowflake_cortex")!);
+    return selectionFromOption(providerOptions(kind, runtime)[0]!);
   }
   if (kind === "ocr") {
     return selectionFromOption(OCR_PROVIDERS[0]);

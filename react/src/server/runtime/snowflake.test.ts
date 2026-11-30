@@ -10,6 +10,7 @@ import type { IngestionRequest, Viewer } from "../protocol/schema";
 import { claimUploadFolder, NO_ACCESS } from "../access/controlled-plane";
 import { GRAPH_DATA_TABLES, REQUIRED_TABLES } from "../snowflake/graph-tables";
 import { RecordingSql } from "../snowflake/recording-sql";
+import { retrievalSource } from "../graph-retrieval";
 import { buildSpcsLaunch, serviceNameForJob } from "../snowflake/spcs";
 import { SnowflakeRuntime, shareId, type SnowflakeRuntimeOptions } from "./snowflake";
 
@@ -997,5 +998,25 @@ describe("Snowflake graph review", () => {
       "SELECT * EXCLUDE EMBEDDING FROM KG_NODE WHERE GRAPH_ID = ? ORDER BY DEGREE DESC NULLS LAST, ID LIMIT 10000",
     );
     expect(sql.texts.find((text) => text.startsWith("WITH REVIEW_NODES"))).toContain("JOIN REVIEW_NODES TARGET");
+  });
+});
+
+describe("Snowflake graph for answering", () => {
+  it("loads chunks, entities and the table and chart blocks a question's tools read", async () => {
+    const sql = new RecordingSql([
+      OWNED_BY_ALICE,
+      ["FROM KG_CHUNK WHERE GRAPH_ID", [{ id: "c1", document_id: "d1", content: "Share 12%", embedding: [0.1] }]],
+      ["FROM KG_BLOCK WHERE GRAPH_ID", [{ id: "b1", file_id: "f1", page_number: 2, kind: "table", metadata: { table: { rows: [] } } }]],
+      ["FROM KG_NODE WHERE GRAPH_ID", [{ id: "n1", name: "Adbry", embedding: [0.1] }]],
+    ]);
+
+    const dataset = await Effect.runPromise(runtime(sql).loadGraph("current", "graph-1", { purpose: "retrieval" }));
+
+    expect(dataset.chunks).toEqual([{ id: "c1", document_id: "d1", content: "Share 12%" }]);
+    expect(retrievalSource(dataset)).toEqual({
+      directory: null,
+      blocks: [{ id: "b1", file_id: "f1", page_number: 2, kind: "table", metadata: { table: { rows: [] } } }],
+    });
+    expect(sql.texts.find((text) => text.includes("FROM KG_BLOCK"))).toContain("KIND IN ('table', 'chart', 'figure')");
   });
 });

@@ -20,11 +20,10 @@ from kg_processor.ports.ocr import BUILTIN_DATA_SUFFIXES, OcrOptions, OcrProvide
 class DataFileRoutingOcrProvider:
     """An OCR provider that leaves data files to the built-in parser."""
 
-    def __init__(
-        self, provider: OcrProvider, builtin: BuiltinTextOcrProvider | None = None
-    ) -> None:
+    def __init__(self, provider: OcrProvider, builtin: OcrProvider | None = None) -> None:
         self.provider = provider
-        self.builtin = builtin or BuiltinTextOcrProvider()
+        # The built-in parser, or one that gives it a local copy of a staged file.
+        self.builtin: OcrProvider = builtin or BuiltinTextOcrProvider()
 
     def parse(self, file: InputFile, options: OcrOptions) -> ParsedDocument:
         """Parse a data file with the built-in parser and any other file as configured."""
@@ -41,11 +40,14 @@ class DataFileRoutingOcrProvider:
                 return self.provider.read_picture(file, asset)
             except ValueError:
                 pass
+        if not isinstance(self.builtin, PictureSource):
+            raise ValueError(f"{type(self.builtin).__name__} cannot return pictures")
         return self.builtin.read_picture(file, asset)
 
     def close(self) -> None:
-        """Release the configured provider's resources."""
+        """Release both parsers' resources."""
 
-        close = getattr(self.provider, "close", None)
-        if callable(close):
-            close()
+        for parser in (self.provider, self.builtin):
+            close = getattr(parser, "close", None)
+            if callable(close):
+                close()

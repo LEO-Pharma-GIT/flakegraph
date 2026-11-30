@@ -319,18 +319,48 @@ def build_ocr_provider(settings: Settings) -> OcrProvider:
     """Build the configured OCR provider adapter.
 
     Any provider but the built-in parser is wrapped so data files reach the
-    built-in parser, the only one that keeps their tables.
+    built-in parser, the only one that keeps their tables. Staged Snowflake
+    files are named by their stage path: a parser that reads a file's bytes is
+    given a local copy, data files included. Cortex Parse Document reads a
+    staged file where it lies, so with it only data files are copied.
     """
 
+    provider = _build_ocr_provider(settings)
+    if settings.files.source != "snowflake_stage":
+        return _route_data_files(settings, provider)
+    from kg_processor.adapters.files.snowflake_stage import download_stage_file
+    from kg_processor.adapters.ocr.staged import StagedFileOcr
+    from kg_processor.adapters.snowflake import ReusableSnowflakeConnections
+
+    connections = ReusableSnowflakeConnections(_snowflake_config(settings))
+
+    def staged(parser: OcrProvider) -> StagedFileOcr:
+        return StagedFileOcr(
+            parser,
+            lambda source_uri, directory: download_stage_file(connections, source_uri, directory),
+            on_close=connections.close,
+        )
+
+    if settings.ocr.provider == "snowflake_cortex":
+        from kg_processor.adapters.ocr.builtin_text import BuiltinTextOcrProvider
+        from kg_processor.adapters.ocr.data_routing import DataFileRoutingOcrProvider
+
+        return DataFileRoutingOcrProvider(provider, builtin=staged(BuiltinTextOcrProvider()))
+    return staged(_route_data_files(settings, provider))
+
+
+def _route_data_files(settings: Settings, provider: OcrProvider) -> OcrProvider:
+    """Send data files to the built-in parser unless it is the one configured."""
+
     if settings.ocr.provider == "builtin_text":
-        return _build_configured_ocr_provider(settings)
+        return provider
     from kg_processor.adapters.ocr.data_routing import DataFileRoutingOcrProvider
 
-    return DataFileRoutingOcrProvider(_build_configured_ocr_provider(settings))
+    return DataFileRoutingOcrProvider(provider)
 
 
-def _build_configured_ocr_provider(settings: Settings) -> OcrProvider:
-    """Build the OCR provider the settings name, without data-file routing."""
+def _build_ocr_provider(settings: Settings) -> OcrProvider:
+    """Build the OCR provider the settings name, without routing or staging."""
 
     from kg_processor.adapters.ocr.fallback import FallbackOcrProvider
 

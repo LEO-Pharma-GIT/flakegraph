@@ -182,4 +182,20 @@ describe("console calls to the language model", () => {
     expect(calls[1]?.maxOutputTokens).toBeGreaterThan(1_000);
     expect(calls[2]?.maxOutputTokens).toBe(100);
   });
+
+  it("gives Claude on Cortex's Messages API room and adaptive thinking", async () => {
+    calls.length = 0;
+    answers.push("room", "reasoned");
+    const claude: AskModel = { ...jsonModel(), provider: "snowflake", api: "anthropic" };
+
+    await generateText({ model: withThinkingRoom(claude)!.languageModel, maxOutputTokens: 100, prompt: "Write." });
+    vi.stubEnv("FLAKEGRAPH_ASK_ANSWER_REASONING", "high");
+    await generateText({ model: answerModel(claude), maxOutputTokens: 100, prompt: "Write." });
+    vi.unstubAllEnvs();
+
+    expect(calls[0]?.maxOutputTokens).toBeGreaterThan(1_000);
+    expect(calls[1]?.providerOptions?.anthropic).toEqual({ thinking: { type: "adaptive" }, effort: "high" });
+    expect(calls[1]?.providerOptions?.openai?.reasoningEffort).toBeUndefined();
+    expect(calls[1]?.maxOutputTokens).toBeGreaterThan(1_000);
+  });
 });

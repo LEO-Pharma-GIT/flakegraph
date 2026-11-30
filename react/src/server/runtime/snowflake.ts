@@ -57,6 +57,7 @@ import { cortexSearch } from "../snowflake/cortex-search";
 import {
   attachDataTableRows,
   attachExternalSearch,
+  attachRetrievalSource,
   type DataTableRows,
   type DataValueSegment,
   type DataValueSource,
@@ -91,6 +92,7 @@ import {
   DATA_COLUMN_QUERY,
   DATA_TABLE_QUERY,
   dataValueQuery,
+  RETRIEVAL_BLOCK_QUERY,
   RETRIEVAL_CHUNK_QUERY,
   RETRIEVAL_NODE_QUERY,
   RUN_REPORT_QUERY,
@@ -1891,8 +1893,11 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   private async withRetrievalRows(graphId: string, dataset: GraphDataset): Promise<GraphDataset> {
     const chunks = (await this.sql.query(RETRIEVAL_CHUNK_QUERY, [graphId])).map(withoutEmbedding);
     const nodes = (await this.sql.query(RETRIEVAL_NODE_QUERY, [graphId])).map(withoutEmbedding);
+    const blocks = await this.sql.query(RETRIEVAL_BLOCK_QUERY, [graphId]);
     const retrieval = { ...dataset, chunks, nodes };
     attachDataTableRows(retrieval, await this.dataTableRows(graphId));
+    // As a stored graph's: tables and charts by their structure, for the tools that return rows.
+    attachRetrievalSource(retrieval, { directory: null, blocks });
     const service = process.env.FLAKEGRAPH_CORTEX_SEARCH_SERVICE?.trim();
     if (service) {
       attachExternalSearch(retrieval, cortexSearch(this.sql, service, graphId));
