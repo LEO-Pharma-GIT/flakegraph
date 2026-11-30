@@ -1,5 +1,6 @@
 You write the catalogue card of one document, so that a reader can find it among many and know what it covers before opening it.
 The input gives the document's file name, its location, its page count, and its text page by page; long documents show each page's opening only.
+The file name and location are part of what the document states: names often carry its title, date or version and who prepared it, so use them where the text does not say.
 
 Fill the card from what the document states, in its own terms:
 title - the document's own title, or a short descriptive one if it states none;

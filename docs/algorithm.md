@@ -575,7 +575,9 @@ by the picture's bytes, so a logo in every file is read once. A document's pictu
 shows is appended to its page: a `Figure (<kind>):` line with its description
 and legible text, and any chart or table in it as chart and table blocks
 marked `source: vision`. A chart read from a picture says that its values were
-estimated from an image. A decoration adds nothing. The document's OCR
+estimated from an image. A picture that heads a column or row of a slide's
+table - a flag, a logo - is read whatever its size, and what it stands for is
+written into its cell. A decoration adds nothing. The document's OCR
 metadata records how many pictures were read, cached, failed, and skipped and
 why. A picture that cannot be read never fails its document. When the fallback parser takes a document's text from its secondary parser, the primary's pictures are kept for reading, as long as both paged the document alike.
 

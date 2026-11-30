@@ -15,7 +15,7 @@ from kg_processor.application.figure_reading import (
     figure_candidates,
     read_figures,
 )
-from kg_processor.domain.documents import ParsedAsset, ParsedDocument, ParsedPage
+from kg_processor.domain.documents import LayoutBlock, ParsedAsset, ParsedDocument, ParsedPage
 from kg_processor.domain.tables import ChartData
 from kg_processor.ports.llm import (
     LlmCapabilities,
@@ -151,6 +151,64 @@ def test_a_reading_is_appended_to_its_page_with_exact_block_offsets() -> None:
     assert updated.pages[0].markdown == document.pages[0].markdown
     assert report.read == 1 and report.kinds == {"chart": 1}
     assert updated.provider_metadata["figure_reading"]["read"] == 1
+
+
+def test_a_picture_heading_a_table_is_read_however_small_and_named_in_its_cell() -> None:
+    flags = [
+        _asset(f"flag{at}", 1, "f", width_px=32, height_px=32, size_bytes=90, heading=name)
+        for at, name in enumerate(("picture 1", "picture 2"))
+    ]
+    table = "|  | (picture 1) | (picture 2) |\n| --- | --- | --- |\n| Yield | 4 | 7 |"
+    text = f"# Harvest\n\n{table}\n\nNotes"
+    document = _document(flags, pages=1)
+    blocks = [
+        LayoutBlock(
+            id=part[:5],
+            page_number=1,
+            kind="table" if part == table else "text",
+            text=part,
+            metadata={
+                "start_offset": text.index(part),
+                "end_offset": text.index(part) + len(part),
+                **(
+                    {"table": {"rows": [["", "(picture 1)", "(picture 2)"]]}}
+                    if part == table
+                    else {}
+                ),
+            },
+        )
+        for part in ("# Harvest", table, "Notes")
+    ]
+    page = document.pages[0].model_copy(update={"markdown": text, "blocks": blocks})
+    reader = _Reader({"next": {"kind": "decoration", "description": "North valley"}})
+    updated, report = read_figures(
+        document.model_copy(update={"pages": [page]}),
+        llm=reader,
+        policy=_policy(),
+        load_image=lambda _asset: _png(32, 32),
+    )
+
+    assert report.read == 2 and not report.skipped
+    assert {request.task_name for request in reader.requests} == {"heading_picture"}
+    page = updated.pages[0]
+    assert page.markdown == text.replace("(picture 1)", "North valley").replace(
+        "(picture 2)", "North valley"
+    )
+    assert [
+        page.markdown[b.metadata["start_offset"] : b.metadata["end_offset"]] for b in page.blocks
+    ] == [b.text for b in page.blocks]
+    assert page.blocks[1].metadata["table"]["rows"] == [["", "North valley", "North valley"]]
+    assert len(page.blocks) == 3
+
+
+def test_a_heading_picture_that_cannot_be_told_keeps_its_mark() -> None:
+    document = _document([_asset("flag", 1, "f", heading="picture 1")], pages=1)
+    reader = _Reader({"next": {"kind": "other", "description": "", "text": ""}})
+    updated, _report = read_figures(
+        document, llm=reader, policy=_policy(), load_image=lambda _asset: _png(32, 32)
+    )
+
+    assert updated.pages[0].markdown == document.pages[0].markdown
 
 
 def test_pictures_are_scaled_down_before_they_are_sent() -> None:

@@ -674,6 +674,13 @@ class _DocumentParts:
         self.assets.append(asset)
         return asset
 
+    def name_picture(self, asset_id: str, name: str) -> None:
+        """Note what a picture that heads a table's column or row is called there."""
+
+        for asset in self.assets:
+            if asset.id == asset_id:
+                asset.metadata["heading"] = name
+
     def discard_assets(self) -> None:
         """Forget assets from a parse that is being redone another way."""
 
@@ -1008,9 +1015,19 @@ _MASTER_PLACEHOLDER_KINDS = {
 # share an exact top, and a strict top-then-left sort would read the one a
 # hair higher first even when it stands to the right.
 _SAME_ROW_EMU = 137_160
+# How much of a label laid over a table must stand within one cell to be its text.
+_MIN_LABEL_IN_CELL = 2 / 3
+# Two edges bound one row; two labelled columns make a header band.
+_MIN_EDGES = 2
 # A slide with more shapes than this is read without looking for which stands
 # on which, a comparison of every pair.
 _MAX_STACKED_ITEMS = 2_000
+# A label set over a chart is at most this long, and a number in one stands on
+# its own ("62%") rather than in a name ("V2x").
+_MAX_CHART_LABEL_CHARACTERS = 40
+_NUMBER_RE = re.compile(r"(?<![\w.,])\d")
+# A full turn in DrawingML's 60,000ths of a degree.
+_FULL_TURN = 21_600_000
 # SmartArt data-model points that hold the diagram's own text.
 _SMARTART_TEXT_POINTS = frozenset({"", "node", "asst"})
 
@@ -1077,6 +1094,10 @@ class _Item:
     # a label set over a table finds its cell.
     box: tuple[float, float, float, float] | None = None
     edges: tuple[list[float], list[float]] | None = None
+    # An arrow shape's direction, and a group's own items: either may stand
+    # in a table's cell.
+    arrow: str = ""
+    parts: list[_Item] = field(default_factory=list)
 
 
 @dataclass
@@ -1088,6 +1109,7 @@ class _SlideContext:
     page_number: int
     placeholders: dict[tuple[str, str], tuple[float, float]]
     title: list[str] = field(default_factory=list)
+    heading_pictures: int = 0
 
 
 def _pptx_slide_segments(
@@ -1144,7 +1166,10 @@ def _reading_order(items: list[_Item]) -> list[_Item]:
 def _flattened(item: _Item, above: dict[int, list[_Item]]) -> Iterator[_Item]:
     """What stands on an item, and on that in turn, in reading order."""
 
-    for child in _in_rows(above.get(id(item), [])):
+    children = above.get(id(item), [])
+    if any(segment.kind == "chart" for segment in item.segments):
+        children = _numbers_with_labels(children)
+    for child in _in_rows(children):
         yield child
         yield from _flattened(child, above)
 
@@ -1168,6 +1193,56 @@ def _standing_on(items: list[_Item]) -> dict[int, list[_Item]]:
                 above.setdefault(id(holder), []).append(item)
                 break
     return above
+
+
+def _numbers_with_labels(items: list[_Item]) -> list[_Item]:
+    """A chart's labels, each with the number set right above or below it.
+
+    A number written beside a chart, such as another group's share, stands over
+    or under the label it is of. Read in rows it would follow whatever label
+    happens to be level with it.
+    """
+
+    labels = [item for item in items if _chart_label(item)]
+    kept = list(items)
+    for number in [item for item in labels if _NUMBER_RE.search(item.segments[0].text)]:
+        near = [
+            (gap, at)
+            for at, label in enumerate(labels)
+            if not _NUMBER_RE.search(label.segments[0].text)
+            and (gap := _stacked_gap(number, label)) is not None
+        ]
+        if not near:
+            continue
+        label = labels[min(near)[1]]
+        first, second = sorted((number, label), key=lambda item: item.top or 0.0)
+        text = f"{first.segments[0].text} {second.segments[0].text}"
+        label.segments = [_Segment("lines", text)]
+        kept = [item for item in kept if item is not number]
+    return kept
+
+
+def _chart_label(item: _Item) -> bool:
+    return (
+        item.box is not None
+        and len(item.segments) == 1
+        and item.segments[0].kind == "lines"
+        and "\n" not in item.segments[0].text
+        and len(item.segments[0].text) <= _MAX_CHART_LABEL_CHARACTERS
+    )
+
+
+def _stacked_gap(one: _Item, other: _Item) -> float | None:
+    """How far apart two boxes are when one stands right above the other, else None."""
+
+    if one.box is None or other.box is None:
+        return None
+    left, top, right, bottom = one.box
+    shared = min(right, other.box[2]) - max(left, other.box[0])
+    if shared * 2 < min(right - left, other.box[2] - other.box[0]):
+        return None
+    gap = max(top, other.box[1]) - min(bottom, other.box[3])
+    return gap if gap <= max(bottom - top, other.box[3] - other.box[1]) else None
 
 
 def _in_rows(items: list[_Item]) -> list[_Item]:
@@ -1212,14 +1287,14 @@ def _shape_items(
             children = _shape_items(node, transform.group(xfrm), context, depth=depth + 1)
             segments = [segment for child in _reading_order(children) for segment in child.segments]
             top, left = _position(node, transform, context)
-            item = _Item(top, left, segments) if segments else None
+            item = _Item(top, left, segments, parts=children) if segments else None
         if item is not None:
             item.box = _box(node, transform, item.top, item.left)
             if item.segments or item.box is not None:
                 items.append(item)
             if item.edges is not None:
                 items.extend(_cell_items(*item.edges))
-    return _labels_into_tables(items)
+    return _labels_into_tables(items, context)
 
 
 def _cell_items(columns: list[float], rows: list[float]) -> list[_Item]:
@@ -1232,41 +1307,137 @@ def _cell_items(columns: list[float], rows: list[float]) -> list[_Item]:
     ]
 
 
-def _labels_into_tables(items: list[_Item]) -> list[_Item]:
-    """Text boxes laid inside a table's empty cells, read as those cells.
+def _labels_into_tables(items: list[_Item], context: _SlideContext) -> list[_Item]:
+    """What is laid over a table's cells, read as part of those cells.
 
-    A slide often labels a table's columns or rows with text boxes placed on
-    top of empty header cells rather than typed into them. Read in reading
-    order such a label comes after the table, which then has columns named by
-    nothing. A one-line text shape whose box lies within an empty cell is that
-    cell's text instead; a callout laid across several cells stays text.
+    A slide often labels a table's columns or rows with text boxes or pictures
+    (flags, logos) placed on top of empty header cells rather than typed into
+    them, and marks a change with an arrow beside the value. Read in reading
+    order these come after the table, which then has columns named by nothing
+    and values without their direction. One line of text that stands on an empty
+    cell, alone or grouped with an icon, is that cell's text instead; a callout
+    laid across several cells stays text. A picture that heads a column or row
+    is named in its cell, and an arrow on or beside a value stands in the cell
+    it is on.
     """
 
     tables = [item for item in items if item.edges is not None and item.segments]
     if not tables:
         return items
+    for table in tables:
+        _header_band(table, items)
     kept: list[_Item] = []
     for item in items:
-        lines = len(item.segments) == 1 and item.segments[0].kind == "lines"
-        text = item.segments[0].text if lines else "\n"
+        pictures = [segment for segment in item.segments if segment.kind == "figure"]
+        words = [segment for segment in item.segments if segment.kind != "figure"]
+        label = words[0].text if len(words) == 1 and words[0].kind == "lines" else "\n"
         box = item.box
-        if box is None or "\n" in text or not any(_fill_cell(table, box, text) for table in tables):
+        if box and "\n" not in label and any(_fill_cell(table, box, label) for table in tables):
+            item.segments, item.parts = pictures, []
+        if item.segments or item.arrow or not words:
             kept.append(item)
+    # After the labels: a flag beside a country's name leaves the name its cell.
+    for item in kept:
+        for part in (item, *item.parts):
+            _mark_cell(tables, part, context)
     return kept
 
 
+def _header_band(table: _Item, items: list[_Item]) -> None:
+    """Give a table a header row for the column labels set just above it.
+
+    A slide often names a table's columns with flags, logos or short words in a
+    band above the table rather than in a header row of its own. Two or more
+    such labels, each over a column of its own and nearer the table than its
+    first row is tall, head those columns: the table gets an empty first row
+    reaching up to them, which they then stand in like any label on a cell.
+    """
+
+    columns, rows = table.edges or ([], [])
+    data = table.segments[0].table
+    if data is None or len(rows) < _MIN_EDGES or not data.rows:
+        return
+    top, reach = rows[0], rows[1] - rows[0]
+    labels = [
+        item.box
+        for item in items
+        if item.box is not None
+        and item.edges is None
+        and _is_label(item)
+        and top - reach <= item.box[3] <= top
+    ]
+    held = {_holding(columns, left, right) for left, _, right, _ in labels} - {None}
+    if len(held) < _MIN_EDGES:
+        return
+    # A first row of values is not a header, whatever the table's style says.
+    values = any(_NUMBER_RE.search(cell) for cell in data.rows[0][1:])
+    data.header_rows = 1 + (0 if values else data.header_rows)
+    data.rows.insert(0, [""] * data.width)
+    rows.insert(0, min(box[1] for box in labels))
+
+
+def _is_label(item: _Item) -> bool:
+    """Whether a shape is a picture or one line of words: what may name a column."""
+
+    segments = item.segments
+    if segments and all(segment.kind == "figure" for segment in segments):
+        return True
+    return len(segments) == 1 and segments[0].kind == "lines" and "\n" not in segments[0].text
+
+
+def _mark_cell(tables: list[_Item], item: _Item, context: _SlideContext) -> None:
+    """Write an arrow, or the name of a picture that is a heading, into its cell."""
+
+    picture = len(item.segments) == 1 and item.segments[0].kind == "figure"
+    if item.box is None or not (item.arrow or picture):
+        return
+    left, top, right, bottom = item.box
+    for table in tables:
+        columns, rows = table.edges or ([], [])
+        data = table.segments[0].table
+        column = _between(columns, (left + right) / 2)
+        row = _between(rows, (top + bottom) / 2)
+        if data is None or column is None or row is None or row >= len(data.rows):
+            continue
+        cells = data.rows[row]
+        if column >= len(cells):
+            continue
+        if item.arrow:
+            # A change is marked on its value or in a narrow column beside it.
+            value = cells[column].strip() or (cells[column - 1] if column else "")
+            if row and _NUMBER_RE.search(value):
+                cells[column] = f"{cells[column]} {item.arrow}".strip()
+            return
+        heads = (row == 0 and any(_cell(data, at, column) for at in range(1, len(data.rows)))) or (
+            column == 0 and any(cell.strip() for cell in cells[1:])
+        )
+        if heads and not cells[column].strip():
+            context.heading_pictures += 1
+            name = f"picture {context.heading_pictures}"
+            cells[column] = f"({name})"
+            context.package.parts.name_picture(item.segments[0].metadata["asset_id"], name)
+            return
+
+
+def _cell(data: TableData, row: int, column: int) -> str:
+    cells = data.rows[row]
+    return cells[column].strip() if column < len(cells) else ""
+
+
+def _between(edges: list[float], at: float) -> int | None:
+    """Which of consecutive edges a position lies between."""
+
+    return next(
+        (index for index, (low, high) in enumerate(pairwise(edges)) if low <= at <= high), None
+    )
+
+
 def _fill_cell(table: _Item, box: tuple[float, float, float, float], text: str) -> bool:
-    """Write ``text`` into the empty cell of ``table`` that holds ``box``."""
+    """Write ``text`` into the empty cell of ``table`` that ``box`` stands on."""
 
     columns, rows = table.edges or ([], [])
     left, top, right, bottom = box
-    column = next(
-        (at for at in range(len(columns) - 1) if columns[at] <= left and right <= columns[at + 1]),
-        None,
-    )
-    row = next(
-        (at for at in range(len(rows) - 1) if rows[at] <= top and bottom <= rows[at + 1]), None
-    )
+    column, row = _holding(columns, left, right), _holding(rows, top, bottom)
     data = table.segments[0].table
     if column is None or row is None or data is None or row >= len(data.rows):
         return False
@@ -1275,6 +1446,19 @@ def _fill_cell(table: _Item, box: tuple[float, float, float, float], text: str) 
         return False
     cells[column] = text
     return True
+
+
+def _holding(edges: list[float], low: float, high: float) -> int | None:
+    """Which of consecutive edges hold most of a span: a label may overhang its cell."""
+
+    return next(
+        (
+            index
+            for index, (start, end) in enumerate(pairwise(edges))
+            if min(high, end) - max(low, start) >= (high - low) * _MIN_LABEL_IN_CELL
+        ),
+        None,
+    )
 
 
 def _alternate_content_items(
@@ -1310,8 +1494,28 @@ def _text_shape_item(node: Element, transform: _Transform, context: _SlideContex
         context.title = lines
         return None
     top, left = _position(node, transform, context)
-    # A shape without text may still be the panel that others stand on.
-    return _Item(top, left, [_Segment("lines", "\n".join(lines))] if lines else [])
+    # A shape without text may still be the panel that others stand on, or an
+    # arrow that marks a value in a table.
+    if lines:
+        return _Item(top, left, [_Segment("lines", "\n".join(lines))])
+    return _Item(top, left, [], arrow=_arrow(node))
+
+
+def _arrow(node: Element) -> str:
+    """The direction an up or down arrow shape points, as a character."""
+
+    properties = _child_by_local_name(node, "spPr")
+    geometry = _child_by_local_name(properties, "prstGeom") if properties is not None else None
+    shape = geometry.get("prst") if geometry is not None else None
+    if shape not in {"upArrow", "downArrow"}:
+        return ""
+    xfrm = _shape_xfrm(node)
+    turned = _int_attribute(xfrm, "rot", 0) % _FULL_TURN if xfrm is not None else 0
+    flipped = xfrm is not None and _truthy(xfrm.get("flipV"))
+    if turned not in {0, _FULL_TURN // 2}:
+        return ""
+    turns = (shape == "downArrow") + (turned != 0) + flipped
+    return "▼" if turns % 2 else "▲"
 
 
 def _picture_item(node: Element, transform: _Transform, context: _SlideContext) -> _Item | None:
