@@ -40,6 +40,8 @@ SUPPORTED_SUFFIXES = {
     ".bmp",
     ".webp",
     ".pptx",
+    ".pptm",
+    ".ppt",
     ".xlsx",
 }
 # Object listings and downloads are independent per object, so the pool only

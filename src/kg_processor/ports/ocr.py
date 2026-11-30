@@ -32,7 +32,19 @@ class NoTextReadError(RuntimeError):
 
 OCR_SUPPORTED_SUFFIXES: dict[str, frozenset[str]] = {
     "builtin_text": frozenset(
-        {".txt", ".md", ".markdown", ".pdf", ".docx", ".html", ".htm", ".pptx", ".xlsx"}
+        {
+            ".txt",
+            ".md",
+            ".markdown",
+            ".pdf",
+            ".docx",
+            ".html",
+            ".htm",
+            ".pptx",
+            ".pptm",
+            ".ppt",
+            ".xlsx",
+        }
     ),
     "tesseract_internal": frozenset(
         {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}

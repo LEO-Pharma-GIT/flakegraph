@@ -37,6 +37,10 @@ FROM python:3.14.9-slim-trixie@sha256:b347e2dcbc7f0b6f9fb7182e9da6a187fb10ae715e
 
 ARG KG_INSTALL_MINERU=true
 ARG KG_INSTALL_TESSERACT=false
+# Legacy binary PowerPoint decks (.ppt) are read through a LibreOffice
+# conversion to .pptx. Off by default: LibreOffice adds about 190 MB, and
+# a worker without it fails a .ppt with a reason that says so.
+ARG KG_INSTALL_LIBREOFFICE=false
 ARG KG_INSTALL_LOCAL_EMBEDDINGS=true
 ARG KG_INSTALL_GLINER=false
 # Leiden community detection (`graph.community_algorithm: leiden`) needs the
@@ -95,6 +99,14 @@ RUN if [ "$KG_INSTALL_TESSERACT" = "true" ]; then \
         && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             poppler-utils \
             tesseract-ocr \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+RUN if [ "$KG_INSTALL_LIBREOFFICE" = "true" ]; then \
+        apt-get update \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libreoffice-core-nogui \
+            libreoffice-impress-nogui \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 

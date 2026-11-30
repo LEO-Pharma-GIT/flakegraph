@@ -7,6 +7,7 @@ import re
 import unicodedata
 from pathlib import Path
 
+from kg_processor.adapters.ocr.legacy_office import LegacyOfficeUnavailableError
 from kg_processor.application.window_errors import is_systemic_provider_error
 from kg_processor.domain.documents import InputFile, ParsedAsset, ParsedDocument
 from kg_processor.ports.ocr import NoTextReadError, OcrOptions, OcrProvider, PictureSource
@@ -115,6 +116,10 @@ class FallbackOcrProvider:
 
         try:
             primary = self.primary.parse(file, options)
+        except LegacyOfficeUnavailableError:
+            # Another parser cannot read a legacy deck either; the reason to
+            # keep is the one that says how to make it readable.
+            raise
         except Exception as error:
             if not self._secondary_supports(file.path):
                 raise
