@@ -110,6 +110,21 @@ def test_a_chart_continuation_names_the_chart_and_its_series() -> None:
     assert chunks[1].section_path == ["Chart: Monthly output (columns: Category | Line A)"]
 
 
+def test_a_chart_whose_series_are_unnamed_says_so() -> None:
+    def chart(*names: str) -> ChartData:
+        return ChartData(
+            chart_type="column",
+            categories=["All"],
+            series=[ChartSeries(name=name, values=[0.5]) for name in names],
+        )
+
+    note = "series unnamed; labels near the chart may list them in another order"
+    assert note in render_chart(chart("Series 1", "Series 2", "")).splitlines()[0]
+    assert note not in render_chart(chart("Walk", "Cycle", "Drive"))
+    # One series needs no name to tell its values apart.
+    assert note not in render_chart(chart("Series 1"))
+
+
 def test_blocks_whose_offsets_do_not_match_their_text_are_not_treated_as_tables() -> None:
     text, block, _table = _table_page(rows=60)
     misplaced = block.model_copy(

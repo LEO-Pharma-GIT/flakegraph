@@ -79,6 +79,9 @@ class ChartSeries(BaseModel):
     # Scatter and bubble series plot against numbers of their own.
     x_values: list[float | None] | None = None
     number_format: str | None = None
+    # What each point is, where the chart labels its points from cells: a
+    # scatter of attributes names each one only there.
+    point_labels: list[str] = Field(default_factory=list)
 
 
 class ChartData(BaseModel):
@@ -129,14 +132,22 @@ class ChartData(BaseModel):
 
         x_label = self.category_axis_title or "X"
         y_label = self.value_axis_title or "Y"
-        rows = [["Series", x_label, y_label]]
+        labelled = any(series.point_labels for series in self.series)
+        rows = [["Series", *(["Point"] if labelled else []), x_label, y_label]]
         for index, series in enumerate(self.series):
             name = series.name or f"Series {index + 1}"
             xs = series.x_values or []
+            labels = series.point_labels
             for point, value in enumerate(series.values):
                 x_value = xs[point] if point < len(xs) else None
+                label = [labels[point] if point < len(labels) else ""] if labelled else []
                 rows.append(
-                    [name, format_value(x_value, None), format_value(value, series.number_format)]
+                    [
+                        name,
+                        *label,
+                        format_value(x_value, None),
+                        format_value(value, series.number_format),
+                    ]
                 )
         return TableData(caption=self.title, header_rows=1, rows=rows, source=self._table_source())
 
@@ -216,11 +227,29 @@ def render_chart(chart: ChartData) -> str:
         details.append(f"values: {clean_cell(chart.value_axis_title)}")
     if chart.estimated:
         details.append("values estimated from an image")
+    if _series_unnamed(chart):
+        details.append("series unnamed; labels near the chart may list them in another order")
     if details:
         head += f" ({'; '.join(details)})"
     table = chart.as_table().model_copy(update={"caption": None})
     body = render_table(table)
     return f"{head}\n{body}" if body else head
+
+
+# The names Office gives a series no one named: "Series 1", "Column2".
+_PLACEHOLDER_SERIES_RE = re.compile(r"^(series|column)\s*\d+$", re.IGNORECASE)
+
+
+def _series_unnamed(chart: ChartData) -> bool:
+    """Whether a chart plots several series and names none of them.
+
+    A slide often labels a chart's series with text boxes beside it rather
+    than a legend, and the chart keeps Office's placeholders; read top to
+    bottom, the boxes beside a stacked column name its series last first.
+    """
+
+    names = [series.name.strip() for series in chart.series]
+    return len(names) > 1 and all(not name or _PLACEHOLDER_SERIES_RE.match(name) for name in names)
 
 
 def _markdown_row(cells: list[str]) -> str:
