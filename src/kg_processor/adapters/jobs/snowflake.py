@@ -21,6 +21,7 @@ from kg_processor.adapters.snowflake import (
 from kg_processor.adapters.snowflake import (
     compact_json as _json,
 )
+from kg_processor.application.lease_heartbeat import LeaseLostError
 from kg_processor.application.progress import ProgressEvent
 from kg_processor.application.redaction import redact_sensitive_data
 from kg_processor.domain.documents import InputFile
@@ -438,7 +439,7 @@ def _require_owned_update(cursor: Any, operation: str) -> None:
     """Reject a no-op lease mutation instead of reporting stale work as successful."""
 
     if getattr(cursor, "rowcount", None) == 0:
-        raise RuntimeError(f"Snowflake {operation} is no longer owned by this worker")
+        raise LeaseLostError(f"Snowflake {operation} is no longer owned by this worker")
 
 
 # Long enough that progress writes stay negligible against a run's real work,

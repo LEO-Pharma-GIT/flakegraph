@@ -301,6 +301,10 @@ export class SnowflakeRuntime implements GraphAccessPlane {
           "WHERE JOB_ID = ? AND STATUS IN ('QUEUED', 'CLAIMED')",
         [runId],
       );
+      // Those two statements only stop new claims. The batch a worker already
+      // holds would otherwise run to its end, paying for every model call in
+      // it, so the run's worker is stopped too.
+      await this.stopJobService(runId);
       return this.status(runId);
     }, "Unable to cancel Snowflake job");
   }
@@ -1961,6 +1965,16 @@ export class SnowflakeRuntime implements GraphAccessPlane {
       return;
     }
     await this.bestEffort(() => `REMOVE ${stageLocation(stage, prefix)}`);
+  }
+
+  /** Stop a run's worker where the run says it was started; dropping a job service ends it. */
+  private async stopJobService(runId: string): Promise<void> {
+    const rows = await this.sql.query(
+      "SELECT CONFIG['snowflake']['database']::string AS DB, " +
+        "CONFIG['snowflake']['schema']::string AS SCH FROM KG_JOB WHERE ID = ?",
+      [runId],
+    );
+    await this.dropJobService(text(rows[0]?.db), text(rows[0]?.sch), runId);
   }
 
   private async dropJobService(database: string, schema: string, runId: string): Promise<void> {

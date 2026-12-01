@@ -10,7 +10,7 @@ import type { IngestionRequest, Viewer } from "../protocol/schema";
 import { claimUploadFolder, NO_ACCESS } from "../access/controlled-plane";
 import { GRAPH_DATA_TABLES, REQUIRED_TABLES } from "../snowflake/graph-tables";
 import { RecordingSql } from "../snowflake/recording-sql";
-import { buildSpcsLaunch } from "../snowflake/spcs";
+import { buildSpcsLaunch, serviceNameForJob } from "../snowflake/spcs";
 import { SnowflakeRuntime, shareId, type SnowflakeRuntimeOptions } from "./snowflake";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dirname, "../../../..");
@@ -504,6 +504,31 @@ describe("Snowflake runs", () => {
     const updates = sql.texts.filter((text) => text.startsWith("UPDATE"));
     expect(updates[0]).toMatch(/^UPDATE KG_JOB SET STATUS = 'CANCELLED'/);
     expect(updates[1]).toMatch(/^UPDATE KG_JOB_FILE SET STATUS = 'CANCELLED'/);
+  });
+
+  it("stops the cancelled run's worker so the batch it holds is not paid for", async () => {
+    const sql = new RecordingSql([
+      ["SELECT GRAPH_ID FROM KG_JOB", [{ graph_id: "graph-1" }]],
+      OWNED_BY_ALICE,
+      ["CONFIG['snowflake']['database']", [{ db: "DB", sch: "SCH" }]],
+      ["FROM KG_JOB J", [{ id: "run-1", graph_id: "graph-1", status: "CANCELLED" }]],
+    ]);
+    await Effect.runPromise(runtime(sql).cancel("run-1"));
+    const fileUpdate = sql.texts.findIndex((text) => text.startsWith("UPDATE KG_JOB_FILE"));
+    const drop = sql.texts.findIndex((text) => text.startsWith("DROP SERVICE"));
+    expect(sql.texts[drop]).toBe(`DROP SERVICE IF EXISTS DB.SCH.${serviceNameForJob("run-1")}`);
+    expect(drop).toBeGreaterThan(fileUpdate);
+  });
+
+  it("still cancels a run whose worker cannot be found", async () => {
+    const sql = new RecordingSql([
+      ["SELECT GRAPH_ID FROM KG_JOB", [{ graph_id: "graph-1" }]],
+      OWNED_BY_ALICE,
+      ["FROM KG_JOB J", [{ id: "run-1", graph_id: "graph-1", status: "CANCELLED" }]],
+    ]);
+    const snapshot = await Effect.runPromise(runtime(sql).cancel("run-1"));
+    expect(snapshot.status).toBe("cancelled");
+    expect(sql.texts.some((text) => text.startsWith("DROP SERVICE"))).toBe(false);
   });
 
   it("retries by requeueing only failed documents and starting the worker the run stored", async () => {

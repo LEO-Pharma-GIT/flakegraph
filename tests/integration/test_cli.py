@@ -660,9 +660,16 @@ def test_file_queue_worker_heartbeats_claimed_batch(
         return _FakeQueuePipeline(claimed_files or [], progress_sink)
 
     class ImmediateHeartbeat:
-        def __init__(self, heartbeat: Callable[[], None], interval_seconds: float) -> None:
+        def __init__(
+            self,
+            heartbeat: Callable[[], None],
+            interval_seconds: float,
+            on_lost: Callable[[Exception], None] | None = None,
+        ) -> None:
             self.heartbeat = heartbeat
             heartbeat_intervals.append(interval_seconds)
+            # A worker must be stopped the moment its batch is taken from it.
+            assert on_lost is not None
 
         def __enter__(self) -> ImmediateHeartbeat:
             self.heartbeat()
