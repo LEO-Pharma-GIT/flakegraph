@@ -21,7 +21,10 @@ from typing import Any, Literal
 
 from kg_processor.application.cache_keys import build_extraction_cache_key, build_ocr_cache_key
 from kg_processor.application.chunking import chunk_document, compute_ordered_chunk_hash
-from kg_processor.application.community_detection import detect_communities
+from kg_processor.application.community_detection import (
+    detect_communities,
+    require_community_algorithm,
+)
 from kg_processor.application.consumption import ConsumptionCollector
 from kg_processor.application.content_kinds import (
     annotate_documents,
@@ -217,6 +220,9 @@ class KgProcessorPipeline:
         answers with stored records.
         """
 
+        # Communities are detected last; a run that cannot detect them must
+        # stop before it pays for OCR and extraction, not after.
+        require_community_algorithm(settings.graph.community_algorithm)
         self.settings = settings
         self.file_source = file_source
         self.ocr = ocr
