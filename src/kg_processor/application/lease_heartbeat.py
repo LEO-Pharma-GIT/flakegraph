@@ -15,6 +15,15 @@ from collections.abc import Callable
 _MAX_CONSECUTIVE_FAILURES = 3
 
 
+class LeaseLostError(RuntimeError):
+    """The leased work now belongs to someone else, or to no one.
+
+    Raised when a lease refresh matches no row: the work was cancelled,
+    finished elsewhere, or reclaimed after the lease ran out. Unlike a failed
+    refresh, this is an answer, not a blip, and no later refresh can succeed.
+    """
+
+
 class LeaseHeartbeat:
     """Context manager that heartbeats a leased job on a daemon thread."""
 
@@ -22,11 +31,20 @@ class LeaseHeartbeat:
         self,
         heartbeat: Callable[[], None],
         interval_seconds: float,
+        on_lost: Callable[[LeaseLostError], None] | None = None,
     ) -> None:
+        """``on_lost`` runs once, on the heartbeat thread, when the lease is gone.
+
+        Work done after that point can never be published, so a caller passes
+        whatever stops it; without one the loss surfaces at
+        :meth:`raise_if_unhealthy` when the work ends.
+        """
+
         if interval_seconds <= 0:
             raise ValueError("heartbeat interval must be positive")
         self.heartbeat = heartbeat
         self.interval_seconds = interval_seconds
+        self.on_lost = on_lost
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.last_error: Exception | None = None
@@ -57,6 +75,15 @@ class LeaseHeartbeat:
             try:
                 self.heartbeat()
                 self.consecutive_failures = 0
+            except LeaseLostError as exc:
+                self.last_error = exc
+                self.failed_heartbeats += 1
+                self.consecutive_failures = _MAX_CONSECUTIVE_FAILURES
+                # A refresh still in flight when the work ends finds rows the
+                # worker has just completed; that is not a loss.
+                if self.on_lost is not None and not self._stop.is_set():
+                    self.on_lost(exc)
+                return
             except Exception as exc:  # pragma: no cover - thread timing guard
                 # Lease refresh failures are often transient network or
                 # Snowflake availability blips. Keep the worker alive and keep

@@ -1155,6 +1155,7 @@ def _job_heartbeat(
             settings.job.lease_seconds,
         ),
         heartbeat_interval_seconds(settings.job.lease_seconds),
+        on_lost=_stop_worker_for_lost_lease,
     )
 
 
@@ -1178,7 +1179,38 @@ def _job_file_heartbeat(
             settings.job.lease_seconds,
         ),
         heartbeat_interval_seconds(settings.job.lease_seconds),
+        on_lost=_stop_worker_for_lost_lease,
     )
+
+
+# EX_TEMPFAIL: the work was not done here, and whoever holds it now may still do it.
+LEASE_LOST_EXIT_CODE = 75
+
+
+def _stop_worker_for_lost_lease(error: Exception) -> None:
+    """End the worker process at once when its claimed work is no longer its own.
+
+    The work was cancelled, or reclaimed after the lease lapsed. Either way its
+    results can never be written, yet the pipeline's provider threads would go
+    on calling models, at full price, until the batch ends, which for a large
+    batch is hours. Nothing in the batch is worth keeping and the queue rows
+    already say what happened, so the process exits without unwinding.
+    """
+
+    from kg_processor.application.redaction import redact_sensitive_text
+
+    print(
+        json.dumps(
+            {
+                "event": "lease_lost",
+                "message": redact_sensitive_text(str(error)),
+                "exit_code": LEASE_LOST_EXIT_CODE,
+            }
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
+    os._exit(LEASE_LOST_EXIT_CODE)
 
 
 def _file_queue_progress_sink(

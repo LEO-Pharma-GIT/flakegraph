@@ -32,6 +32,7 @@ from kg_processor.adapters.jobs.snowflake import (
     build_select_claimed_job_statement,
     build_update_job_file_progress_statement,
 )
+from kg_processor.application.lease_heartbeat import LeaseLostError
 from kg_processor.application.progress import ProgressEvent
 from kg_processor.domain.documents import InputFile
 from kg_processor.domain.jobs import JobFileResult
@@ -158,6 +159,16 @@ def test_snowflake_job_manager_rejects_completion_after_lease_loss() -> None:
 
     assert connection.rolled_back
     assert not connection.committed
+
+
+def test_a_heartbeat_on_cancelled_files_reports_the_lease_lost() -> None:
+    """Cancel sets the rows CANCELLED, so the worker's refresh matches nothing."""
+
+    connection = FakeConnection(rowcount=0)
+    manager = SnowflakeJobManager(CONFIG, connector_factory=lambda **_: connection)
+
+    with pytest.raises(LeaseLostError, match="no longer owned"):
+        manager.heartbeat_job_files("job_1", "graph", "worker_1", ["file_1"], 300)
 
 
 def test_snowflake_job_manager_heartbeats_running_job() -> None:
