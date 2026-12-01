@@ -904,11 +904,15 @@ def worker(
     application pipeline.
     """
 
+    from kg_processor.application.community_detection import require_community_algorithm
     from kg_processor.application.progress import error_metadata
     from kg_processor.application.redaction import redact_sensitive_data, redact_sensitive_text
     from kg_processor.factories import build_job_manager, build_pipeline
 
     settings = Settings.load(config)
+    # Before any lease or file is claimed: a worker that cannot finish a run
+    # must leave the queue untouched rather than burn attempts and spend on it.
+    require_community_algorithm(settings.graph.community_algorithm)
     progress_sink = _build_worker_progress_sink(settings, progress)
     job_manager = build_job_manager(settings)
     if job_manager is not None and settings.job.use_file_queue:

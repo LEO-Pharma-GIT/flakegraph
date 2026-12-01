@@ -238,6 +238,18 @@ def _partition(
     return sorted(communities, key=lambda members: (min(members), len(members)))
 
 
+def require_community_algorithm(algorithm: CommunityAlgorithm) -> None:
+    """Fail now when the configured partition algorithm cannot run here.
+
+    Community detection is the last stage of a build, so a missing optional
+    package found there costs every OCR page and extraction call before it.
+    Calling this where a run starts turns that into an immediate failure with
+    the same install hint.
+    """
+
+    _partitioner(algorithm)
+
+
 def _partitioner(algorithm: CommunityAlgorithm) -> _Partitioner:
     """Resolve the configured partition algorithm, importing Leiden only on request.
 
