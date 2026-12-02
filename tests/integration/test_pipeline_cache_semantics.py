@@ -280,7 +280,10 @@ def test_failed_body_windows_are_retried_after_provider_recovery(
     provider.calls.clear()
     recovered = _pipeline(settings, provider).run()
     assert not recovered.graph_metrics["cache"]["extraction_hit"]
-    assert provider.calls.count(f"{stage}_extraction") == 2
+    # Each call that succeeded is replayed from the per-call cache, so only
+    # the window that failed reaches the model again.
+    assert provider.calls.count(f"{stage}_extraction") == 1
+    assert "document_card" not in provider.calls
     assert _topology(first) != _topology(recovered)
     provider.calls.clear()
     cached = _pipeline(settings, provider).run()
@@ -302,3 +305,35 @@ def test_successful_validation_rejections_remain_cacheable(tmp_path: Path) -> No
     assert cached.graph_metrics["cache"]["extraction_hit"]
     assert provider.calls == []
     assert _topology(first) == _topology(cached)
+
+
+class _CountingProvider(FakeLlmProvider):
+    """Count every structured call that reaches the model."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def complete_structured(
+        self, request: StructuredCompletionRequest
+    ) -> StructuredCompletionResult:
+        self.calls.append(request.task_name)
+        return super().complete_structured(request)
+
+
+def test_a_retry_with_other_files_beside_replays_each_window(tmp_path: Path) -> None:
+    """A file batched differently on retry misses the batch key but not its calls."""
+
+    _input(tmp_path, second_document=True)
+    settings = _settings(tmp_path)
+    provider = _CountingProvider()
+    both = _pipeline(settings, provider).run()
+    assert provider.calls.count("entity_extraction") == 2
+
+    (tmp_path / "input/bob.txt").unlink()
+    provider.calls.clear()
+    alone = _pipeline(settings, provider).run()
+
+    assert not alone.graph_metrics["cache"]["extraction_hit"]
+    assert [call for call in provider.calls if call.endswith("_extraction")] == []
+    assert "Alice Smith" in _topology(alone)[0]
+    assert set(_topology(alone)[0]) <= set(_topology(both)[0])

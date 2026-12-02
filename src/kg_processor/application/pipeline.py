@@ -19,7 +19,11 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
 
-from kg_processor.application.cache_keys import build_extraction_cache_key, build_ocr_cache_key
+from kg_processor.application.cache_keys import (
+    build_extraction_cache_key,
+    build_ocr_cache_key,
+    llm_adapter_options,
+)
 from kg_processor.application.chunking import chunk_document, compute_ordered_chunk_hash
 from kg_processor.application.community_detection import (
     detect_communities,
@@ -1267,7 +1271,7 @@ class KgProcessorPipeline:
             assembly = prune_isolated_entities(
                 assembly, structural_relation_types(self._ontology().profile)
             )
-        enrichment_llm = self._enrichment_llm()
+        enrichment_llm = self._cached_llm()
         description_result = synthesize_entity_descriptions(
             assembly.nodes,
             assembly.entity_sources,
@@ -1334,7 +1338,7 @@ class KgProcessorPipeline:
             self.settings.job.graph_id,
             nodes,
             edges,
-            self._enrichment_llm(),
+            self._cached_llm(),
             self.settings.graph.min_community_size,
             self.settings.graph.finalization_provider_concurrency,
             report_progress=lambda completed, total: self._emit_progress(
@@ -1372,8 +1376,14 @@ class KgProcessorPipeline:
         trace.extend(community_result.trace_events)
         return communities, findings
 
-    def _enrichment_llm(self) -> LlmProvider:
-        """Wrap post-extraction LLM calls in the configured durable cache."""
+    def _cached_llm(self) -> LlmProvider:
+        """Wrap this run's metered LLM in the configured durable per-call cache.
+
+        Extraction, document-context and enrichment calls are each kept on their
+        own, so a batch that fails late, or is retried with other files beside
+        it, replays every call that already succeeded instead of paying for it
+        again. The cache sits outside the meter: a replayed call records nothing.
+        """
 
         if self.cache is None:
             return self.llm
@@ -1383,6 +1393,7 @@ class KgProcessorPipeline:
             graph_id=self.settings.job.graph_id,
             provider=self.settings.llm.provider,
             model=self.settings.llm.model,
+            adapter_options=llm_adapter_options(self.settings.llm.provider, self.settings.llm),
         )
 
     def _build_write_batch(
@@ -1833,7 +1844,7 @@ class KgProcessorPipeline:
         document_context_entities, context_trace = self._extract_document_context_entities(
             chunks, documents
         )
-        graph_llm = self._graph_llm()
+        graph_llm = self._cached_llm()
         observations = extract_graph_observations(
             chunks,
             graph_llm,
@@ -1851,9 +1862,9 @@ class KgProcessorPipeline:
                     "batch_relations": relations,
                 },
             ),
-            entity_extractor=self.entity_extractor,
-            relation_extractor=self.relation_extractor,
-            relation_verifier=self.relation_verifier,
+            entity_extractor=_bind_extractor(self.entity_extractor, graph_llm),
+            relation_extractor=_bind_extractor(self.relation_extractor, graph_llm),
+            relation_verifier=_bind_extractor(self.relation_verifier, graph_llm),
             document_context_entities=document_context_entities,
             window_filter=window_filter(
                 context_trace, catalogue_relations=self.settings.graph.catalogue_relations
@@ -1918,7 +1929,7 @@ class KgProcessorPipeline:
             chunks,
             documents or {},
             ontology,
-            self._graph_llm(),
+            self._cached_llm(),
             model=self.settings.llm.model,
             timeout_seconds=self.settings.llm.timeout_seconds,
             seed=self.settings.graph.deterministic_seed,
@@ -1950,7 +1961,7 @@ class KgProcessorPipeline:
             if has_context_types or window.document_id in datasets
         ]
         extractor = LlmEntityExtractor(
-            self._graph_llm(),
+            self._cached_llm(),
             self.settings.graph.deterministic_seed,
         )
 
@@ -2044,7 +2055,7 @@ class KgProcessorPipeline:
         ]
         if not selected:
             return []
-        llm = self._graph_llm()
+        llm = self._cached_llm()
 
         def write(_index: int, item: tuple[str, list[Chunk]]) -> dict[str, Any]:
             document_id, document_chunks = item

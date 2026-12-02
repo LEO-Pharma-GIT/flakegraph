@@ -90,10 +90,16 @@ class SnowflakeCache:
         key: EnrichmentCacheKey,
         result: dict[str, object],
     ) -> None:
-        """Merge one normalized description/community result."""
+        """Keep one normalized LLM response unless its key is already stored.
+
+        A key names the exact request, so a stored response never needs
+        replacing, and extraction writes one row per window from many threads at
+        once. Snowflake runs MERGEs into one table one at a time; inserts do not
+        wait on each other.
+        """
 
         self._execute_merge(
-            build_enrichment_cache_merge_statement(),
+            build_enrichment_cache_insert_statement(),
             [
                 key.id,
                 key.graph_id,
@@ -102,12 +108,13 @@ class SnowflakeCache:
                 key.model,
                 key.options_hash,
                 _json(result),
+                key.id,
             ],
         )
 
     def _fetch_variant(self, table: str, column: str, cache_id: str) -> object | None:
         with self._connections.cursor() as cursor:
-            cursor.execute(f"SELECT {column} FROM {table} WHERE ID = ?", [cache_id])
+            cursor.execute(f"SELECT {column} FROM {table} WHERE ID = ? LIMIT 1", [cache_id])
             row = cursor.fetchone()
         if row is None or len(row) == 0:
             return None
@@ -156,22 +163,18 @@ def build_extraction_cache_merge_statement() -> str:
     )
 
 
-def build_enrichment_cache_merge_statement() -> str:
-    """Return SQL that upserts one enrichment cache entry."""
+def build_enrichment_cache_insert_statement() -> str:
+    """Return SQL that stores one LLM response unless its key is already present.
+
+    Two writers racing on one key can both insert it; a key names one request,
+    so either row answers it and reads take the first.
+    """
 
     return (
-        "MERGE INTO KG_ENRICHMENT_CACHE target USING ("
-        "SELECT ? AS ID, ? AS GRAPH_ID, ? AS STAGE, ? AS LLM_PROVIDER, "
-        "? AS MODEL, ? AS OPTIONS_HASH, PARSE_JSON(?) AS RESULT"
-        ") source ON target.ID = source.ID "
-        "WHEN MATCHED THEN UPDATE SET GRAPH_ID = source.GRAPH_ID, STAGE = source.STAGE, "
-        "LLM_PROVIDER = source.LLM_PROVIDER, MODEL = source.MODEL, "
-        "OPTIONS_HASH = source.OPTIONS_HASH, RESULT = source.RESULT, "
-        "UPDATED_AT = CURRENT_TIMESTAMP() "
-        "WHEN NOT MATCHED THEN INSERT "
+        "INSERT INTO KG_ENRICHMENT_CACHE "
         "(ID, GRAPH_ID, STAGE, LLM_PROVIDER, MODEL, OPTIONS_HASH, RESULT) "
-        "VALUES (source.ID, source.GRAPH_ID, source.STAGE, source.LLM_PROVIDER, "
-        "source.MODEL, source.OPTIONS_HASH, source.RESULT)"
+        "SELECT ?, ?, ?, ?, ?, ?, PARSE_JSON(?) "
+        "WHERE NOT EXISTS (SELECT 1 FROM KG_ENRICHMENT_CACHE WHERE ID = ?)"
     )
 
 
