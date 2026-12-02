@@ -186,6 +186,17 @@ def build_extraction_cache_key(
     )
 
 
+def llm_adapter_options(provider: str, settings: LlmSettings | None) -> dict[str, Any]:
+    """The non-secret adapter options that change a response for the same request.
+
+    A request names its prompt, schema, model and sampling, but not where it is
+    sent: an endpoint, API version or output limit can change the answer without
+    changing the request. Credentials stay out, so rotating them keeps the cache.
+    """
+
+    return _effective_llm_options(provider, settings)
+
+
 def _effective_llm_options(provider: str, settings: LlmSettings | None) -> dict[str, Any]:
     """Select the non-secret options consumed by the selected LLM adapter.
 
