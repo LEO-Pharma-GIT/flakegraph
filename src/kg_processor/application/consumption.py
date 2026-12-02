@@ -38,6 +38,15 @@ def locality_for(provider: str) -> Locality:
     return Locality.LOCAL if provider_profile(provider) in _LOCAL_PROFILES else Locality.HOSTED
 
 
+PERSISTED_EVENT_LIMIT = 100
+"""How many per-call events a graph's stored metrics list.
+
+Totals and the per-stage, provider, model and locality breakdowns always count
+every call. Only the listed detail is bounded: a large batch makes hundreds of
+thousands of calls, and the whole list must fit in one stored value.
+"""
+
+
 class ConsumptionCollector:
     """Accumulate consumption events for one run."""
 
