@@ -25,7 +25,7 @@ from kg_processor.application.community_detection import (
     detect_communities,
     require_community_algorithm,
 )
-from kg_processor.application.consumption import ConsumptionCollector
+from kg_processor.application.consumption import PERSISTED_EVENT_LIMIT, ConsumptionCollector
 from kg_processor.application.content_kinds import (
     annotate_documents,
     content_kind,
@@ -388,17 +388,20 @@ class KgProcessorPipeline:
             {str(row.get("file_id")): row for row in document_rows},
         )
         trace.extend(context_trace)
-        trace.append(
-            {
-                "stage": "graph_extraction",
-                "cache_id": extraction_cache_id,
-                "cache_hit": extraction_cache_hit,
-                "provider": self.settings.llm.provider,
-                "model": self.settings.llm.model,
-                "entities": len(extraction.entities),
-                "relations": len(extraction.relations),
-                "metadata": extraction.provider_metadata,
-            }
+        trace.extend(
+            graph_extraction_trace(
+                {
+                    "stage": "graph_extraction",
+                    "cache_id": extraction_cache_id,
+                    "cache_hit": extraction_cache_hit,
+                    "provider": self.settings.llm.provider,
+                    "model": self.settings.llm.model,
+                    "entities": len(extraction.entities),
+                    "relations": len(extraction.relations),
+                },
+                extraction.provider_metadata,
+                already_recorded=context_trace,
+            )
         )
         return self._finalize(
             chunks=chunks,
@@ -1458,8 +1461,9 @@ class KgProcessorPipeline:
                 if str(row.get("file_id", "")).strip()
             }
         )
-        # A local extraction keeps its window events with its result, not in the
-        # run trace; a fleet run's shards carry them in the trace. Read both.
+        # A local extraction copies its window events into the run trace and keeps them with
+        # its result; a fleet run's shards carry them in the trace. Read both: the
+        # discarded-window and rejected-record rows are keyed, so each is kept once.
         window_events = [
             *trace,
             *(
@@ -1492,7 +1496,10 @@ class KgProcessorPipeline:
             RunReportRequest(
                 job_id=self.settings.job.job_id,
                 graph_id=self.settings.job.graph_id,
-                consumption=self.consumption.report(self.settings.consumption.rate_card()),
+                consumption=self.consumption.report(
+                    self.settings.consumption.rate_card(),
+                    event_limit=PERSISTED_EVENT_LIMIT,
+                ),
                 write_scope=write_scope,
                 file_ids=file_ids,
                 files_seen=files_seen,
@@ -2481,3 +2488,59 @@ def _figures_not_read(parsed: ParsedDocument, reason: str) -> ParsedDocument:
 
     metadata = {**parsed.provider_metadata, "figure_reading": {"skipped_all": reason}}
     return parsed.model_copy(update={"provider_metadata": metadata})
+
+
+def graph_extraction_trace(
+    summary: dict[str, Any],
+    metadata: Mapping[str, Any],
+    *,
+    already_recorded: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Return the extraction summary followed by one trace step per recorded item.
+
+    An extractor's metadata carries a step for every window call and every
+    identity decision. Each becomes its own trace row rather than a list inside
+    one summary row: a large batch records hundreds of thousands of them, and a
+    single Snowflake value cannot exceed 128 MB. Every item is kept once; steps
+    the trace already holds, such as document context, are not repeated. The
+    summary keeps the remaining metadata and says how many steps follow.
+    """
+
+    details = dict(metadata)
+    steps = details.pop("trace", None)
+    decisions = details.pop("resolution_decisions", None)
+    steps = steps if isinstance(steps, list) else []
+    decisions = decisions if isinstance(decisions, list) else []
+    recorded_stages = {event.get("stage") for event in already_recorded}
+    recorded = {_trace_key(event) for event in already_recorded}
+    new_steps = [
+        dict(step)
+        if isinstance(step, Mapping) and step.get("stage")
+        else {"stage": "graph_extraction_step", "detail": step}
+        for step in steps
+        if not (
+            isinstance(step, Mapping)
+            and step.get("stage") in recorded_stages
+            and _trace_key(step) in recorded
+        )
+    ]
+    events: list[dict[str, Any]] = [
+        {
+            **summary,
+            "metadata": details,
+            "extraction_steps": len(new_steps),
+            "resolution_decisions": len(decisions),
+        }
+    ]
+    events.extend(new_steps)
+    events.extend(
+        {"stage": "resolution_decision", **decision}
+        if isinstance(decision, Mapping)
+        else {"stage": "resolution_decision", "detail": decision}
+        for decision in decisions
+    )
+    return events
+
+
+def _trace_key(event: Mapping[str, Any]) -> str:
+    return json.dumps(event, sort_keys=True, default=str)

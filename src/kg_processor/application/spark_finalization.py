@@ -33,7 +33,7 @@ from kg_processor.application.community_reports import (
     MAX_EVIDENCE_QUOTES_PER_RELATION,
     structural_rating,
 )
-from kg_processor.application.consumption import ConsumptionCollector
+from kg_processor.application.consumption import PERSISTED_EVENT_LIMIT, ConsumptionCollector
 from kg_processor.application.content_kinds import DATASET_PROFILE_STAGE, annotate_documents
 from kg_processor.application.discarded_windows import (
     DISCARDED_WINDOW_STAGES,
@@ -617,7 +617,9 @@ class SparkGraphFinalizer:
             )
             collector.merge(request.consumption_events)
             collector.merge(_executor_consumption_events(spark, self.settings))
-            consumption = collector.report(self.settings.consumption.rate_card(), event_limit=100)
+            consumption = collector.report(
+                self.settings.consumption.rate_card(), event_limit=PERSISTED_EVENT_LIMIT
+            )
             consumption["event_ledger"] = {
                 "task_store_run_id": request.run_id,
                 "executor_prefix": (
