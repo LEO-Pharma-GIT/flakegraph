@@ -36,7 +36,7 @@ def test_snowflake_cache_reads_and_writes_ocr_document() -> None:
     cache.put_ocr_document(key, document)
 
     executed_sql = [sql for sql, _params in connection.cursor_instance.executed]
-    assert executed_sql[0] == "SELECT PARSED_DOCUMENT FROM KG_OCR_CACHE WHERE ID = ?"
+    assert executed_sql[0] == "SELECT PARSED_DOCUMENT FROM KG_OCR_CACHE WHERE ID = ? LIMIT 1"
     assert executed_sql[1] == build_ocr_cache_merge_statement()
     assert connection.committed
     assert not connection.closed
@@ -71,6 +71,6 @@ def test_snowflake_cache_reads_and_writes_extraction_result() -> None:
     cache.put_extraction_result(key, extraction)
 
     executed_sql = [sql for sql, _params in connection.cursor_instance.executed]
-    assert executed_sql[0] == "SELECT RESULT FROM KG_EXTRACTION_CACHE WHERE ID = ?"
+    assert executed_sql[0] == "SELECT RESULT FROM KG_EXTRACTION_CACHE WHERE ID = ? LIMIT 1"
     assert executed_sql[1] == build_extraction_cache_merge_statement()
     assert connection.committed
