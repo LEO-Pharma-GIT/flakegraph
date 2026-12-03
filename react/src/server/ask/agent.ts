@@ -135,7 +135,7 @@ Rules:
         const tables = dataTablesNamed(data, results, dataScope);
         if (tables.length > 0 && !calls.includes("queryDataTable")) {
           reminded = true;
-          return { model: writer, messages: [...messages, { role: "user", content: dataTableReminder(tables) }] };
+          return { model: writer, messages: [...messages, { role: "user", content: dataTableReminder(tables, data) }] };
         }
       }
       const lastStep = stepNumber >= AGENT_MAX_STEPS - 1;

@@ -602,6 +602,19 @@ the writer, which folds it into `data_tables` (`description`, `grain`,
 `data_columns` (`description`, `unit`) on every engine. A table whose call
 fails keeps its rules' model.
 
+A data table is **linked** to the rest of the graph when Ask loads it
+(`react/src/server/ask/data-links.ts`). A raw data export and the reports
+written from it rarely share a folder, but they share the distinctive words of
+their file and folder names - a product, a study code, a client: a document is
+linked when the words it shares with the table's file are rare enough, each
+weighted by the log of how many documents there are over how many have it, and
+the table's folder neighbours are linked too. A graph entity is linked when its
+name or an alias (of three characters or more) is one of the table's value
+labels, text values or column labels. Both tools list a table's linked
+documents and entities, and reading a linked document reminds the agent that
+the figures it states can be computed from the table, to be given beside the
+report's.
+
 Ask answers from a data table with two
 tools (`react/src/server/ask/data-tables.ts`): `findDataColumns` finds the
 columns a question is about, and `queryDataTable` evaluates a structured query -

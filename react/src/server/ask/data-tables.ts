@@ -17,6 +17,7 @@
 import { documentNameIndex } from "@/lib/evidence";
 import type { GraphDataset } from "../protocol/schema";
 import { dataTableRows, type DataValueSource } from "../graph-retrieval";
+import { dataTableLinks, type DataTableLinks } from "./data-links";
 import { Bm25Index } from "./bm25";
 
 export type DataValue = number | string | null;
@@ -95,6 +96,9 @@ export interface DataTables {
   index: Bm25Index;
   /** Where the columns' values are read when a query needs them. */
   values: DataValues;
+  /** The documents and graph entities each table is linked to (data-links.ts). */
+  links: DataTableLinks;
+  documentNames: ReadonlyMap<string, string>;
 }
 
 const parsed = new WeakMap<GraphDataset, DataTables | null>();
@@ -106,6 +110,7 @@ export function graphDataTables(dataset: GraphDataset): DataTables | null {
   const tables = rows
     ? dataTablesFromRows(rows.tables, rows.columns, rows.values, documentNameIndex(dataset.documents))
     : null;
+  if (tables) tables.links = dataTableLinks(dataset, tables.tables);
   parsed.set(dataset, tables);
   return tables;
 }
@@ -170,6 +175,8 @@ export function dataTablesFromRows(
     columns,
     index,
     values: new DataValues(source),
+    links: { documents: new Map(), entities: new Map() },
+    documentNames,
   };
 }
 
@@ -307,7 +314,7 @@ export function findDataColumns(data: DataTables, search: ColumnSearch): { text:
   const tables = [...new Set(columns.map((column) => column.tableId))].map((id) => data.byId.get(id)!);
   const sections = tables.map((table) => {
     const lines = columns.filter((column) => column.tableId === table.id).map((column) => `- ${describeColumn(column, table.rowCount)}`);
-    return [tableHeading(table), ...lines].join("\n");
+    return [tableHeading(table, data), ...lines].join("\n");
   });
   return { text: sections.join("\n\n"), tables };
 }
@@ -318,7 +325,7 @@ export function dataTableOverview(data: DataTables, documentIds?: readonly strin
   return data.tables
     .filter((table) => allowed.has(table.id))
     .slice(0, 30)
-    .map((table) => `- ${tableHeading(table).replace(/^## /, "")}`)
+    .map((table) => `- ${tableHeading(table, data).replace(/^## /, "")}`)
     .join("\n");
 }
 
@@ -335,7 +342,7 @@ function allowedTables(data: DataTables, documentIds?: readonly string[], tableI
   );
 }
 
-function tableHeading(table: DataTable): string {
+function tableHeading(table: DataTable, data?: DataTables): string {
   const weight = table.columns.find((column) => column.role === "weight");
   const file = table.documentName ? `in ${table.documentName}, ` : "";
   const grain = table.grain ? ` (one row per ${table.grain})` : "";
@@ -347,8 +354,30 @@ function tableHeading(table: DataTable): string {
     (table.timeColumn ? `, time column ${table.timeColumn}` : "") +
     (table.keyColumns.length ? `, key ${table.keyColumns.join(", ")}` : "") +
     (table.description ? `\n${table.description}${table.modelled ? " (described from its columns)" : ""}` : "") +
-    (table.measures.length ? `\nNamed measures (pass as use): ${table.measures.map((item) => `"${item.name}" - ${item.description}`).join("; ")}` : "")
+    (table.measures.length ? `\nNamed measures (pass as use): ${table.measures.map((item) => `"${item.name}" - ${item.description}`).join("; ")}` : "") +
+    (data ? linkLines(table, data) : "")
   );
+}
+
+// How many linked documents and entities a table's heading names.
+const LISTED_LINKS = 6;
+
+/** The documents of the table's study or subject, and the graph entities its values name. */
+function linkLines(table: DataTable, data: DataTables): string {
+  const documents = (data.links.documents.get(table.id) ?? []).map((id) => data.documentNames.get(id) ?? id);
+  const entities = data.links.entities.get(table.id) ?? [];
+  const lines: string[] = [];
+  if (documents.length) {
+    lines.push(
+      `Documents of the same study or subject (${documents.length}): ${documents.slice(0, LISTED_LINKS).join("; ")}${documents.length > LISTED_LINKS ? "; ..." : ""}. Figures they state can be checked against this table.`,
+    );
+  }
+  if (entities.length) {
+    lines.push(
+      `Graph entities its values or columns name: ${entities.slice(0, LISTED_LINKS).map((entity) => `${entity.name} (${entity.type})`).join("; ")}${entities.length > LISTED_LINKS ? "; ..." : ""}.`,
+    );
+  }
+  return lines.length ? `\n${lines.join("\n")}` : "";
 }
 
 function describeColumn(column: DataColumn, rowCount: number): string {
@@ -394,14 +423,20 @@ export function dataTablesNamed(
     .map((result) => JSON.stringify(result.output ?? ""))
     .join("\n");
   const allowed = allowedTables(data, documentIds);
-  return data.tables.filter((table) => allowed.has(table.id) && seen.includes(table.documentId));
+  // A table is named by its own file, or by a document of its study or subject.
+  return data.tables.filter(
+    (table) =>
+      allowed.has(table.id) &&
+      [table.documentId, ...(data.links.documents.get(table.id) ?? [])].some((id) => seen.includes(id)),
+  );
 }
 
 /** What the agent is reminded of when the documents it read hold data tables. */
-export function dataTableReminder(tables: readonly DataTable[]): string {
-  const listed = tables.map((table) => `- ${tableHeading(table).replace(/^## /, "")}`).join("\n");
-  return `The documents read include data tables, whose values a reading does not show:
+export function dataTableReminder(tables: readonly DataTable[], data?: DataTables): string {
+  const listed = tables.map((table) => `- ${tableHeading(table, data).replace(/^## /, "")}`).join("\n");
+  return `The documents read are, or belong with, data tables - raw data of the same study or subject - whose values a reading does not show:
 ${listed}
+When a document read states a figure such a table holds (a sample size, a share, an average), compute it from the table too and give both, each with its source.
 If the question asks for a number they hold - a count, share, average, total or comparison across their rows (respondents, records, samples, transactions) - compute it with queryDataTable, finding its columns with findDataColumns first if you have not. A table's description and codebook give no counts: never say a number cannot be given because they do not state it.`;
 }
 
