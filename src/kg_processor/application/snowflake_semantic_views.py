@@ -32,6 +32,7 @@ _COMMENT_LENGTH = 900
 _CATEGORY_ROLES = ("identifier", "weight", "dimension", "flag")
 _ROLE_ORDER = {"identifier": 0, "weight": 1, "dimension": 3, "measure": 4, "flag": 5, "text": 6}
 _UNSAFE_IDENTIFIER = re.compile(r"[^A-Za-z0-9]+")
+_ISO_DATE = re.compile(r"^\d{4}(-\d{2}(-\d{2}([T ]\d{2}(:\d{2}(:\d{2})?)?)?)?)?$")
 
 
 @dataclass(frozen=True)
@@ -117,7 +118,7 @@ def build_table_statement(
         "WITH CELLS AS (\n"
         "  SELECT v.COLUMN_ID, v.ROW_START + f.INDEX AS ROW_INDEX, f.VALUE AS V\n"
         "  FROM KG_DATA_VALUE v, LATERAL FLATTEN(INPUT => PARSE_JSON(v.VALUES_JSON)) f\n"
-        f"  WHERE v.GRAPH_ID = %s AND v.TABLE_ID = %s AND v.COLUMN_ID IN ({ids})\n"
+        f"  WHERE v.GRAPH_ID = ? AND v.TABLE_ID = ? AND v.COLUMN_ID IN ({ids})\n"
         ")\n"
         f"SELECT ROW_INDEX,\n  {selects}\nFROM CELLS GROUP BY ROW_INDEX"
     )
@@ -142,36 +143,39 @@ def build_semantic_view_statement(
         if part
     )
     facts = [
-        f"t.{column.fact} AS {column.identifier} COMMENT = {_literal(_column_comment(column))}"
+        f"t.{column.fact} AS {column.identifier} COMMENT = {_comment(_column_comment(column))}"
         for column in columns
         if column.kind == "number"
     ]
     dimensions = [
         f"t.{column.dimension} AS {_dimension_expression(column)}"
-        f"{_synonyms(column)} COMMENT = {_literal(_column_comment(column))}"
+        f"{_synonyms(column)} COMMENT = {_comment(_column_comment(column))}"
         for column in columns
         if column.role in _CATEGORY_ROLES or column.kind in {"date", "text"}
     ]
     weight_expression = f"COALESCE(t.{weight.fact}, 0)" if weight else "1"
     metrics = [
         f"t.row_count AS SUM({weight_expression}) COMMENT = "
-        + _literal("Rows" + (f", weighted by {weight.row.get('name')}" if weight else ""))
+        + _comment("Rows" + (f", weighted by {weight.row.get('name')}" if weight else ""))
     ]
-    for measure in _json_list(table.get("measures_json")):
+    names = {"row_count"}
+    for index, measure in enumerate(_json_list(table.get("measures_json"))):
         if not isinstance(measure, dict):
             continue
         expression = metric_expression(measure, by_name, weight_expression)
         if expression is None:
             continue
-        name = f"m_{_UNSAFE_IDENTIFIER.sub('_', str(measure.get('name'))).strip('_').lower()}"[
-            :_IDENTIFIER_LENGTH
-        ]
+        safe = _UNSAFE_IDENTIFIER.sub("_", str(measure.get("name") or "")).strip("_").lower()
+        name = f"m_{safe or 'measure'}"[: _IDENTIFIER_LENGTH - 4]
+        if name in names:
+            name = f"{name}_{index}"
+        names.add(name)
         comment = f"{measure.get('description') or measure.get('name')} (proposed from the columns)"
-        metrics.append(f"t.{name} AS {expression} COMMENT = {_literal(comment)}")
+        metrics.append(f"t.{name} AS {expression} COMMENT = {_comment(comment)}")
     sections = [
         f"TABLES ( t AS {table_name} PRIMARY KEY (ROW_INDEX)"
         f" WITH SYNONYMS = ({_literal(str(table.get('name') or 'data table'))})"
-        f" COMMENT = {_literal(described or str(table.get('name') or 'Data table'))} )",
+        f" COMMENT = {_comment(described or str(table.get('name') or 'Data table'))} )",
     ]
     if facts:
         sections.append("FACTS (\n    " + ",\n    ".join(facts) + "\n  )")
@@ -181,7 +185,7 @@ def build_semantic_view_statement(
     return (
         f"CREATE OR REPLACE SEMANTIC VIEW {view_name}\n  "
         + "\n  ".join(sections)
-        + f"\n  COMMENT = {_literal(described or 'Data table ' + str(table.get('name')))}"
+        + f"\n  COMMENT = {_comment(described or 'Data table ' + str(table.get('name')))}"
     )
 
 
@@ -213,17 +217,27 @@ def metric_expression(
         return None
     where = " AND ".join(str(condition) for condition in conditions) or "TRUE"
     if kind == "count":
-        return f"SUM(IFF({where}, {weight}, 0))"
+        # Of the rows a column names, those that answered it.
+        counted = f"{where} AND {_value(by_name[names[0]])} IS NOT NULL" if names else where
+        return f"SUM(IFF({counted}, {weight}, 0))"
+    if not names:
+        return None
     column = by_name[names[0]]
     if kind == "share":
         return _share_metric(measure, column, where, weight)
     return _number_metric(kind, column, where, weight) if column.kind == "number" else None
 
 
+def _value(column: ViewColumn) -> str:
+    """A column as a metric reads it: a number as a fact, else as a dimension."""
+
+    return f"t.{column.fact}" if column.kind == "number" else f"t.{column.dimension}"
+
+
 def _share_metric(
     measure: Mapping[str, Any], column: ViewColumn, where: str, weight: str
 ) -> str | None:
-    value = f"t.{column.fact}" if column.kind == "number" else f"t.{column.dimension}"
+    value = _value(column)
     hit = _share_hit(measure, column, value)
     if hit is None:
         return None
@@ -235,32 +249,39 @@ def _share_metric(
 def _number_metric(kind: str, column: ViewColumn, where: str, weight: str) -> str | None:
     value = f"t.{column.fact}"
     answered = f"{where} AND {value} IS NOT NULL"
+    weighted = weight != "1"
+    # Weighted, a row of no weight counts for nothing - not for a minimum either.
+    counted = f"{answered} AND {weight} > 0" if weighted else answered
     expressions = {
         "mean": (
             f"SUM(IFF({answered}, {value} * {weight}, 0)) / "
             f"NULLIF(SUM(IFF({answered}, {weight}, 0)), 0)"
         ),
         "sum": f"SUM(IFF({answered}, {value} * {weight}, 0))",
-        "min": f"MIN(IFF({where}, {value}, NULL))",
-        "max": f"MAX(IFF({where}, {value}, NULL))",
-        "median": f"MEDIAN(IFF({where}, {value}, NULL))",
+        "min": f"MIN(IFF({counted}, {value}, NULL))",
+        "max": f"MAX(IFF({counted}, {value}, NULL))",
     }
+    if not weighted:
+        # Snowflake has no weighted median; a weighted table's is left to Ask.
+        expressions["median"] = f"MEDIAN(IFF({answered}, {value}, NULL))"
     return expressions.get(kind)
 
 
 def _share_hit(measure: Mapping[str, Any], column: ViewColumn, value: str) -> str | None:
     values = [str(item) for item in measure.get("values") or []]
     if not values:
-        return f"{value} IS NOT NULL AND {value} <> 0" if column.role == "flag" else None
-    codes = _codes(values, column)
-    return f"{value} IN ({codes})" if codes else None
+        if column.role != "flag":
+            return None
+        ticked = "0" if column.kind == "number" else "'0'"
+        return f"{value} IS NOT NULL AND {value} <> {ticked}"
+    return _inside(value, values, column)
 
 
 def _filter(item: Mapping[str, Any], by_name: Mapping[str, ViewColumn]) -> str | None:
     column = by_name.get(str(item.get("column")))
     if column is None:
         return None
-    value = f"t.{column.fact}" if column.kind == "number" else f"t.{column.dimension}"
+    value = _value(column)
     op = str(item.get("op") or "")
     condition: str | None = None
     if op == "answered":
@@ -268,44 +289,53 @@ def _filter(item: Mapping[str, Any], by_name: Mapping[str, ViewColumn]) -> str |
     elif op == "unanswered":
         condition = f"{value} IS NULL"
     elif op in {"in", "not_in"}:
-        codes = _codes([str(value) for value in item.get("values") or []], column)
-        if codes:
-            inside = f"{value} IN ({codes})"
+        inside = _inside(value, [str(entry) for entry in item.get("values") or []], column)
+        if inside:
             condition = inside if op == "in" else f"{value} IS NOT NULL AND NOT {inside}"
     elif op == "between":
-        bounds = []
-        if item.get("min") not in (None, ""):
-            bounds.append(f"{value} >= {_bound(item['min'], column)}")
-        if item.get("max") not in (None, ""):
-            bounds.append(f"{value} <= {_bound(item['max'], column)}")
-        condition = " AND ".join(bounds) or None
+        bounds = [
+            _bound(value, str(item[key]), column, ">=" if key == "min" else "<=")
+            for key in ("min", "max")
+            if item.get(key) not in (None, "")
+        ]
+        condition = None if not bounds or None in bounds else " AND ".join(map(str, bounds))
     return condition
 
 
-def _codes(values: Sequence[str], column: ViewColumn) -> str:
-    """Values as the column holds them: a label as its code, a number as a number."""
+def _inside(value: str, values: Sequence[str], column: ViewColumn) -> str | None:
+    """Whether a row holds one of the values, as Ask matches them: a label as its
+    code, a number as a number, a text without regard to case or spaces around it."""
 
     labels = _json_object(column.row.get("value_labels_json"))
-    by_label = {str(label).casefold(): code for code, label in labels.items()}
-    items = []
-    for value in values:
-        code = by_label.get(value.casefold(), value) if labels else value
-        if column.kind == "number":
-            try:
-                items.append(repr(float(code)))
-            except ValueError:
-                return ""
-        elif labels and code in labels:
-            items.append(_literal(str(labels[code])))
-        else:
-            items.append(_literal(str(code)))
-    return ", ".join(items)
-
-
-def _bound(value: object, column: ViewColumn) -> str:
+    by_label = {str(label).strip().casefold(): code for code, label in labels.items()}
+    codes = [
+        str(by_label.get(item.strip().casefold(), item)).strip() if labels else item.strip()
+        for item in values
+    ]
+    if not codes:
+        return None
     if column.kind == "number":
-        return repr(float(str(value)))
-    return _literal(str(value))
+        if not all(_is_number(code) for code in codes):
+            return None
+        return f"{value} IN ({', '.join(repr(float(code)) for code in codes)})"
+    if column.kind != "text":
+        return None
+    listed = ", ".join(_literal(code.upper()) for code in codes)
+    # The dimension of a text column is the column as it is, its codes unlabelled.
+    return f"UPPER(TRIM({value})) IN ({listed})"
+
+
+def _bound(value: str, bound: str, column: ViewColumn, op: str) -> str | None:
+    """One end of a between: a number, or an ISO date at its own precision, as
+    Ask compares them - "2024-03" holds every day of March."""
+
+    if column.kind == "number":
+        return f"{value} {op} {repr(float(bound))}" if _is_number(bound) else None
+    if column.kind != "date" or not _ISO_DATE.match(bound.strip()):
+        return None
+    bound = bound.strip().replace(" ", "T")
+    written = f"LEFT(TO_VARCHAR({value}, 'YYYY-MM-DD\"T\"HH24:MI:SS'), {len(bound)})"
+    return f"{written} {op} {_literal(bound)}"
 
 
 def _default_base(column: ViewColumn) -> str:
@@ -362,8 +392,11 @@ def _identifier(row: Mapping[str, Any]) -> str:
 
 
 def _literal(text: str) -> str:
-    clipped = text[:_COMMENT_LENGTH]
-    return "'" + clipped.replace("\\", "\\\\").replace("'", "''") + "'"
+    return "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+def _comment(text: str) -> str:
+    return _literal(text[:_COMMENT_LENGTH])
 
 
 def _is_number(text: str) -> bool:
@@ -414,18 +447,24 @@ def _json_list(value: object) -> list[Any]:
 
 
 def existing_table_ids(cursor: Any, batch: Any) -> list[str]:
-    """The data tables the batch's files had before it was written, so those it
-    no longer has lose their table and view. None in a schema without data tables."""
+    """The data tables the write replaces, so those it no longer has lose their
+    table and view: the whole graph's when it rewrites the graph, else those of
+    the files it rewrites. None in a schema without data tables."""
 
-    file_ids = sorted({str(row.get("file_id")) for row in batch.documents if row.get("file_id")})
-    if not file_ids:
-        return []
-    placeholders = ", ".join(["%s"] * len(file_ids))
-    try:
-        cursor.execute(
-            f"SELECT ID FROM KG_DATA_TABLE WHERE GRAPH_ID = %s AND FILE_ID IN ({placeholders})",
-            [batch.graph_id, *file_ids],
+    if getattr(batch, "write_scope", "graph_snapshot") == "graph_snapshot":
+        sql, params = "SELECT ID FROM KG_DATA_TABLE WHERE GRAPH_ID = ?", [batch.graph_id]
+    else:
+        file_ids = sorted(
+            {str(row.get("file_id")) for row in batch.documents if row.get("file_id")}
+            | {str(file_id) for file_id in getattr(batch, "reindex_file_ids", []) if file_id}
         )
+        if not file_ids:
+            return []
+        placeholders = ", ".join(["?"] * len(file_ids))
+        sql = f"SELECT ID FROM KG_DATA_TABLE WHERE GRAPH_ID = ? AND FILE_ID IN ({placeholders})"
+        params = [batch.graph_id, *file_ids]
+    try:
+        cursor.execute(sql, params)
         return [str(row[0]) for row in cursor.fetchall()]
     except Exception as error:  # noqa: BLE001 - a schema from before data tables has none.
         _LOGGER.info("No earlier data tables to replace: %s", error)
@@ -457,11 +496,20 @@ def publish_semantic_views(cursor: Any, batch: Any, previous: Sequence[str]) -> 
         if not chosen:
             continue
         sql, params = build_table_statement(table, chosen)
-        if _execute(cursor, sql, params, failures):
-            view = build_semantic_view_statement(
-                table, chosen, names.get(str(table.get("file_id")))
-            )
-            _execute(cursor, view, [], failures)
+        if not _execute(cursor, sql, params, failures):
+            if _not_allowed(failures[-1]):
+                break
+            continue
+        view = build_semantic_view_statement(table, chosen, names.get(str(table.get("file_id"))))
+        if not _execute(cursor, view, [], failures) and _not_allowed(failures[-1]):
+            # A role that may not create semantic views fails every table alike.
+            break
+    if failures:
+        _LOGGER.error(
+            "%d data table view statement(s) failed; Ask still reads the values: %s",
+            len(failures),
+            "; ".join(failures[:3]),
+        )
     return failures
 
 
@@ -469,10 +517,14 @@ def _execute(cursor: Any, sql: str, params: Sequence[object], failures: list[str
     try:
         cursor.execute(sql, list(params)) if params else cursor.execute(sql)
     except Exception as error:  # noqa: BLE001 - one table's view never fails a written graph.
-        _LOGGER.warning("Data table view statement failed: %s", error)
         failures.append(f"{sql.split(chr(10), 1)[0]}: {error}")
         return False
     return True
+
+
+def _not_allowed(failure: str) -> bool:
+    text = failure.lower()
+    return "insufficient privileges" in text or "not authorized" in text
 
 
 _LOGGER = logging.getLogger(__name__)
