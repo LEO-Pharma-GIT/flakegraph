@@ -214,6 +214,26 @@ def test_measures_count_what_ask_counts() -> None:
     )
 
 
+def test_an_option_of_a_question_not_everyone_was_asked_is_shared_among_those_asked() -> None:
+    asked = "Which do you prescribe?"
+    columns = [
+        *_COLUMNS,
+        _column(8, "Q8 alpha", "number", "flag", question=asked, profile={"answered": 3}),
+        _column(9, "Q8 beta", "number", "flag", question=asked, profile={"answered": 2}),
+    ]
+    measures = [{"name": "alpha", "measure": "share", "columns": ["Q8 alpha"]}]
+    table = _table(measures=measures)
+    chosen = view_columns(table, columns)
+    by_name = {column.row["name"]: column for column in chosen}
+
+    share = metric_expression(measures[0], by_name, "1", columns)
+    assert share is not None
+    assert "(t.f_c8_q8_alpha IS NOT NULL OR t.f_c9_q8_beta IS NOT NULL)" in share
+    # Its other option left out of the view, the base cannot be counted: no metric.
+    del by_name["Q8 beta"]
+    assert metric_expression(measures[0], by_name, "1", columns) is None
+
+
 def test_metric_names_stay_distinct_and_literals_are_never_clipped() -> None:
     long_label = "L" * 1200
     columns = [*_COLUMNS[:1], _column(1, "region", "number", "dimension", labels={"1": long_label})]

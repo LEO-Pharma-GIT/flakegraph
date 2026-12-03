@@ -87,6 +87,16 @@ def view_columns(
         ]
     }
 
+    # A ticked option's question's other options give its base (who was asked it).
+    questions = {
+        _question(row) for row in columns if row.get("name") in measured and _question(row)
+    }
+    measured |= {
+        str(row.get("name"))
+        for row in columns
+        if row.get("role") == "flag" and _question(row) and _question(row) in questions
+    }
+
     def priority(row: Mapping[str, Any]) -> tuple[int, int, int]:
         name = str(row.get("name"))
         named = (
@@ -126,9 +136,15 @@ def build_table_statement(
 
 
 def build_semantic_view_statement(
-    table: Mapping[str, Any], columns: Sequence[ViewColumn], file_name: str | None = None
+    table: Mapping[str, Any],
+    columns: Sequence[ViewColumn],
+    file_name: str | None = None,
+    table_columns: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
-    """The semantic view of a built data table: facts, dimensions and metrics."""
+    """The semantic view of a built data table: facts, dimensions and metrics.
+
+    ``table_columns`` are all the table's columns, of which a ticked option's
+    question's other options are found; without them, those in the view."""
 
     table_name, view_name = object_names(str(table["id"]))
     by_name = {str(column.row.get("name")): column for column in columns}
@@ -162,7 +178,12 @@ def build_semantic_view_statement(
     for index, measure in enumerate(_json_list(table.get("measures_json"))):
         if not isinstance(measure, dict):
             continue
-        expression = metric_expression(measure, by_name, weight_expression)
+        expression = metric_expression(
+            measure,
+            by_name,
+            weight_expression,
+            table_columns if table_columns is not None else [c.row for c in columns],
+        )
         if expression is None:
             continue
         safe = _UNSAFE_IDENTIFIER.sub("_", str(measure.get("name") or "")).strip("_").lower()
@@ -203,7 +224,10 @@ def drop_statements(table_ids: Sequence[str]) -> list[str]:
 
 
 def metric_expression(
-    measure: Mapping[str, Any], by_name: Mapping[str, ViewColumn], weight: str
+    measure: Mapping[str, Any],
+    by_name: Mapping[str, ViewColumn],
+    weight: str,
+    table_columns: Sequence[Mapping[str, Any]] | None = None,
 ) -> str | None:
     """A named measure as a semantic view metric, computed as Ask computes it; None when
     it is no single number (a distribution) or uses a column the view leaves out."""
@@ -224,7 +248,8 @@ def metric_expression(
         return None
     column = by_name[names[0]]
     if kind == "share":
-        return _share_metric(measure, column, where, weight)
+        rows = table_columns if table_columns is not None else [c.row for c in by_name.values()]
+        return _share_metric(measure, column, where, weight, _options(column.row, rows), by_name)
     return _number_metric(kind, column, where, weight) if column.kind == "number" else None
 
 
@@ -235,14 +260,29 @@ def _value(column: ViewColumn) -> str:
 
 
 def _share_metric(
-    measure: Mapping[str, Any], column: ViewColumn, where: str, weight: str
+    measure: Mapping[str, Any],
+    column: ViewColumn,
+    where: str,
+    weight: str,
+    options: Sequence[Mapping[str, Any]],
+    by_name: Mapping[str, ViewColumn],
 ) -> str | None:
     value = _value(column)
     hit = _share_hit(measure, column, value)
     if hit is None:
         return None
-    base = measure.get("base") or _default_base(column)
-    over = f"{where} AND {value} IS NOT NULL" if base == "answered" else where
+    base = measure.get("base") or _default_base(column, options)
+    if base == "asked":
+        # Who was asked the question: the rows that ticked any of its options.
+        names = [str(option.get("name")) for option in options]
+        if any(name not in by_name for name in names):
+            return None
+        ticked = " OR ".join(f"{_value(by_name[name])} IS NOT NULL" for name in names)
+        over = f"{where} AND ({ticked})"
+    elif base == "answered":
+        over = f"{where} AND {value} IS NOT NULL"
+    else:
+        over = where
     return f"SUM(IFF({over} AND {hit}, {weight}, 0)) / NULLIF(SUM(IFF({over}, {weight}, 0)), 0)"
 
 
@@ -338,9 +378,27 @@ def _bound(value: str, bound: str, column: ViewColumn, op: str) -> str | None:
     return f"{written} {op} {_literal(bound)}"
 
 
-def _default_base(column: ViewColumn) -> str:
+def _default_base(column: ViewColumn, options: Sequence[Mapping[str, Any]]) -> str:
+    """Ask's default base: a ticked option of 1 or blank is a share of those asked its
+    question when it is one of its options, of every row alone; else of those answering."""
+
     zeros = bool(_json_object(column.row.get("profile_json")).get("zeros"))
-    return "all" if column.role == "flag" and not zeros else "answered"
+    if column.role != "flag" or zeros:
+        return "answered"
+    return "asked" if len(options) > 1 else "all"
+
+
+def _question(row: Mapping[str, Any]) -> str:
+    return str(row.get("question") or "").strip()
+
+
+def _options(row: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """A ticked option's question's options: the table's flags that share its question."""
+
+    question = _question(row)
+    if not question:
+        return [row]
+    return [other for other in rows if other.get("role") == "flag" and _question(other) == question]
 
 
 def _cast(column: ViewColumn) -> str:
@@ -500,7 +558,9 @@ def publish_semantic_views(cursor: Any, batch: Any, previous: Sequence[str]) -> 
             if _not_allowed(failures[-1]):
                 break
             continue
-        view = build_semantic_view_statement(table, chosen, names.get(str(table.get("file_id"))))
+        view = build_semantic_view_statement(
+            table, chosen, names.get(str(table.get("file_id"))), columns
+        )
         if not _execute(cursor, view, [], failures) and _not_allowed(failures[-1]):
             # A role that may not create semantic views fails every table alike.
             break
