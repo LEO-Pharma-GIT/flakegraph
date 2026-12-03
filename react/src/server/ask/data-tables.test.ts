@@ -216,6 +216,24 @@ describe("reading values", () => {
 });
 
 describe("share bases", () => {
+  it("shares an option of a question not everyone was asked among those who ticked any option", async () => {
+    const asked = "Which do you prescribe?";
+    // Rows 4 and 5 were not asked: every option is blank.
+    const data = tables(6, [
+      { id: "a", name: "Q8_alpha", role: "flag", question: asked, values: [1, 1, null, 1, null, null] },
+      { id: "b", name: "Q8_beta", role: "flag", question: asked, values: [null, 1, 1, null, null, null] },
+      { id: "c", name: "Q9_alone", role: "flag", values: [1, null, null, null, null, 1] },
+    ]);
+
+    const share = await queryDataTable(data, { table: "t1", measure: "share", columns: ["Q8_alpha"] });
+    expect(share.rows[0]).toMatchObject({ count: 3, n: 4 });
+    expect(share.definition).toContain("base: rows asked the question (any option ticked)");
+    expect(share.notes.join(" ")).toContain("2 rows ticked none of the options");
+    // An option alone is still a share of every row; a base given is kept.
+    expect((await queryDataTable(data, { table: "t1", measure: "share", columns: ["Q9_alone"] })).rows[0]).toMatchObject({ count: 2, n: 6 });
+    expect((await queryDataTable(data, { table: "t1", measure: "share", columns: ["Q8_alpha"], base: "all" })).rows[0]).toMatchObject({ count: 3, n: 6 });
+  });
+
   it("shares a ticked option that also records 0s among those who answered", async () => {
     const data = tables(4, [{ id: "c", name: "asked", role: "flag", values: [1, 0, null, 1] }]);
 
