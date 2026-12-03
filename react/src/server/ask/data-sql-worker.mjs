@@ -7,9 +7,13 @@
  * The database is created shut off from files, the network and extensions,
  * with its configuration locked; it is filled only through the appender with
  * the values the console sends. Messages, one at a time:
- *   { op: "parse", query }          -> { tree } | { error }
- *   { op: "table", name, columns }  -> { ok }   | { error }
- *   { op: "run", query, ... }       -> { columns, rows } | { error }
+ *   { op: "parse", query }             -> { tree } | { error }
+ *   { op: "create", name, columns }    -> { ok }   (columns: name and type)
+ *   { op: "rows", name, values }       -> { ok }   (one array per column, a run of rows)
+ *   { op: "finish", name }             -> { ok }
+ *   { op: "run", query, ... }          -> { columns, columnCount, rows } | { error }
+ * Rows arrive a run at a time and go straight into DuckDB, so this process
+ * never holds more of a table's values than one run.
  */
 
 import { writeFileSync } from "node:fs";
@@ -26,6 +30,9 @@ const settings = JSON.parse(process.env.FLAKEGRAPH_SQL_SANDBOX ?? "{}");
 const instance = await DuckDBInstance.create(":memory:", {
   threads: String(settings.threads ?? 2),
   memory_limit: String(settings.memoryLimit ?? "512MB"),
+  // Nothing spilled to disk: past its memory a query fails instead. Set
+  // before file access is shut off, which then refuses to change it.
+  temp_directory: "",
   enable_external_access: "false",
   autoload_known_extensions: "false",
   autoinstall_known_extensions: "false",
@@ -41,22 +48,36 @@ async function parse({ query }) {
   return { tree: String(reader.getRowObjects()[0]?.tree ?? "{}") };
 }
 
-/** A table of the columns sent, each typed as sent; a date as a timestamp. */
-async function table({ name, columns }) {
+const loading = new Map();
+
+/** A table of the columns announced, filled by the runs of rows that follow. */
+async function create({ name, columns }) {
   const staging = `__loading_${name}`;
   const definitions = columns.map((column) => `${quote(column.name)} ${column.type === "DOUBLE" ? "DOUBLE" : "VARCHAR"}`);
   await connection.run(`CREATE TABLE ${quote(staging)} (${definitions.join(", ")})`);
-  const appender = await connection.createAppender(staging);
-  const rows = columns[0]?.values.length ?? 0;
-  for (let row = 0; row < rows; row += 1) {
-    for (const column of columns) {
-      const value = column.values[row];
+  loading.set(name, { staging, columns, appender: await connection.createAppender(staging) });
+  return { ok: true };
+}
+
+function rows({ name, values }) {
+  const { columns, appender } = loading.get(name);
+  const count = values[0]?.length ?? 0;
+  for (let row = 0; row < count; row += 1) {
+    for (let index = 0; index < columns.length; index += 1) {
+      const value = values[index][row];
       if (value === null || value === undefined) appender.appendNull();
-      else if (column.type === "DOUBLE") appender.appendDouble(value);
+      else if (columns[index].type === "DOUBLE") appender.appendDouble(value);
       else appender.appendVarchar(value);
     }
     appender.endRow();
   }
+  return { ok: true };
+}
+
+/** The table as queried: each column typed as announced, a date as a timestamp. */
+async function finish({ name }) {
+  const { staging, columns, appender } = loading.get(name);
+  loading.delete(name);
   appender.closeSync();
   const selects = columns.map((column) =>
     column.type === "TIMESTAMP" ? `TRY_CAST(${quote(column.name)} AS TIMESTAMP) AS ${quote(column.name)}` : quote(column.name),
@@ -66,26 +87,26 @@ async function table({ name, columns }) {
   return { ok: true };
 }
 
-async function run({ query, maxRows, timeLimitMs, cellLength }) {
+async function run({ query, maxRows, maxColumns, timeLimitMs, cellLength }) {
   const timer = setTimeout(() => connection.interrupt(), timeLimitMs);
   try {
     // On lines of their own, so a comment closing the query closes only it.
     const reader = await connection.runAndReadAll(`SELECT * FROM (\n${query}\n) AS answer LIMIT ${maxRows + 1}`);
     const names = reader.columnNames();
     const rows = reader.getRowsJson().map((row) =>
-      row.map((value) => {
+      row.slice(0, maxColumns).map((value) => {
         if (value === null || typeof value === "number" || typeof value === "boolean") return value;
         const text = typeof value === "string" ? value : JSON.stringify(value);
         return text.length > cellLength ? `${text.slice(0, cellLength)}...` : text;
       }),
     );
-    return { columns: names, rows };
+    return { columns: names.slice(0, maxColumns), columnCount: names.length, rows };
   } finally {
     clearTimeout(timer);
   }
 }
 
-const handlers = { parse, table, run };
+const handlers = { parse, create, rows, finish, run };
 
 process.on("message", async (message) => {
   try {

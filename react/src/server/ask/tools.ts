@@ -788,7 +788,7 @@ Name each table by the SQL name findDataColumns gives it, and its columns exactl
         sql: z.string().min(1).max(8_000).describe("One SELECT over the data tables' SQL names."),
         documentIds: z.array(z.string().min(1)).optional(),
       }),
-      execute: async ({ sql, documentIds }) => {
+      execute: async ({ sql, documentIds }, options) => {
         session.onProgress?.({ phase: "searching_evidence", message: "Computing from data tables with SQL" });
         if (!data) {
           return structuredObservation("GRAPH_EMPTY_RESULT", { tool: "sqlDataTables", reason: "This graph holds no data tables." });
@@ -803,7 +803,7 @@ Name each table by the SQL name findDataColumns gives it, and its columns exactl
             .map((table) => table.id),
         );
         try {
-          const result = await runDataSql(data, sql, allowed);
+          const result = await runDataSql(data, sql, allowed, options?.abortSignal);
           const documents = [...new Set(result.tables.map((table) => table.documentId))];
           return {
             text: result.text,

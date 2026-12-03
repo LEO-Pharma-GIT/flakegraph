@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import type { DataValueSource } from "../graph-retrieval";
 import { runDataSql } from "./data-sql";
@@ -205,4 +206,57 @@ describe("data SQL", () => {
 
     expect(result).not.toContain(process.env.HOME ?? "/Users/");
   });
+
+  it("settles a query whose sandbox dies while it loads, and frees its place", async () => {
+    // The second table's values take a while to read; meanwhile the sandbox is killed.
+    const slow: DataValueSource = {
+      async segments(columnIds) {
+        if (columnIds.includes("r0") || columnIds.includes("r1")) {
+          const children = execFileSync("pgrep", ["-P", String(process.pid), "-f", "data-sql-worker"]).toString().trim().split("\n");
+          for (const pid of children) if (pid) process.kill(Number(pid), "SIGKILL");
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+        return source({ c0: REGION, c1: VISITS, r0: [1, 2, 3], r1: ["Ann", "Bo", "Cy"] }).segments(columnIds);
+      },
+    };
+    // Built afresh for each query, so its values are read - and the sandbox killed - each time.
+    const tables = () => dataTablesFromRows(
+      [
+        { id: "t1", file_id: "f1", document_id: "f1", name: "Visits 2024", row_count: 8 },
+        { id: "t2", file_id: "f2", document_id: "f2", name: "Regions", row_count: 3 },
+      ],
+      [columnRow("c1", "t1", 0, "visits", "number"), columnRow("r0", "t2", 0, "code", "number")],
+      slow,
+    )!;
+
+    const started = Date.now();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const result = await outcome(runDataSql(tables(), "SELECT SUM(visits) AS v, COUNT(code) AS c FROM visits_2024, regions", ALL));
+      expect(result).toMatch(/refused: The query sandbox stopped/);
+    }
+    expect(Date.now() - started).toBeLessThan(10_000);
+    // Every place is free again.
+    expect(await outcome(runDataSql(data(), "SELECT COUNT(*) AS n FROM regions", ALL))).toContain("| 3 |");
+  }, 30_000);
+
+  it("shows at most forty columns of a result", async () => {
+    const wide = Array.from({ length: 100 }, (_, index) => `visits AS v${index}`).join(", ");
+    const result = await outcome(runDataSql(data(), `SELECT ${wide} FROM visits_2024 LIMIT 1`, ALL));
+
+    expect(result).toContain("The result has 100 columns; the first 40 are shown.");
+    expect(result).toContain("| v39 |");
+    expect(result.split("\n").find((line) => line.startsWith("| v0"))).not.toContain("v40");
+  });
+
+  it("stops a question's query when the question is stopped", async () => {
+    const controller = new AbortController();
+    const running = outcome(
+      runDataSql(data(), "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT max(n) FROM r, regions", ALL, controller.signal),
+    );
+    setTimeout(() => controller.abort(), 500);
+    const started = Date.now();
+
+    expect(await running).toMatch(/The question was stopped/);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }, 30_000);
 });

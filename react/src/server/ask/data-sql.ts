@@ -28,23 +28,29 @@ import {
   type DataColumn,
   type DataTable,
   type DataTables,
-  type DataValue,
 } from "./data-tables";
 
 // What a query may hold and return.
 const MAX_ROWS = 200;
 const SHOWN_ROWS = 60;
 const MAX_STAR_COLUMNS = 60;
-const MAX_QUERY_VALUES = 20_000_000;
+const MAX_RESULT_COLUMNS = 40;
+const MAX_ANSWER_CHARACTERS = 30_000;
 const CELL_LENGTH = 200;
-// How long a query may run, and its loading: DuckDB interrupts the query at
-// the first; the process is ended at the second.
+// What a query may load: its values, and their size as DuckDB holds them.
+const MAX_QUERY_VALUES = 20_000_000;
+const MAX_LOAD_BYTES = 400 * 1024 * 1024;
+// Values sent to the sandbox at once, a run of rows of every column.
+const RUN_VALUES = 200_000;
+// How long a query may wait for a sandbox, load, and run: DuckDB interrupts
+// the query at its time; the process is ended at each limit's end.
+const QUEUE_LIMIT_MS = 30_000;
+const LOAD_LIMIT_MS = 30_000;
 const TIME_LIMIT_MS = 15_000;
-const LOAD_LIMIT_MS = 60_000;
 const KILL_GRACE_MS = 5_000;
 // What the sandbox may hold, all told, and what DuckDB is told it may.
 const PROCESS_MEMORY_BYTES = Number(process.env.FLAKEGRAPH_ASK_SQL_MEMORY_MB ?? 1_536) * 1024 * 1024;
-const DUCKDB_MEMORY_LIMIT = "512MB";
+const DUCKDB_MEMORY_LIMIT = "768MB";
 const WATCH_INTERVAL_MS = 50;
 // Sandboxes at once; more queries wait for one.
 const MAX_SANDBOXES = 2;
@@ -68,7 +74,8 @@ interface Parsed {
 interface Loaded {
   name: string;
   type: "DOUBLE" | "VARCHAR" | "TIMESTAMP";
-  values: (number | string | null)[];
+  /** The value of a row, as the sandbox loads it. */
+  value: (row: number) => number | string | null;
 }
 
 /** Run a model's SELECT over the data tables a scope allows; its result as text. */
@@ -76,6 +83,7 @@ export async function runDataSql(
   data: DataTables,
   sql: string,
   allowedTableIds: ReadonlySet<string>,
+  signal?: AbortSignal,
 ): Promise<{ text: string; tables: DataTable[] }> {
   const query = sql.trim().replace(/(;\s*)+$/, "");
   if (!query) throw new DataQueryError("Give a SELECT query.");
@@ -83,8 +91,10 @@ export async function runDataSql(
   const bySqlName = new Map(
     data.tables.filter((table) => allowedTableIds.has(table.id)).map((table) => [names.get(table.id)!, table]),
   );
-  return withSandbox(async (sandbox) => {
-    const { tree } = await sandbox.call<{ tree: string }>({ op: "parse", query }, LOAD_LIMIT_MS);
+  return withSandbox(signal, async (sandbox) => {
+    const loadBy = Date.now() + LOAD_LIMIT_MS;
+    const left = () => Math.max(loadBy - Date.now(), 1);
+    const { tree } = await sandbox.call<{ tree: string }>({ op: "parse", query }, left());
     const parsed = parse(tree);
     const used: DataTable[] = [];
     for (const name of parsed.tables) {
@@ -97,21 +107,45 @@ export async function runDataSql(
     }
     if (used.length === 0) throw new DataQueryError("The query reads no data table.");
     const notes: string[] = [];
-    let budget = 0;
+    let values = 0;
+    let bytes = 0;
+    sandbox.phase("loading");
     for (const table of used) {
       const sqlName = names.get(table.id)!;
       const columns = chosenColumns(table, parsed, parsed.star || parsed.whole.has(sqlName));
       const loaded = await loadColumns(data, table, columns, parsed.columns, notes);
-      budget += loaded.length * table.rowCount;
-      if (budget > MAX_QUERY_VALUES) {
-        throw new DataQueryError("This query would read too many values; name fewer columns.");
+      values += loaded.length * table.rowCount;
+      if (values > MAX_QUERY_VALUES) throw new DataQueryError("This query would read too many values; name fewer columns.");
+      await sandbox.call({ op: "create", name: sqlName, columns: loaded.map(({ name, type }) => ({ name, type })) }, left());
+      // A run of rows at a time: the sandbox appends each and keeps none, and
+      // the server builds no more than one run's copy between its other work.
+      const step = Math.max(1, Math.floor(RUN_VALUES / Math.max(loaded.length, 1)));
+      for (let start = 0; start < table.rowCount; start += step) {
+        const end = Math.min(start + step, table.rowCount);
+        const run = loaded.map((column) => {
+          const out: (number | string | null)[] = new Array(end - start);
+          for (let row = start; row < end; row += 1) {
+            const value = column.value(row);
+            out[row - start] = value;
+            bytes += value === null ? 1 : typeof value === "number" ? 8 : 16 + value.length;
+          }
+          return out;
+        });
+        if (bytes > MAX_LOAD_BYTES) {
+          throw new DataQueryError("The columns this query reads hold too much text to load at once; name fewer columns.");
+        }
+        await sandbox.call({ op: "rows", name: sqlName, values: run }, left());
       }
-      await sandbox.call({ op: "table", name: sqlName, columns: loaded }, LOAD_LIMIT_MS);
+      await sandbox.call({ op: "finish", name: sqlName }, left());
     }
-    const result = await sandbox.call<{ columns: string[]; rows: unknown[][] }>(
-      { op: "run", query, maxRows: MAX_ROWS, timeLimitMs: TIME_LIMIT_MS, cellLength: CELL_LENGTH },
+    sandbox.phase("running");
+    const result = await sandbox.call<{ columns: string[]; columnCount: number; rows: unknown[][] }>(
+      { op: "run", query, maxRows: MAX_ROWS, maxColumns: MAX_RESULT_COLUMNS, timeLimitMs: TIME_LIMIT_MS, cellLength: CELL_LENGTH },
       TIME_LIMIT_MS + KILL_GRACE_MS,
     );
+    if (result.columnCount > result.columns.length) {
+      notes.push(`The result has ${result.columnCount} columns; the first ${result.columns.length} are shown. Select the columns the answer needs.`);
+    }
     return { text: render(query, used, names, result.columns, result.rows, notes), tables: used };
   });
 }
@@ -223,16 +257,15 @@ async function loadColumns(
   const loaded: Loaded[] = [];
   for (const column of columns) {
     const raw = values.get(column.id) ?? [];
-    const row = (index: number): DataValue => raw[index] ?? null;
     const type = column.type === "number" ? "DOUBLE" : column.type === "date" ? "TIMESTAMP" : "VARCHAR";
     loaded.push({
       name: unique(column.name),
       type,
-      values: Array.from({ length: table.rowCount }, (_, index) => {
-        const value = row(index);
+      value: (row) => {
+        const value = raw[row] ?? null;
         if (value === null) return null;
         return type === "DOUBLE" ? valueNumber(value) : String(value);
-      }),
+      },
     });
   }
   // Labels come after every column, so a column that is itself called
@@ -245,10 +278,10 @@ async function loadColumns(
     loaded.push({
       name: unique(labelName),
       type: "VARCHAR",
-      values: Array.from({ length: table.rowCount }, (_, index) => {
-        const value = raw[index] ?? null;
+      value: (row) => {
+        const value = raw[row] ?? null;
         return value === null ? null : (labels.get(valueCode(value).toLowerCase()) ?? null);
-      }),
+      },
     });
   }
   return loaded;
@@ -259,57 +292,102 @@ async function loadColumns(
 
 interface Sandbox {
   call<T = Record<string, unknown>>(message: Record<string, unknown>, timeoutMs: number): Promise<T>;
+  /** What the sandbox is doing, so that ending it says why. */
+  phase(phase: "loading" | "running"): void;
 }
 
 let running = 0;
-const waiting: (() => void)[] = [];
+const waiting: { start: () => void; give: (error: Error) => void }[] = [];
 
-async function withSandbox<T>(work: (sandbox: Sandbox) => Promise<T>): Promise<T> {
-  if (running >= MAX_SANDBOXES) await new Promise<void>((resolve) => waiting.push(resolve));
-  running += 1;
-  const child = fork(workerPath(), [], {
-    // Nothing of the console's environment: no secrets, and no home to name.
-    env: {
-      NODE_ENV: process.env.NODE_ENV,
-      HOME: "/nonexistent",
-      FLAKEGRAPH_SQL_SANDBOX: JSON.stringify({ threads: 2, memoryLimit: DUCKDB_MEMORY_LIMIT }),
-    },
-    execArgv: ["--max-old-space-size=768"],
-    serialization: "advanced",
-    stdio: ["ignore", "ignore", "pipe", "ipc"],
-  });
-  const stopped = watch(child);
-  try {
-    await stopped.ready;
-    return await work({
-      call: (message, timeoutMs) => stopped.call(message, timeoutMs),
+function release(): void {
+  running -= 1;
+  waiting.shift()?.start();
+}
+
+/** A sandbox for one query: one of at most MAX_SANDBOXES, waited for at most QUEUE_LIMIT_MS. */
+async function withSandbox<T>(signal: AbortSignal | undefined, work: (sandbox: Sandbox) => Promise<T>): Promise<T> {
+  signal?.throwIfAborted();
+  if (running >= MAX_SANDBOXES) {
+    await new Promise<void>((resolve, reject) => {
+      const entry = {
+        start: () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", abort);
+          running += 1;
+          resolve();
+        },
+        give: (error: Error) => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", abort);
+          waiting.splice(waiting.indexOf(entry), 1);
+          reject(error);
+        },
+      };
+      const abort = () => entry.give(signal!.reason instanceof Error ? signal!.reason : new Error("aborted"));
+      const timer = setTimeout(
+        () => entry.give(new DataQueryError("Data SQL is busy with other questions; try again, or compute with queryDataTable.")),
+        QUEUE_LIMIT_MS,
+      );
+      signal?.addEventListener("abort", abort, { once: true });
+      waiting.push(entry);
     });
+  } else {
+    running += 1;
+  }
+  let sandbox: ReturnType<typeof watch> | undefined;
+  const abort = () => sandbox?.kill("The question was stopped.");
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    const child = fork(workerPath(), [], {
+      // Nothing of the console's environment: no secrets, and no home to name.
+      env: {
+        NODE_ENV: process.env.NODE_ENV,
+        HOME: "/nonexistent",
+        FLAKEGRAPH_SQL_SANDBOX: JSON.stringify({ threads: 2, memoryLimit: DUCKDB_MEMORY_LIMIT }),
+      },
+      execArgv: ["--max-old-space-size=512"],
+      serialization: "advanced",
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
+    });
+    sandbox = watch(child);
+    await sandbox.ready;
+    return await work(sandbox);
   } finally {
-    stopped.end();
-    running -= 1;
-    waiting.shift()?.();
+    signal?.removeEventListener("abort", abort);
+    sandbox?.end();
+    release();
   }
 }
 
-/** Talk to the sandbox, and end it when it holds too much memory or runs too long. */
+/**
+ * Talk to the sandbox, and end it when it holds too much memory or runs too
+ * long. Every call settles: with the sandbox's answer, or - when it is ended,
+ * exits, or cannot be reached - with why.
+ */
 function watch(child: ChildProcess) {
   let calls = 0;
+  let phase: "starting" | "loading" | "running" = "starting";
   let reason: string | null = null;
+  let exited = false;
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   let stderr = "";
   child.stderr?.on("data", (chunk: Buffer) => {
     stderr = (stderr + chunk.toString()).slice(-2_000);
   });
-  const fail = (error: Error) => {
-    for (const entry of pending.values()) {
-      clearTimeout(entry.timer);
-      entry.reject(error);
-    }
-    pending.clear();
+  const stoppedError = () =>
+    new DataQueryError(reason ?? `The query sandbox stopped${stderr ? `: ${stderr.trim().split("\n").at(-1)}` : ""}.`);
+  const settle = (id: number, error: Error) => {
+    const entry = pending.get(id);
+    if (!entry) return;
+    pending.delete(id);
+    clearTimeout(entry.timer);
+    entry.reject(error);
   };
   const kill = (why: string) => {
     reason ??= why;
-    child.kill("SIGKILL");
+    if (!exited) child.kill("SIGKILL");
+    // Settled now, not when the exit is seen: an exit already seen is not seen again.
+    for (const id of [...pending.keys()]) settle(id, stoppedError());
   };
   let readyResolve!: () => void;
   let readyReject!: (error: Error) => void;
@@ -317,8 +395,12 @@ function watch(child: ChildProcess) {
     readyResolve = resolve;
     readyReject = reject;
   });
+  const readyTimer = setTimeout(() => kill("The query sandbox did not start."), LOAD_LIMIT_MS);
   child.on("message", (message: { id?: number; ready?: boolean; error?: string }) => {
-    if (message.ready) return readyResolve();
+    if (message.ready) {
+      clearTimeout(readyTimer);
+      return readyResolve();
+    }
     const entry = message.id === undefined ? undefined : pending.get(message.id);
     if (!entry) return;
     pending.delete(message.id!);
@@ -328,42 +410,56 @@ function watch(child: ChildProcess) {
         new DataQueryError(
           /INTERRUPT/.test(message.error)
             ? `The query ran past its ${TIME_LIMIT_MS / 1000} s; make it simpler.`
-            : `The query failed: ${message.error}`,
+            : /Out of Memory/i.test(message.error)
+              ? phase === "running"
+                ? "The query needs more memory than a data query may use; aggregate, filter, or build smaller values."
+                : "The columns this query reads are too large to load at once; name fewer columns."
+              : `The query failed: ${message.error}`,
         ),
       );
+    } else {
+      entry.resolve(message);
     }
-    else entry.resolve(message);
   });
   child.on("exit", () => {
+    exited = true;
     clearInterval(meter);
-    const error = new DataQueryError(
-      reason ?? `The query sandbox stopped${stderr ? `: ${stderr.trim().split("\n").at(-1)}` : ""}.`,
-    );
+    clearTimeout(readyTimer);
+    const error = stoppedError();
     readyReject(error);
-    fail(error);
+    for (const id of [...pending.keys()]) settle(id, error);
   });
   child.on("error", (error) => kill(`The query sandbox could not run: ${error.message}`));
   let measuring = false;
   const meter = setInterval(() => {
-    if (measuring) return;
+    if (measuring || exited) return;
     measuring = true;
     void residentBytes(child.pid).then((bytes) => {
       measuring = false;
       if (bytes !== null && bytes > PROCESS_MEMORY_BYTES) {
-        kill("The query needs more memory than a data query may use; aggregate, filter, or build smaller values.");
+        kill(
+          phase === "running"
+            ? "The query needs more memory than a data query may use; aggregate, filter, or build smaller values."
+            : "The columns this query reads are too large to load at once; name fewer columns.",
+        );
       }
     });
   }, WATCH_INTERVAL_MS);
   meter.unref();
   return {
-    ready: Promise.race([
-      ready,
-      new Promise<void>((_, reject) => setTimeout(() => reject(new DataQueryError("The query sandbox did not start.")), LOAD_LIMIT_MS).unref()),
-    ]),
+    ready,
+    kill,
+    phase(next: "loading" | "running") {
+      phase = next;
+    },
     call<T>(message: Record<string, unknown>, timeoutMs: number): Promise<T> {
+      if (exited || reason !== null) return Promise.reject(stoppedError());
       const id = (calls += 1);
       return new Promise<T>((resolve, reject) => {
-        const timer = setTimeout(() => kill(`The query ran past its ${Math.round(timeoutMs / 1000)} s; make it simpler.`), timeoutMs);
+        const timer = setTimeout(
+          () => kill(phase === "running" ? `The query ran past its ${Math.round(timeoutMs / 1000)} s; make it simpler.` : "Loading the query's columns took too long; name fewer columns."),
+          timeoutMs,
+        );
         pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
         child.send({ ...message, id }, (error) => {
           if (error) kill(`The query sandbox could not be reached: ${error.message}`);
@@ -372,7 +468,8 @@ function watch(child: ChildProcess) {
     },
     end() {
       clearInterval(meter);
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      clearTimeout(readyTimer);
+      if (!exited) child.kill("SIGKILL");
     },
   };
 }
@@ -410,17 +507,21 @@ function render(
     .join("; ");
   const header = [`Computed by your own SQL over ${sources} - check that the query counts what the question asks:`, query, ...notes];
   if (rows.length === 0) return [...header, "No rows."].join("\n");
-  const shown = rows.slice(0, SHOWN_ROWS);
-  const lines = [
-    `| ${columns.map(cell).join(" | ")} |`,
-    `| ${columns.map(() => "---").join(" | ")} |`,
-    ...shown.map((row) => `| ${row.map(cell).join(" | ")} |`),
-  ];
+  const lines = [`| ${columns.map(cell).join(" | ")} |`, `| ${columns.map(() => "---").join(" | ")} |`];
+  let length = [...header, ...lines].join("\n").length;
+  let shown = 0;
+  for (const row of rows.slice(0, SHOWN_ROWS)) {
+    const line = `| ${row.map(cell).join(" | ")} |`;
+    if (length + line.length > MAX_ANSWER_CHARACTERS) break;
+    lines.push(line);
+    length += line.length + 1;
+    shown += 1;
+  }
   const more =
     rows.length > MAX_ROWS
-      ? [`More than ${MAX_ROWS} rows; ${SHOWN_ROWS} shown. Aggregate or filter the query.`]
-      : rows.length > SHOWN_ROWS
-        ? [`${rows.length} rows; ${SHOWN_ROWS} shown.`]
+      ? [`More than ${MAX_ROWS} rows; ${shown} shown. Aggregate or filter the query.`]
+      : rows.length > shown
+        ? [`${rows.length} rows; ${shown} shown.`]
         : [];
   return [...header, ...lines, ...more].join("\n");
 }
