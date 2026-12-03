@@ -508,5 +508,20 @@ describe("semantic model", () => {
     const south = await queryDataTable(modelled(), { table: "t1", use: "North visits", filters: [{ column: "region", op: "in", values: ["South"] }] });
     expect(south.rows[0]!.result).toBe(3);
     expect(south.definition).toContain('measure "North visits" (proposed from the columns), as count of rows');
+describe("graph documents", () => {
+  it("names a table's document by the id the graph gives it", async () => {
+    const { graphDataTables } = await import("./data-tables");
+    const { attachDataTableRows } = await import("../graph-retrieval");
+    const dataset = { documents: [{ id: "document_ab12", file_id: "file_1" }], nodes: [] } as never;
+    attachDataTableRows(dataset, {
+      tables: [{ id: "t1", file_id: "file_1", document_id: "file_1", name: "Answers", row_count: 1 }],
+      columns: [{ id: "c", table_id: "t1", position: 0, name: "x", type: "number", role: "measure", profile_json: "{}" }],
+      values: memorySource({}),
+    });
+
+    const data = graphDataTables(dataset)!;
+
+    expect(data.tables[0]!.documentId).toBe("document_ab12");
+    expect(findDataColumns(data, { documentIds: ["document_ab12"] }).tables).toHaveLength(1);
   });
 });

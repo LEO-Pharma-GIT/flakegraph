@@ -106,6 +106,17 @@ export function graphDataTables(dataset: GraphDataset): DataTables | null {
   const tables = rows
     ? dataTablesFromRows(rows.tables, rows.columns, rows.values, documentNameIndex(dataset.documents))
     : null;
+  // A table names its document by file id; the graph's document row may have
+  // an id of its own (Snowflake's is a hash of the graph and file), and that
+  // id is the one reading tools, citations and scopes use.
+  const byFile = new Map(
+    dataset.documents
+      .filter((document) => document.file_id != null && document.id != null)
+      .map((document) => [String(document.file_id), String(document.id)]),
+  );
+  for (const table of tables?.tables ?? []) {
+    table.documentId = byFile.get(table.fileId) ?? table.documentId;
+  }
   parsed.set(dataset, tables);
   return tables;
 }
