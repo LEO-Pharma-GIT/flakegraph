@@ -40,10 +40,17 @@ const nextConfig: NextConfig = {
     "@duckdb/node-api",
     "@duckdb/node-bindings",
   ],
-  // DuckDB's binding loads a shared library beside it that file tracing does
-  // not follow: the platform's binding package is copied whole.
+  // Data SQL runs DuckDB in a process of its own, started from a script the
+  // server does not import, so file tracing follows neither: the script and
+  // DuckDB's packages - its binding loads a shared library beside it - are
+  // copied whole.
   outputFileTracingIncludes: {
-    "/**": ["./node_modules/@duckdb/node-bindings-*/**"],
+    "/**": [
+      "./src/server/ask/data-sql-worker.mjs",
+      "./node_modules/@duckdb/node-api/**",
+      "./node_modules/@duckdb/node-bindings/**",
+      "./node_modules/@duckdb/node-bindings-*/**",
+    ],
   },
   async headers() {
     return [{ source: "/(.*)", headers: SECURITY_HEADERS }];

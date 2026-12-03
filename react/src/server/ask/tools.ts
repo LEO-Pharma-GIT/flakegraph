@@ -783,7 +783,7 @@ Name the table and columns exactly as findDataColumns returned them; give values
     sqlDataTables: tool({
       description: `Run one read-only SQL SELECT (DuckDB dialect) over the graph's data tables, for what queryDataTable cannot express: a ratio or difference of columns, a cross-tabulation of three or more columns, a derived variable, a join of two tables, a top ten.
 
-Name each table by the SQL name findDataColumns gives it, and its columns exactly as findDataColumns lists them, in double quotes when they hold spaces or symbols ("S08_oral_JAK"). A coded column's labels are the column "<name> (label)". Blanks are NULL. Weigh rows yourself when the table has a weight column: SUM(x * w) / SUM(w). Prefer queryDataTable for a count, share, mean or distribution: it states bases and weights for you. The result shows your SQL; say in the answer what it computed.`,
+Name each table by the SQL name findDataColumns gives it, and its columns exactly as findDataColumns lists them, in double quotes when they hold spaces or symbols ("S08_oral_JAK"). A coded column's labels are the column "<name> (label)". Blanks are NULL; a number column is DOUBLE, a date column TIMESTAMP, any other VARCHAR. Weigh rows yourself when the table has a weight column: SUM(x * w) / SUM(w). Prefer queryDataTable for a count, share, mean or distribution: it states bases and weights for you. The result shows your SQL; say in the answer what it computed.`,
       inputSchema: z.object({
         sql: z.string().min(1).max(8_000).describe("One SELECT over the data tables' SQL names."),
         documentIds: z.array(z.string().min(1)).optional(),

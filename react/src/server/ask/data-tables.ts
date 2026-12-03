@@ -1072,6 +1072,9 @@ function code(value: DataValue | string | number): string {
     : trimmed;
 }
 
+/** A value's code and its number, read as every data table query reads them. */
+export { code as valueCode, numeric as valueNumber };
+
 /** A value as values are compared: its code, without regard to case. */
 function matchKey(value: DataValue | string | number): string {
   return code(value).toLowerCase();

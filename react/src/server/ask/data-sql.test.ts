@@ -4,7 +4,7 @@ import { runDataSql } from "./data-sql";
 import { DataQueryError, dataTablesFromRows, sqlTableNames, type DataTables, type DataValue } from "./data-tables";
 
 // An invented survey and an invented list of regions.
-const REGION = [1, 1, 2, 2, 2, 3, null, 1];
+const REGION: DataValue[] = [1, 1, 2, 2, 2, 3, null, 1];
 const VISITS = [10, 20, 30, 40, 50, 60, 70, 80];
 const MINUTES = [5, 10, 15, 20, 25, 30, 35, 40];
 
@@ -16,17 +16,8 @@ function source(values: Record<string, DataValue[]>): DataValueSource {
   };
 }
 
-function data(): DataTables {
-  const column = (id: string, table: string, position: number, name: string, type: string, extra: Record<string, unknown> = {}) => ({
-    id,
-    table_id: table,
-    position,
-    name,
-    type,
-    role: extra.role ?? "measure",
-    value_labels_json: JSON.stringify(extra.labels ?? {}),
-    profile_json: '{"answered": 1}',
-  });
+function data(extraColumns: ReturnType<typeof columnRow>[] = [], extraValues: Record<string, DataValue[]> = {}): DataTables {
+  const column = columnRow;
   return dataTablesFromRows(
     [
       { id: "t1", file_id: "f1", document_id: "f1", name: "Visits 2024", row_count: 8 },
@@ -38,12 +29,32 @@ function data(): DataTables {
       column("c2", "t1", 2, "minutes", "number"),
       column("r0", "t2", 0, "code", "number"),
       column("r1", "t2", 1, "manager", "text", { role: "text" }),
+      ...extraColumns,
     ],
-    source({ c0: REGION, c1: VISITS, c2: MINUTES, r0: [1, 2, 3], r1: ["Ann", "Bo", "Cy"] }),
+    source({ c0: REGION, c1: VISITS, c2: MINUTES, r0: [1, 2, 3], r1: ["Ann", "Bo", "Cy"], ...extraValues }),
   )!;
 }
 
+function columnRow(id: string, table: string, position: number, name: string, type: string, extra: Record<string, unknown> = {}) {
+  return {
+    id,
+    table_id: table,
+    position,
+    name,
+    type,
+    role: extra.role ?? "measure",
+    value_labels_json: JSON.stringify(extra.labels ?? {}),
+    profile_json: '{"answered": 1}',
+  };
+}
+
 const ALL = new Set(["t1", "t2"]);
+
+const outcome = (promise: Promise<{ text: string }>) =>
+  promise.then(
+    (answer) => answer.text,
+    (error: unknown) => (error instanceof DataQueryError ? `refused: ${error.message}` : `other: ${String(error)}`),
+  );
 
 describe("data SQL", () => {
   it("names tables as plain identifiers", () => {
@@ -82,7 +93,7 @@ describe("data SQL", () => {
       );
 
     expect(await refused("SELECT * FROM read_csv('/etc/passwd')")).toMatch(/table functions/);
-    expect(await refused("SELECT * FROM 'secrets.parquet'")).toMatch(/No data table|table functions/);
+    expect(await refused("SELECT * FROM 'secrets.parquet'")).toMatch(/SQL name/);
     expect(await refused("COPY visits_2024 TO 'out.csv'")).toMatch(/does not parse|one SELECT/);
     expect(await refused("SELECT 1; DROP TABLE regions")).toMatch(/one SELECT|does not parse/);
     expect(await refused("SELECT * FROM main.regions")).toMatch(/without a schema/);
@@ -107,5 +118,91 @@ describe("data SQL", () => {
     ).catch((error: unknown) => ({ text: String(error) }));
 
     expect(text).toMatch(/table functions|rows; 60 shown/);
+  });
+
+  it("ends a query that builds more than it may hold, and the console goes on", async () => {
+    const started = Date.now();
+    const result = await outcome(runDataSql(data(), "SELECT len(range(100000000)) AS n FROM regions", ALL));
+
+    expect(result).toMatch(/refused: The query needs more memory/);
+    expect(Date.now() - started).toBeLessThan(15_000);
+    // The next query runs as ever.
+    expect(await outcome(runDataSql(data(), "SELECT COUNT(*) AS n FROM regions", ALL))).toContain("| 3 |");
+  }, 30_000);
+
+  it("reads no file named as a table, wherever a CTE of that name is defined", async () => {
+    const result = await outcome(
+      runDataSql(
+        data(),
+        `SELECT * FROM (WITH "/etc/hosts" AS (SELECT 1 AS x) SELECT x FROM "/etc/hosts") a, "/etc/hosts" b, regions`,
+        ALL,
+      ),
+    );
+
+    expect(result).toMatch(/refused: Name a data table by its SQL name/);
+  });
+
+  it("loads columns whose names SQL cannot tell apart, and joins on USING", async () => {
+    const result = await outcome(
+      runDataSql(
+        data(
+          [
+            columnRow("c3", "t1", 3, "VISITS", "number"),
+            columnRow("c4", "t1", 4, "row_index", "number"),
+            columnRow("c5", "t1", 5, "region (label)", "text", { role: "text" }),
+          ],
+          { c3: [1, 1, 1, 1, 1, 1, 1, 1], c4: [0, 1, 2, 3, 4, 5, 6, 7], c5: ["n", "n", "s", "s", "s", "e", null, "n"] },
+        ),
+        `SELECT "region (label)", SUM(visits) AS v, SUM(visits_2) AS w, MAX(row_index) AS r, MAX(r.manager) AS m
+         FROM visits_2024 JOIN (SELECT code AS region, manager FROM regions) r USING (region) GROUP BY 1 ORDER BY 1`,
+        ALL,
+      ),
+    );
+
+    expect(result).toContain('Column "VISITS" of Visits 2024 is loaded as "VISITS_2"');
+    // The column called "region (label)" keeps its name; the labels are not loaded over it.
+    expect(result).toContain("| n | 110 | 3 | 7 | Ann |");
+  });
+
+  it("reads values as queryDataTable reads them: blanks and odd texts are no numbers, dates are dates", async () => {
+    const result = await outcome(
+      runDataSql(
+        data(
+          [
+            columnRow("c6", "t1", 6, "score", "number", { labels: { "1": "Low", "2": "High" } }),
+            columnRow("c7", "t1", 7, "day", "date", { role: "dimension" }),
+          ],
+          {
+            c6: ["", " ", "0x10", "Infinity", "1,5", "1.0", 2, null],
+            c7: ["2024-01-05", "2024-01-31T10:00:00", "2024-02-01", null, null, null, null, null],
+          },
+        ),
+        `SELECT COUNT(score) AS numbers, MAX("score (label)") AS label, COUNT(*) FILTER (WHERE day >= DATE '2024-01-05' AND day < DATE '2024-02-01') AS january, MIN(year(day)) AS y
+         FROM visits_2024`,
+        ALL,
+      ),
+    );
+
+    expect(result).toContain("| 2 | Low | 2 | 2024 |");
+  });
+
+  it("survives a trailing comment, keeps small numbers and escapes headers", async () => {
+    const result = await outcome(runDataSql(data(), "SELECT CAST(1e-7 AS DOUBLE) AS \"p|value\", manager FROM regions ORDER BY 2 LIMIT 1 -- the first;;", ALL));
+
+    expect(result).toContain("| p\\|value | manager |");
+    expect(result).toContain("| 1e-7 | Ann |");
+  });
+
+  it("reads a table named as a value as all its columns, and shows no row index", async () => {
+    const result = await outcome(runDataSql(data(), "SELECT r FROM regions r ORDER BY r.code LIMIT 1", ALL));
+
+    expect(result).toMatch(/code.*1.*manager.*Ann/);
+    expect(await outcome(runDataSql(data(), "SELECT * FROM regions LIMIT 1", ALL))).not.toMatch(/row_index/);
+  });
+
+  it("gives the sandbox none of the console's environment", async () => {
+    const result = await outcome(runDataSql(data(), "SELECT current_setting('secret_directory') AS s FROM regions LIMIT 1", ALL));
+
+    expect(result).not.toContain(process.env.HOME ?? "/Users/");
   });
 });
