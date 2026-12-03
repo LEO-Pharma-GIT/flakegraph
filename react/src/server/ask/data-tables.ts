@@ -63,7 +63,7 @@ export interface DataMeasure {
   columns: string[];
   values?: string[];
   filters?: DataFilter[];
-  base?: "answered" | "all";
+  base?: DataBase;
 }
 
 export interface DataTable {
