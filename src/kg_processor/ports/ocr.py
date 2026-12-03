@@ -33,7 +33,28 @@ class NoTextReadError(RuntimeError):
 # Files read for their tables, which only the built-in parser keeps: every
 # provider hands them to it (adapters/ocr/data_routing.py), so each provider
 # supports them.
-BUILTIN_DATA_SUFFIXES = frozenset({".csv", ".tsv"})
+BUILTIN_DATA_SUFFIXES = frozenset(
+    {
+        ".csv",
+        ".tsv",
+        # Statistical, columnar, record and legacy spreadsheet files
+        # (adapters/ocr/data_files.py DATA_FILE_SUFFIXES).
+        ".sav",
+        ".zsav",
+        ".por",
+        ".dta",
+        ".sas7bdat",
+        ".xpt",
+        ".parquet",
+        ".feather",
+        ".arrow",
+        ".jsonl",
+        ".ndjson",
+        ".json",
+        ".xls",
+        ".ods",
+    }
+)
 
 OCR_SUPPORTED_SUFFIXES: dict[str, frozenset[str]] = {
     "builtin_text": frozenset(

@@ -168,6 +168,20 @@ export const SUPPORTED_SUFFIXES = new Set([
   // Data files, read for their tables (the Python package's adapters/files/common.py).
   ".csv",
   ".tsv",
+  ".sav",
+  ".zsav",
+  ".por",
+  ".dta",
+  ".sas7bdat",
+  ".xpt",
+  ".parquet",
+  ".feather",
+  ".arrow",
+  ".jsonl",
+  ".ndjson",
+  ".json",
+  ".xls",
+  ".ods",
 ]);
 
 /**

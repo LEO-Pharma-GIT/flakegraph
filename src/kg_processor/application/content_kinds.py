@@ -48,9 +48,6 @@ _DATASET_SUFFIXES = frozenset(
         ".parquet",
         ".feather",
         ".arrow",
-        ".jsonl",
-        ".ndjson",
-        ".json",
     }
 )
 _IMAGE_SUFFIXES = frozenset(

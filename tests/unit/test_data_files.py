@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 import random
-from datetime import date
+import zipfile
+from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,6 +22,7 @@ from kg_processor.adapters.files.local import LocalFileSource
 from kg_processor.adapters.ocr import data_files
 from kg_processor.adapters.ocr.builtin_text import BuiltinTextOcrProvider
 from kg_processor.adapters.ocr.data_files import DataFileTooLargeError, read_data_file
+from kg_processor.application.document_normalization import document_row
 from kg_processor.ports.ocr import OcrOptions
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "data_files"
@@ -214,3 +217,193 @@ def test_the_builtin_parser_reads_a_data_file(tmp_path: Path) -> None:
     [table] = parsed.data_tables
     assert table.page_number == 1
     assert parsed.pages[0].markdown.startswith("resp_id | region")
+
+
+def _ods(path: Path, rows_xml: str) -> None:
+    """Write a minimal OpenDocument spreadsheet whose one sheet holds ``rows_xml``."""
+
+    content = (
+        '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+        "<office:body><office:spreadsheet>"
+        f'<table:table table:name="Sheet1">{rows_xml}</table:table>'
+        "</office:spreadsheet></office:body></office:document-content>"
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("content.xml", content)
+
+
+def _ods_row(*cells: str, repeat: int = 1) -> str:
+    inner = "".join(
+        f'<table:table-cell office:value-type="float" office:value="{cell}"/>'
+        if cell.replace(".", "", 1).isdigit()
+        else f"<table:table-cell><text:p>{cell}</text:p></table:table-cell>"
+        for cell in cells
+    )
+    return f'<table:table-row table:number-rows-repeated="{repeat}">{inner}</table:table-row>'
+
+
+def test_a_missing_datetime_is_a_blank(tmp_path: Path) -> None:
+    frame = _survey()
+    frame["visited"] = [pd.Timestamp("2024-03-01 10:00")] * 39 + [pd.NaT]
+    path = tmp_path / "visits.sav"
+    pyreadstat.write_sav(frame, str(path))
+
+    [table] = read_data_file(path).tables
+
+    visited = next(column for column in table.columns if column.name == "visited")
+    assert visited.values[-1] is None
+    assert visited.values[0] == "2024-03-01T10:00:00"
+
+
+def test_spss_user_missing_codes_say_so_in_their_labels(tmp_path: Path) -> None:
+    frame = _survey()
+    frame.loc[0:4, "region"] = 99.0
+    path = tmp_path / "survey.sav"
+    pyreadstat.write_sav(
+        frame,
+        str(path),
+        variable_value_labels={"region": {1: "North", 2: "South", 3: "East", 99: "Refused"}},
+        missing_ranges={"region": [99]},
+    )
+
+    [table] = read_data_file(path).tables
+
+    region = next(column for column in table.columns if column.name == "region")
+    assert region.values[:5] == [None] * 5
+    assert region.value_labels["99"] == "Refused (missing value)"
+
+
+def test_a_long_label_is_a_label_and_only_a_label_that_asks_is_a_question(tmp_path: Path) -> None:
+    path = tmp_path / "vitals.sav"
+    long = (
+        "Systolic blood pressure measured at the baseline visit after five minutes at rest (mmHg)"
+    )
+    pyreadstat.write_sav(_survey(), str(path), column_labels=["Id", "Region", long, "Ticked?"])
+
+    columns = {column.name: column for column in read_data_file(path).tables[0].columns}
+
+    assert columns["score"].label == long
+    assert columns["q5_alpha"].question == "Ticked?"
+
+
+def test_an_open_document_sheet_expands_repeats_only_within_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = _ods_row("id", "visits") + _ods_row("A", "5", repeat=1500)
+    # Formatting runs an empty row to the sheet's millionth row.
+    rows += (
+        '<table:table-row table:number-rows-repeated="1048000">'
+        "<table:table-cell/></table:table-row>"
+    )
+    path = tmp_path / "visits.ods"
+    _ods(path, rows)
+
+    [table] = read_data_file(path).tables
+    assert table.row_count == 1500
+
+    bomb = tmp_path / "bomb.ods"
+    _ods(
+        bomb,
+        '<table:table-row><table:table-cell table:number-columns-repeated="49000000"/>'
+        "<table:table-cell><text:p>x</text:p></table:table-cell></table:table-row>",
+    )
+    monkeypatch.setattr(data_files, "MAX_CELLS", 1_000_000)
+    with pytest.raises(DataFileTooLargeError):
+        read_data_file(bomb)
+
+
+def test_open_document_text_keeps_its_spaces_breaks_and_times(tmp_path: Path) -> None:
+    rows = _ods_row("id", "note", "at")
+    for row in range(25):
+        rows += (
+            f'<table:table-row><table:table-cell office:value-type="float" office:value="{row}"/>'
+            '<table:table-cell><text:p>two<text:s text:c="2"/>spaces<text:line-break/>next'
+            "</text:p></table:table-cell>"
+            '<table:table-cell office:value-type="time" office:time-value="PT10H30M00S"/>'
+            "</table:table-row>"
+        )
+    path = tmp_path / "notes.ods"
+    _ods(path, rows)
+
+    columns = {column.name: column for column in read_data_file(path).tables[0].columns}
+
+    assert columns["note"].values[0] == "two  spaces\nnext"
+    assert columns["at"].values[0] == "10:30:00"
+
+
+def test_json_beyond_a_table_is_kept_and_bad_json_is_read_as_text(tmp_path: Path) -> None:
+    records = [{"order": f"O{row}", "amount": row * 2.5} for row in range(30)]
+    wrapped = tmp_path / "export.json"
+    wrapped.write_text(json.dumps({"title": "Spring export", "summary": "Orders", "rows": records}))
+    commented = tmp_path / "tsconfig.json"
+    commented.write_text('{\n  // a comment\n  "strict": true\n}')
+    lines = tmp_path / "events.jsonl"
+    lines.write_text("\n".join([*(json.dumps(record) for record in records), "not json"]))
+    utf16 = tmp_path / "wide.json"
+    utf16.write_bytes(json.dumps(records).encode("utf-16"))
+
+    read = read_data_file(wrapped)
+    assert read.tables[0].row_count == 30
+    assert "Spring export" in read.pages[1]
+    assert read_data_file(commented).tables == []
+    assert "a comment" in read_data_file(commented).pages[0]
+    assert read_data_file(lines).tables[0].row_count == 30
+    assert read_data_file(utf16).tables[0].row_count == 30
+
+
+def test_json_records_count_the_cells_they_fill_and_keep_colliding_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = [{"id": row, "attrs": {f"k{row}": row}} for row in range(400)]
+    sparse = tmp_path / "events.jsonl"
+    sparse.write_text("\n".join(json.dumps(event) for event in events))
+    clash = tmp_path / "clash.json"
+    clash.write_text(json.dumps([{"a.b": 1, "a": {"b": 2}}] * 25))
+    monkeypatch.setattr(data_files, "MAX_CELLS", 1_000)
+
+    # 400 rows of 401 columns, but 800 filled cells.
+    assert read_data_file(sparse).tables[0].row_count == 400
+    columns = {column.name: column for column in read_data_file(clash).tables[0].columns}
+    assert columns["a.b"].values[0] == 1.0
+    assert columns["a.b (nested)"].values[0] == 2.0
+
+
+def test_large_integers_and_long_decimals_keep_their_digits(tmp_path: Path) -> None:
+    table = pa.table(
+        {
+            "order": pa.array([9007199254740993 + row for row in range(25)], pa.int64()),
+            "amount": pa.array([Decimal("12345678901234567.89")] * 25, pa.decimal128(20, 2)),
+            "when": pa.array(
+                [{"at": datetime(2024, 1, 1, 12)} for _ in range(25)],
+                pa.struct([("at", pa.timestamp("s"))]),
+            ),
+        }
+    )
+    path = tmp_path / "orders.parquet"
+    cast(Any, pq).write_table(table, path)
+
+    columns = {column.name: column for column in read_data_file(path).tables[0].columns}
+
+    assert columns["order"].values[0] == "9007199254740993"
+    assert columns["amount"].values[0] == "12345678901234567.89"
+    assert columns["when"].values[0] == '{"at": "2024-01-01T12:00:00"}'
+
+
+def test_a_column_of_lists_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "lists.parquet"
+    cast(Any, pq).write_table(pa.table({"values": [[1, 2, 3]] * 25}), path)
+
+    with pytest.raises(DataFileTooLargeError, match="holds lists"):
+        read_data_file(path)
+
+
+def test_json_that_is_no_table_is_a_document(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"theme": "dark"}))
+    file = LocalFileSource(path).list_files()[0]
+
+    parsed = BuiltinTextOcrProvider().parse(file, OcrOptions())
+
+    assert document_row("g", file, parsed)["kind"] == "document"
