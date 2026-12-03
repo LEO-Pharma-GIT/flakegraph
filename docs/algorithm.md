@@ -503,12 +503,32 @@ trace records both the kept `columns` and the `rejected_columns`.
 A sheet of records - one row per respondent, sample or sale, one column per
 variable - answers questions by counting, averaging and comparing its values,
 which no reading of its rows as text can do. Every worksheet and every CSV or
-TSV file is tested for this shape, without a model: a header row among its
-first ten rows, at least 20 records and two columns, each column holding one
-kind of value (numbers or text) in 95% of its cells and nine columns in ten
-doing so, few cells past the header's columns, little prose (long cells under
-a tenth of the filled ones), and no chart or picture on the sheet. A sheet
-that passes is kept as a **data table** (`data_tables`, `data_columns`,
+TSV file is tested for this shape, without a model:
+
+- a header row among its first ten rows - the one whose records pass with the
+  most named columns, so title rows above it are passed over. A header names
+  at least two columns, repeats at most a fifth of its names (repeats are
+  numbered), and has no number for a name but a year; a column it leaves
+  blank that the body fills is kept as "column N";
+- at least 20 records, each column holding one kind of value (numbers, or
+  text) in 95% of its filled cells - all columns doing so but one in ten, in a
+  table of five or more;
+- few cells past the header's columns (2%), and fewer than half its columns
+  free text (a comment or quote column beside records is a `text` column);
+- no total or subtotal row and no rows of one label between blocks of records,
+  which mark a report whose rows would count twice;
+- no chart on the sheet (a logo or picture does not matter).
+
+Cells are read as people write them: blanks include "NA", "n/a", "-" and the
+like; numbers may carry a currency or percent sign and thousands separators, or
+use a decimal comma; a censored measurement ("<0.05") is no value in a numeric
+column; a number with a meaningful leading zero or more than 15 digits (a
+postcode, an order number) keeps its text; dates - ISO, day first with points,
+with slashes either way round once a column settles which, and Excel cells
+formatted as dates - become ISO dates in a `date` column. A delimited file's
+delimiter is the one that splits its first records into the same number of
+fields most often, and quoted fields keep their line breaks. A sheet that
+passes is kept as a **data table** (`data_tables`, `data_columns`,
 `data_values`; `KG_DATA_TABLE`, `KG_DATA_COLUMN`, `KG_DATA_VALUE`): each column
 with its role - `identifier`, `weight`, `flag` (a ticked option), `dimension` (a
 category or code), `measure`, or `text` - and its profile (how many rows
@@ -518,8 +538,14 @@ table and a question reads only the columns it uses.
 
 A codebook anywhere in the workbook explains it: a sheet with a column whose
 values are mostly the table's column names, an optional column of short
-codes, and text that either changes with the code (a value's label: 1 =
-Germany) or stays the same for the variable (its label and question). Columns
+whole-number codes, and text that either changes with the code (a value's
+label: 1 = Germany) or stays the same for the variable (its label and
+question). It gives each variable a row, or one per code - at most 60 - so a
+long table of records ("timestamp, variable, value") is never taken for one.
+A column's role comes from its name and values: a survey weight is named as
+one ("weight", "final_weight", "wgt") and averages about one, an identifier is
+named as one or is a first column of unique values, a column named with a unit
+("dose_mg") is a measure, and a whole-number column of few values a code. Columns
 answering one question, or sharing a name's shortest common stem, form a group.
 
 A data table with at least 10,000 filled cells, half of them numbers - or with

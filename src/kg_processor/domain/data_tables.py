@@ -16,7 +16,8 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 DataValue = float | str | None
-ColumnType = Literal["number", "text", "empty"]
+# A date column holds ISO dates ("2024-03-15", or with a time "2024-03-15T10:30:00").
+ColumnType = Literal["number", "text", "date", "empty"]
 # What a column is for when a question is answered against its table:
 #   identifier - names each row (a respondent or record number); never aggregated
 #   weight     - a survey weight each row counts with

@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from kg_processor.adapters.ocr.fallback import FallbackOcrProvider
+from kg_processor.domain.data_tables import DataColumn, DataTable
 from kg_processor.domain.documents import InputFile, ParsedAsset, ParsedDocument, ParsedPage
 from kg_processor.ports.ocr import NoTextReadError, OcrOptions, OcrProvider
 
@@ -560,3 +561,25 @@ def test_pictures_are_not_carried_when_the_parsers_page_differently(tmp_path: Pa
     result = _provider(primary, secondary, minimum=80).parse(_file(tmp_path), OcrOptions())
 
     assert result.assets == []
+
+
+def test_fallback_keeps_a_primary_that_read_data_tables(tmp_path: Path) -> None:
+    """A workbook's data tables outweigh a near-empty sheet beside them."""
+
+    table = DataTable(
+        name="Data",
+        page_number=1,
+        row_count=1,
+        columns=[DataColumn(position=0, name="x", type="number", role="measure", values=[1.0])],
+    )
+    sparse = _document("x", "y", provider="builtin_text").model_copy(
+        update={"data_tables": [table]}
+    )
+    primary = _StubOcr(sparse)
+    secondary = _StubOcr(_document("recognized text", provider="mineru_internal"))
+
+    result = _provider(primary, secondary, minimum=80).parse(_file(tmp_path), OcrOptions())
+
+    assert secondary.calls == 0
+    assert result.data_tables == [table]
+    assert result.provider_metadata["fallback_ocr"]["reason"] == "primary_read_data_tables"

@@ -27,6 +27,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from kg_processor.domain.data_tables import (
     ColumnRole,
@@ -41,18 +42,32 @@ MIN_ROWS = 20
 MIN_COLUMNS = 2
 # The header is one of a sheet's first rows; rows above it are titles.
 _HEADER_SEARCH_ROWS = 10
-# A column holds one kind of value when this share of its cells do, and a
-# sheet is a table when this share of its columns hold one kind.
+# A column holds one kind of value when this share of its cells do. A sheet is
+# a table when its columns do, but for one in ten (one in a table of five or
+# more): a lab's "<0.05" or a ledger's "n/a" among numbers is no layout.
 _COLUMN_CONSISTENCY = 0.95
-_TABLE_CONSISTENCY = 0.9
+_INCONSISTENT_COLUMN_SHARE = 0.1
+_INCONSISTENT_COLUMN_MIN_COLUMNS = 5
 # Cells past the header's columns, as a share of the filled cells, that a table
 # may carry (a stray total, a note) before the sheet reads as a layout instead.
 _STRAY_SHARE = 0.02
-# A cell this long, or of this many words, is prose; a sheet whose filled cells
-# are this much prose is read as text (quotes, comments, a narrative).
+# A cell this long, or of this many words, is prose. A column whose cells are
+# this much prose is free text (comments, quotes); a sheet whose columns are at
+# least half free text is read as text, not as records.
 _PROSE_CHARACTERS = 80
 _PROSE_WORDS = 12
-_PROSE_SHARE = 0.1
+_PROSE_COLUMN_SHARE = 0.3
+_PROSE_COLUMNS = 0.5
+# A header cell left blank still names a column the body fills this much (a
+# data frame's unnamed index, say).
+_UNNAMED_FILL = 0.5
+# A header may repeat this share of its names; repeats are numbered.
+_REPEATED_NAMES = 0.2
+# Rows of a single text cell label blocks of records when a table of at least
+# this many columns has at least this many of them.
+_BLOCK_LABEL_MIN_COLUMNS = 3
+_BLOCK_LABELS = 2
+_MONTHS = 12
 # A table is described rather than read when it has this many filled cells and
 # at least this share of them are numbers.
 DESCRIBE_MIN_CELLS = 10_000
@@ -76,8 +91,10 @@ _CODEBOOK_TABLE_SHARE = 0.3
 _CODEBOOK_OWN_SHARE = 0.5
 # ... though naming this many of them is enough, however wide the table.
 _CODEBOOK_ENOUGH = 5
-# A codebook has a header and at least one row.
+# A codebook has a header and at least one row, and a few rows per variable -
+# one per code - where a long table of records has many.
 _CODEBOOK_MIN_ROWS = 2
+_CODEBOOK_ROWS_PER_VARIABLE = 60
 # A codebook's code column is mostly short codes.
 _CODE_CHARACTERS = 12
 _CODE_SHARE = 0.8
@@ -87,13 +104,62 @@ _DESCRIPTION_VALUE_LABELS = 8
 _DESCRIPTION_TEXT = 160
 
 _NUMBER_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+# Numbers as people write them: with a currency or percent sign, thousands
+# separated by commas (1,234.50) or by points with a decimal comma (1.234,50),
+# or a decimal comma alone (12,5).
+_CURRENCY_RE = re.compile(r"^[$€£¥₹]\s*|\s*(?:[$€£¥₹%]|EUR|USD|GBP|CHF|DKK|SEK|NOK)$")
+_GROUPED_POINT_RE = re.compile(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
+_GROUPED_COMMA_RE = re.compile(r"[+-]?\d{1,3}(?:\.\d{3})+(?:,\d+)?")
+_DECIMAL_COMMA_RE = re.compile(r"[+-]?\d+,(?:\d{1,2}|\d{4,})")
+# A number written with a meaningful leading zero (a postcode, "007") or more
+# digits than a float keeps (an order number) is a code, kept as its text.
+_CODE_TEXT_RE = re.compile(r"[+-]?0\d|.*\d{16}")
+# What a blank is written as in exported data.
+_MISSING = frozenset(
+    {"na", "n/a", "#n/a", "null", "none", "nan", "-", "--", ".", "nd", "n.d.", "missing", "?"}
+)
+# A row that totals the rows above it, or names the block below it, marks a
+# report's layout: its rows are not all records.
+_TOTAL_RE = re.compile(
+    r"^(?:grand\s+|sub)?totals?\b|^sum\b|^all\b|^σ|^gesamt|^insgesamt|^summe|^i alt", re.IGNORECASE
+)
 _IDENTIFIER_RE = re.compile(
-    r"(?:^|[_\s.-])(?:id|uid|uuid|respid|resp_id|respondent(?:_?id)?|record(?:_?id)?|serial|case(?:_?id)?)$",
+    r"(?:^|[_\s.-])(?:id|uid|uuid|respid|resp_id|respondent(?:_?id)?|record_?id|serial|case_?id"
+    r"|[a-z]+[_\s.-](?:no|nr|num)"
+    r"|(?:record|case|order|sample|patient|subject|invoice|ticket|item|account|customer)"
+    r"[_\s.-]?number)$",
     re.IGNORECASE,
 )
+# A survey weight is named as one: "weight", "wgt", "final_weight", "w_total".
+# A measured weight ("birth_weight", "sample_weight_g") is not.
 _WEIGHT_RE = re.compile(
-    r"(?:^|[_\s.-])(?:weight|weighting|wgt|wght|wt)(?:$|[_\s.-]|\d)", re.IGNORECASE
+    r"^(?:(?:final|survey|sample|design|base|post|trim(?:med)?|strat|rake|raking|cal(?:ibrated)?)"
+    r"[_\s.-]?)*(?:weight|weights|weighting|wgt|wght|wt)"
+    r"(?:[_\s.-]?(?:\d+|w\d+|wave\d*|final|total|factor|var|tot))*$",
+    re.IGNORECASE,
 )
+_YEAR_RE = re.compile(r"1[89]\d\d|2[01]\d\d")
+# A censored measurement - below or above what an assay reports ("<0.05",
+# "> 1000") - is no number, but no sign that a column of numbers is text.
+_CENSORED_RE = re.compile(r"[<>≤≥]\s*=?\s*[\d.,]+.*")
+# A column named with a unit ("dose_mg", "length (cm)", "price_eur") holds a
+# quantity, however few its values.
+_UNIT_RE = re.compile(
+    r"(?:[_\s.(-])(?:mg|g|kg|µg|ug|ml|l|mm|cm|m|km|s|sec|secs|min|mins|h|hrs|hours|days|"
+    r"eur|usd|gbp|chf|dkk|sek|nok|pct|percent|%|°c|degc|hpa|bpm|mmhg|kcal|kwh)\)?$",
+    re.IGNORECASE,
+)
+# Dates as data files write them: ISO (2024-03-15, 2024-03-15T10:30:00,
+# 2024/03/15), day first with points (15.03.2024), and with slashes either way
+# round when a column's values settle which.
+_ISO_DATE_RE = re.compile(
+    r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?"
+    r"(?:Z|[+-]\d{2}:?\d{2})?"
+)
+_DOTTED_DATE_RE = re.compile(
+    r"(\d{1,2})\.(\d{1,2})\.(\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?"
+)
+_SLASHED_DATE_RE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?")
 
 
 @dataclass
@@ -129,6 +195,24 @@ class _Codebook:
 
 
 @dataclass
+class ColumnSource:
+    """One column as a file gives it: its values and what is known of their meaning.
+
+    A sheet's columns come from its cells and its codebook; a statistical or
+    columnar file's from its own schema and labels. ``level`` is the
+    measurement level a file declares - "nominal", "ordinal" or "scale" - when
+    it does.
+    """
+
+    name: str
+    values: list[DataValue]
+    label: str | None = None
+    question: str | None = None
+    value_labels: dict[str, str] = field(default_factory=dict)
+    level: str | None = None
+
+
+@dataclass
 class DataTableRead:
     """What a file's sheets hold as data, and which pages read as descriptions."""
 
@@ -147,8 +231,6 @@ def read_data_tables(sheets: Sequence[SheetGrid], file_name: str) -> DataTableRe
     codebook_pages: set[int] = set()
     for candidate in candidates:
         codebook, codebook_page = _find_codebook(candidate, sheets)
-        if codebook_page is not None and codebook_page == candidate.grid.page_number:
-            continue
         table = _table(candidate, codebook)
         tables.append(table)
         if codebook_page is not None:
@@ -199,6 +281,44 @@ def column_profile(values: Sequence[DataValue]) -> dict[str, object]:
     }
 
 
+def table_from_columns(
+    name: str,
+    page_number: int,
+    columns: Sequence[ColumnSource],
+    *,
+    labels_from: str | None = None,
+) -> DataTable:
+    """A data table from the columns a typed data file declares.
+
+    Statistical and columnar formats (SPSS, Stata, SAS, Parquet, JSON records)
+    are tables by construction; their columns' types, roles and groups are
+    inferred as a sheet's are. ``labels_from`` says where the labels came from
+    (the file's own metadata, say), as a sheet's codebook does.
+    """
+
+    built = [_typed_column(index, source) for index, source in enumerate(columns)]
+    _assign_groups(built)
+    filled = sum(1 for column in built for value in column.values if value is not None)
+    numeric = sum(1 for column in built for value in column.values if isinstance(value, float))
+    return DataTable(
+        name=name,
+        sheet=None,
+        page_number=page_number,
+        row_count=max((len(source.values) for source in columns), default=0),
+        columns=built,
+        codebook=labels_from,
+        described=_described(filled, numeric),
+    )
+
+
+def _described(filled: int, numeric: int) -> bool:
+    """Whether a table is too large to read row by row, and reads as its description."""
+
+    return filled >= DESCRIBE_ALWAYS_CELLS or (
+        filled >= DESCRIBE_MIN_CELLS and numeric >= _DESCRIBE_NUMERIC_SHARE * filled
+    )
+
+
 def describe_data_table(table: DataTable, file_name: str) -> str:
     """The text a described table's page reads as: its size, columns and codes."""
 
@@ -208,7 +328,8 @@ def describe_data_table(table: DataTable, file_name: str) -> str:
         "questions by counting, averaging and comparing them."
     ]
     if table.codebook:
-        lines.append(f'What the columns and codes mean comes from the sheet "{table.codebook}".')
+        source = f'the sheet "{table.codebook}"' if table.sheet else table.codebook
+        lines.append(f"What the columns and codes mean comes from {source}.")
     weights = [column.name for column in table.columns if column.role == "weight"]
     if weights:
         lines.append(f"Weight column: {', '.join(weights)}.")
@@ -271,33 +392,100 @@ def _short(text: str, limit: int = _DESCRIPTION_TEXT) -> str:
 
 
 def _candidate(grid: SheetGrid) -> _Candidate | None:
-    """The sheet as a header and records, when it reads as a data table."""
+    """The sheet as a header and records, when it reads as a data table.
+
+    Each of the first rows that reads as a header is tried, and the one whose
+    records pass with the most columns is the header: a title row of two
+    cells ("Exported: 2024") reads as a header too, but its records do not.
+    """
 
     if grid.drawings:
         return None
     rows = [row for row in grid.rows if any(cell.strip() for cell in row)]
-    header_index = next(
-        (index for index, row in enumerate(rows[:_HEADER_SEARCH_ROWS]) if _is_header(row)),
-        None,
+    best: _Candidate | None = None
+    best_named = 0
+    for header_index, header_row in enumerate(rows[:_HEADER_SEARCH_ROWS]):
+        if not _is_header(header_row):
+            continue
+        body = rows[header_index + 1 :]
+        if len(body) < MIN_ROWS:
+            break
+        positions = _header_positions(header_row, body)
+        if len(positions) < MIN_COLUMNS:
+            continue
+        census = _census(body, set(positions))
+        if not census.records() or _report_layout(body):
+            continue
+        named = sum(
+            1 for index in positions if index < len(header_row) and header_row[index].strip()
+        )
+        if best is None or (named, len(positions)) > (best_named, len(best.positions)):
+            best_named = named
+            best = _Candidate(
+                grid=grid,
+                header=_column_names(header_row, positions),
+                positions=positions,
+                body=body,
+                numeric_cells=census.numeric,
+                filled_cells=census.filled,
+            )
+    return best
+
+
+def _header_positions(header: list[str], body: list[list[str]]) -> list[int]:
+    """The columns a header names, and those it leaves blank that the body fills."""
+
+    width = max(len(header), *(len(row) for row in body))
+    filled = Counter(
+        index for row in body for index, cell in enumerate(row) if not _blank(cell.strip())
     )
-    if header_index is None:
-        return None
-    header_row = rows[header_index]
-    positions = [index for index, cell in enumerate(header_row) if cell.strip()]
-    body = rows[header_index + 1 :]
-    if len(positions) < MIN_COLUMNS or len(body) < MIN_ROWS:
-        return None
-    census = _census(body, set(positions))
-    if not census.records():
-        return None
-    return _Candidate(
-        grid=grid,
-        header=[header_row[index].strip() for index in positions],
-        positions=positions,
-        body=body,
-        numeric_cells=census.numeric,
-        filled_cells=census.filled,
-    )
+    return [
+        index
+        for index in range(width)
+        if (index < len(header) and header[index].strip())
+        or filled[index] >= _UNNAMED_FILL * len(body)
+    ]
+
+
+def _column_names(header: list[str], positions: list[int]) -> list[str]:
+    """Each column's name: its header cell, numbered when repeated or left blank."""
+
+    names: list[str] = []
+    seen: Counter[str] = Counter()
+    for index in positions:
+        name = header[index].strip() if index < len(header) else ""
+        name = name or f"column {index + 1}"
+        seen[name.casefold()] += 1
+        names.append(name if seen[name.casefold()] == 1 else f"{name} ({seen[name.casefold()]})")
+    return names
+
+
+def _report_layout(body: list[list[str]]) -> bool:
+    """Whether the rows are a report's: totals of rows above, or labels of blocks below.
+
+    Summing such rows would count their records twice, so the sheet is read
+    as text, not kept as data.
+    """
+
+    totals = sum(1 for row in body if _TOTAL_RE.search(_first_text(row)))
+    if totals > 0:
+        return True
+    width = max(len([cell for cell in row if cell.strip()]) for row in body)
+    if width < _BLOCK_LABEL_MIN_COLUMNS:
+        return False
+    # A row of one text cell between records labels the block below it.
+    single = [
+        index
+        for index, row in enumerate(body[:-1])
+        if len([cell for cell in row if cell.strip()]) == 1
+        and _number(_first_text(row)) is None
+        and not _blank(_first_text(row))
+    ]
+    return len(single) >= _BLOCK_LABELS
+
+
+def _first_text(row: list[str]) -> str:
+    return next((cell.strip() for cell in row if cell.strip()), "")
 
 
 @dataclass
@@ -307,23 +495,33 @@ class _Census:
     filled: int = 0
     stray: int = 0
     numeric: int = 0
-    prose: int = 0
     kinds: dict[int, Counter[str]] = field(default_factory=lambda: defaultdict(Counter))
 
     def records(self) -> bool:
-        """Whether the body reads as records: few strays, little prose, consistent columns."""
+        """Whether the body reads as records: few strays, consistent columns, not all prose."""
 
         if self.filled == 0 or self.stray > _STRAY_SHARE * self.filled:
             return False
-        if self.prose >= _PROSE_SHARE * self.filled:
-            return False
         used = [counts for counts in self.kinds.values() if counts]
-        consistent = sum(
+        if not used:
+            return False
+        prose = sum(
+            1 for counts in used if counts["prose"] >= _PROSE_COLUMN_SHARE * sum(counts.values())
+        )
+        if prose >= _PROSE_COLUMNS * len(used):
+            return False
+        inconsistent = sum(
             1
             for counts in used
-            if max(counts.values()) >= _COLUMN_CONSISTENCY * sum(counts.values())
+            if counts["number"] < _COLUMN_CONSISTENCY * sum(counts.values())
+            and counts["number"] > (1 - _COLUMN_CONSISTENCY) * sum(counts.values())
         )
-        return bool(used) and consistent >= _TABLE_CONSISTENCY * len(used)
+        allowed = (
+            max(1, math.floor(_INCONSISTENT_COLUMN_SHARE * len(used)))
+            if len(used) >= _INCONSISTENT_COLUMN_MIN_COLUMNS
+            else 0
+        )
+        return inconsistent <= allowed
 
 
 def _census(body: list[list[str]], wanted: set[int]) -> _Census:
@@ -337,25 +535,36 @@ def _census(body: list[list[str]], wanted: set[int]) -> _Census:
             if index not in wanted:
                 census.stray += 1
                 continue
-            kind = "number" if _NUMBER_RE.fullmatch(value) else "text"
-            census.kinds[index][kind] += 1
-            if kind == "number":
+            if _blank(value):
+                continue
+            if _number(value) is not None:
+                census.kinds[index]["number"] += 1
                 census.numeric += 1
             elif len(value) >= _PROSE_CHARACTERS or len(value.split()) >= _PROSE_WORDS:
-                census.prose += 1
+                census.kinds[index]["prose"] += 1
+            else:
+                census.kinds[index]["text"] += 1
     return census
 
 
 def _is_header(row: list[str]) -> bool:
-    """A header names at least two columns, each once, and none is a number."""
+    """A header names at least two columns, mostly each once, and not only with numbers.
+
+    A name may be a year heading its column beside names that are words; any
+    other number makes the row a record.
+    """
 
     names = [cell.strip() for cell in row if cell.strip()]
     if len(names) < MIN_COLUMNS:
         return False
-    if any(_NUMBER_RE.fullmatch(name) for name in names):
+    numbers = [name for name in names if _NUMBER_RE.fullmatch(name)]
+    if len(numbers) == len(names) or any(not _YEAR_RE.fullmatch(name) for name in numbers):
+        return False
+    # A date names no column: a row holding one is a record.
+    if _dates(names) is not None:
         return False
     folded = [name.casefold() for name in names]
-    return len(set(folded)) == len(folded)
+    return len(folded) - len(set(folded)) <= max(1, _REPEATED_NAMES * len(folded))
 
 
 def _table(candidate: _Candidate, codebook: _Codebook | None) -> DataTable:
@@ -366,10 +575,6 @@ def _table(candidate: _Candidate, codebook: _Codebook | None) -> DataTable:
         )
     ]
     _assign_groups(columns)
-    described = candidate.filled_cells >= DESCRIBE_ALWAYS_CELLS or (
-        candidate.filled_cells >= DESCRIBE_MIN_CELLS
-        and candidate.numeric_cells >= _DESCRIBE_NUMERIC_SHARE * candidate.filled_cells
-    )
     name = candidate.grid.name or "table"
     return DataTable(
         name=name,
@@ -378,7 +583,7 @@ def _table(candidate: _Candidate, codebook: _Codebook | None) -> DataTable:
         row_count=len(candidate.body),
         columns=columns,
         codebook=codebook.sheet if codebook else None,
-        described=described,
+        described=_described(candidate.filled_cells, candidate.numeric_cells),
     )
 
 
@@ -390,46 +595,145 @@ def _column(
     codebook: _Codebook | None,
 ) -> DataColumn:
     raw = [(row[position].strip() if position < len(row) else "") for row in body]
-    values: list[DataValue] = [_value(cell) for cell in raw]
+    # A column of codes written as numbers ("007", an 18-digit order number)
+    # keeps them as text: as floats they would merge or lose their zeros.
+    codes = any(_CODE_TEXT_RE.match(cell) and _number(cell) is not None for cell in raw)
+    values: list[DataValue] = [
+        None if _blank(cell) else cell if codes else _value(cell) for cell in raw
+    ]
+    key = name.casefold()
+    return _typed_column(
+        index,
+        ColumnSource(
+            name=name,
+            values=values,
+            label=codebook.labels.get(key) if codebook else None,
+            question=codebook.questions.get(key) if codebook else None,
+            value_labels=dict(codebook.value_labels.get(key, {})) if codebook else {},
+        ),
+    )
+
+
+def _typed_column(index: int, source: ColumnSource) -> DataColumn:
+    """A column from its values and what is known of their meaning."""
+
+    values = list(source.values)
     present = [value for value in values if value is not None]
     numbers = [value for value in present if isinstance(value, float)]
-    column_type: ColumnType = (
-        "empty"
-        if not present
-        else "number"
-        if len(numbers) >= _COLUMN_CONSISTENCY * len(present)
-        else "text"
+    censored = sum(
+        1 for value in present if isinstance(value, str) and _CENSORED_RE.fullmatch(value)
     )
-    if column_type == "number" and len(numbers) < len(present):
-        # The odd text cell in a numeric column ("n/a", "-") is no value.
+    dates = _dates([value for value in present if isinstance(value, str)])
+    column_type: ColumnType
+    if not present:
+        column_type = "empty"
+    elif numbers and len(numbers) >= _COLUMN_CONSISTENCY * (len(present) - censored):
+        column_type = "number"
+        # The odd text cell in a numeric column ("n/a", "<0.05") is no value.
         values = [value if isinstance(value, float) else None for value in values]
-    elif column_type == "text":
+    elif dates is not None and sum(
+        1 for value in present if value in dates
+    ) >= _COLUMN_CONSISTENCY * len(present):
+        column_type = "date"
+        values = [dates.get(value) if isinstance(value, str) else None for value in values]
+    else:
+        column_type = "text"
         values = [None if value is None else _text(value) for value in values]
-    key = name.casefold()
-    labels = dict(codebook.value_labels.get(key, {})) if codebook else {}
-    label = codebook.labels.get(key) if codebook else None
-    question = codebook.questions.get(key) if codebook else None
-    role = _role(name, index, column_type, values, labels)
+    role = _role(source.name, index, column_type, values, source.value_labels)
+    # A file that declares a column's measurement level settles whether its
+    # numbers are categories or quantities.
+    if source.level == "scale" and role == "dimension" and column_type == "number":
+        role = "measure"
+    elif source.level in {"nominal", "ordinal"} and role == "measure":
+        role = "dimension"
     return DataColumn(
         position=index,
-        name=name,
-        label=label,
-        question=question,
+        name=source.name,
+        label=source.label,
+        question=source.question,
         type=column_type,
         role=role,
-        value_labels=labels,
+        value_labels=dict(source.value_labels),
         values=values,
     )
 
 
 def _value(cell: str) -> DataValue:
-    if not cell:
+    if _blank(cell):
         return None
-    if _NUMBER_RE.fullmatch(cell):
-        number = float(cell)
-        # A number too large for a float ("1e999") stays as its text.
-        return number if math.isfinite(number) else cell
-    return cell
+    number = _number(cell)
+    return cell if number is None else number
+
+
+def _blank(cell: str) -> bool:
+    """Whether a cell holds no value: empty, or a word for missing ("n/a", "NA", "-")."""
+
+    return not cell or cell.casefold() in _MISSING
+
+
+def _number(cell: str) -> float | None:
+    """The number a cell writes, however it is written; None when it writes none."""
+
+    text = cell.strip()
+    if not text:
+        return None
+    if not _NUMBER_RE.fullmatch(text):
+        text = _CURRENCY_RE.sub("", text).strip()
+        if _GROUPED_POINT_RE.fullmatch(text):
+            text = text.replace(",", "")
+        elif _GROUPED_COMMA_RE.fullmatch(text):
+            text = text.replace(".", "").replace(",", ".")
+        elif _DECIMAL_COMMA_RE.fullmatch(text):
+            text = text.replace(",", ".")
+        if not _NUMBER_RE.fullmatch(text):
+            return None
+    number = float(text)
+    # A number too large for a float ("1e999") is no number.
+    return number if math.isfinite(number) else None
+
+
+def _dates(texts: list[str]) -> dict[str, str] | None:
+    """Each text that writes a date, as its ISO date (and time); None when none do.
+
+    A slashed date is read day first or month first as the column's values
+    settle: one whose first part passes 12 is day first, one whose second
+    does is month first, and a column that settles neither is left as text.
+    """
+
+    if not texts:
+        return None
+    slashed = [match for text in texts if (match := _SLASHED_DATE_RE.fullmatch(text))]
+    day_first: bool | None = None
+    if slashed:
+        if any(int(match.group(1)) > _MONTHS for match in slashed):
+            day_first = True
+        elif any(int(match.group(2)) > _MONTHS for match in slashed):
+            day_first = False
+    found: dict[str, str] = {}
+    for text in set(texts):
+        iso = _iso_date(text, day_first)
+        if iso is not None:
+            found[text] = iso
+    return found or None
+
+
+def _iso_date(text: str, day_first: bool | None) -> str | None:
+    if match := _ISO_DATE_RE.fullmatch(text):
+        year, month, day, hour, minute, second = match.groups()
+    elif match := _DOTTED_DATE_RE.fullmatch(text):
+        day, month, year, hour, minute, second = match.groups()
+    elif (match := _SLASHED_DATE_RE.fullmatch(text)) and day_first is not None:
+        first, other, year, hour, minute, second = match.groups()
+        day, month = (first, other) if day_first else (other, first)
+    else:
+        return None
+    try:
+        moment = datetime(
+            int(year), int(month), int(day), int(hour or 0), int(minute or 0), int(second or 0)
+        )
+    except ValueError:
+        return None
+    return moment.date().isoformat() if hour is None else moment.isoformat()
 
 
 def _text(value: DataValue) -> str:
@@ -458,17 +762,22 @@ def _role(
 ) -> ColumnRole:
     present = [value for value in values if value is not None]
     distinct = {_text(value) for value in present}
-    if column_type == "number" and _WEIGHT_RE.search(name) and _weights(present):
+    if column_type == "number" and _WEIGHT_RE.fullmatch(name.strip()) and _weights(present):
         return "weight"
+    if column_type == "date":
+        return "dimension"
     if _IDENTIFIER_RE.search(name) or (
         index == 0
         and len(present) == len(values)
         and len(distinct) == len(values)
         and len(values) >= MIN_ROWS
+        and (column_type == "text" or all(isinstance(v, float) and v.is_integer() for v in present))
     ):
         return "identifier"
     if column_type == "number" and present and distinct <= {"0", "1"} and len(labels) <= 1:
         return "flag"
+    if column_type == "number" and not labels and _UNIT_RE.search(name):
+        return "measure"
     return _category_or_measure(column_type, present, distinct, labels)
 
 
@@ -490,6 +799,14 @@ def _category_or_measure(
     if len(labels) > 1:
         return "dimension"
     if column_type == "text":
+        # Prose is free text however few its distinct values.
+        prose = sum(
+            1
+            for value in distinct
+            if len(value) >= _PROSE_CHARACTERS or len(value.split()) >= _PROSE_WORDS
+        )
+        if prose >= _PROSE_COLUMN_SHARE * len(distinct):
+            return "text"
         return "dimension" if len(distinct) <= _DIMENSION_DISTINCT else "text"
     whole = all(isinstance(value, float) and value.is_integer() for value in present)
     if whole and len(distinct) <= _CODE_DISTINCT and not labels:
@@ -544,7 +861,8 @@ def _find_codebook(
                 continue
             matches = len(values & names)
             if (
-                matches
+                _codebook_shaped(body, column)
+                and matches
                 >= max(
                     _CODEBOOK_MIN_MATCHES, min(_CODEBOOK_ENOUGH, _CODEBOOK_TABLE_SHARE * len(names))
                 )
@@ -556,6 +874,28 @@ def _find_codebook(
         return None, None
     _, grid, _, body, variable = best
     return _codebook(grid.name, body, variable), grid.page_number
+
+
+def _codebook_shaped(body: list[list[str]], variable: int) -> bool:
+    """Whether a sheet's rows describe variables rather than record their values.
+
+    A codebook gives a variable one row, or one per code; a long table of
+    records ("timestamp, variable, value") gives each variable a row per
+    record, and its values are no codes.
+    """
+
+    per_variable = sorted(
+        Counter(key for row in body if (key := _cell(row, variable).casefold())).values()
+    )
+    if not per_variable:
+        return False
+    median = per_variable[len(per_variable) // 2]
+    if median > _CODEBOOK_ROWS_PER_VARIABLE:
+        return False
+    width = max(len(row) for row in body)
+    coded = _code_column(body, [column for column in range(width) if column != variable])
+    # Without codes, a codebook has a row per variable.
+    return coded is not None or median <= 1
 
 
 def _codebook(sheet: str | None, body: list[list[str]], variable: int) -> _Codebook:
@@ -635,8 +975,13 @@ def _code_column(body: list[list[str]], columns: Iterable[int]) -> int | None:
         present = [value for value in values if value]
         if len(present) < 0.2 * len(values):
             continue
+        # Codes are short whole numbers: 1 = Germany, 99 = don't know.
         short = sum(
-            1 for value in present if len(value) <= _CODE_CHARACTERS and _NUMBER_RE.fullmatch(value)
+            1
+            for value in present
+            if len(value) <= _CODE_CHARACTERS
+            and _NUMBER_RE.fullmatch(value)
+            and float(value).is_integer()
         )
         share = short / len(present)
         if share >= _CODE_SHARE and (best is None or share > best[0]):

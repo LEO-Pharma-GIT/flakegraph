@@ -28,6 +28,7 @@ from kg_processor.application.document_normalization import (
 )
 from kg_processor.domain.data_tables import DataColumn, DataTable, DataValue
 from kg_processor.domain.documents import InputFile, ParsedDocument
+from kg_processor.domain.finalization import DatasetTableManifest, GraphDatasetManifest
 from kg_processor.domain.graph import GraphWriteBatch
 from kg_processor.ports.ocr import OcrOptions
 
@@ -119,15 +120,23 @@ def test_a_large_numeric_table_reads_as_its_description() -> None:
     assert read.pages[2].startswith("Codebook of the data table")
 
 
-def test_prose_and_pictures_are_not_data_tables() -> None:
+def test_free_text_beside_records_is_a_text_column_and_prose_or_pictures_are_not_tables() -> None:
     quote = "I would recommend it to every colleague because it worked for my patients."
     quotes = [["Respondent", "Country", "Quote"]]
     quotes += [[f"R{index}", "North", quote] for index in range(40)]
-    picture = SheetGrid("Chart", 2, _survey(40), drawings=True)
+    notes = [["Topic", "Note"]] + [[f"T{index}", quote] for index in range(40)]
+    picture = SheetGrid("Chart", 3, _survey(40), drawings=True)
 
-    read = read_data_tables([SheetGrid("Quotes", 1, quotes), picture], "mixed.xlsx")
+    read = read_data_tables(
+        [SheetGrid("Quotes", 1, quotes), SheetGrid("Notes", 2, notes), picture], "mixed.xlsx"
+    )
 
-    assert read.tables == []
+    # Quotes are records - one per respondent - with a free-text column; a
+    # sheet that is half prose is notes, and a sheet with a chart is a layout.
+    [table] = read.tables
+    assert table.name == "Quotes"
+    assert [column.role for column in table.columns][2] == "text"
+    assert not table.described
 
 
 def test_a_layout_with_scattered_cells_is_not_a_data_table() -> None:
@@ -320,7 +329,15 @@ def test_local_artifacts_keep_values_in_small_row_groups(tmp_path: Path) -> None
 _WORKSHEET = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
 
 
-def _write_workbook(path: Path, sheets: dict[str, list[list[str]]]) -> None:
+def _write_workbook(
+    path: Path,
+    sheets: dict[str, list[list[str]]],
+    *,
+    styles: str | None = None,
+    styled: dict[tuple[str, int, int], int] | None = None,
+) -> None:
+    """Write a minimal workbook; ``styled`` gives (sheet, row, column) cells a style index."""
+
     def column(index: int) -> str:
         letters = ""
         index += 1
@@ -329,9 +346,10 @@ def _write_workbook(path: Path, sheets: dict[str, list[list[str]]]) -> None:
             letters = chr(ord("A") + remainder) + letters
         return letters
 
-    def cell(reference: str, text: str) -> str:
+    def cell(reference: str, text: str, style: int | None = None) -> str:
         if text and text.replace(".", "", 1).isdigit():
-            return f'<c r="{reference}"><v>{text}</v></c>'
+            styled_attribute = f' s="{style}"' if style is not None else ""
+            return f'<c r="{reference}"{styled_attribute}><v>{text}</v></c>'
         return f'<c r="{reference}" t="inlineStr"><is><t>{text}</t></is></c>'
 
     names = list(sheets)
@@ -356,11 +374,17 @@ def _write_workbook(path: Path, sheets: dict[str, list[list[str]]]) -> None:
             )
             + "</Relationships>",
         )
+        if styles is not None:
+            archive.writestr("xl/styles.xml", styles)
         for index, name in enumerate(names, start=1):
             rows = "".join(
                 f'<row r="{number}">'
                 + "".join(
-                    cell(f"{column(position)}{number}", text)
+                    cell(
+                        f"{column(position)}{number}",
+                        text,
+                        (styled or {}).get((name, number, position)),
+                    )
                     for position, text in enumerate(row)
                     if text
                 )
@@ -389,3 +413,233 @@ def test_a_variable_whose_labels_sit_in_another_column_keeps_them() -> None:
     assert visits.value_labels == {"1": "first wave", "2": "second wave"}
     region = next(column for column in table.columns if column.name == "region")
     assert region.value_labels == _REGIONS and region.label == "Region"
+
+
+def _parse_csv(tmp_path: Path, name: str, lines: list[str]) -> ParsedDocument:
+    path = tmp_path / name
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return BuiltinTextOcrProvider().parse(LocalFileSource(path).list_files()[0], OcrOptions())
+
+
+def _types(parsed: ParsedDocument) -> dict[str, tuple[str, str]]:
+    [table] = parsed.data_tables
+    return {column.name: (column.type, column.role) for column in table.columns}
+
+
+def test_numbers_are_read_as_people_write_them(tmp_path: Path) -> None:
+    lines = ["invoice_no;region;amount;discount;fee;share"]
+    lines += [
+        f"INV-{row};{['North', 'South'][row % 2]};1.234,{row % 90 + 10};"
+        f"{row % 9},5;€{row}.40;{row % 50}%"
+        for row in range(30)
+    ]
+
+    parsed = _parse_csv(tmp_path, "ledger.csv", lines)
+
+    [table] = parsed.data_tables
+    columns = {column.name: column for column in table.columns}
+    assert columns["amount"].values[0] == 1234.1
+    assert columns["discount"].values[1] == 1.5
+    assert columns["fee"].values[3] == 3.4
+    assert columns["share"].values[7] == 7.0
+    assert columns["invoice_no"].role == "identifier"
+
+
+def test_missing_markers_are_blanks_and_codes_keep_their_text(tmp_path: Path) -> None:
+    lines = ["id,zip,order,result,unit_kg"]
+    lines += [
+        f"{row},{row % 90 + 1000:05d},{10**19 + row},"
+        f"{'NA' if row % 10 == 0 else ('<0.05' if row % 7 == 0 else row * 1.5)},{row % 5 + 1}"
+        for row in range(40)
+    ]
+
+    parsed = _parse_csv(tmp_path, "lab.csv", lines)
+
+    [table] = parsed.data_tables
+    columns = {column.name: column for column in table.columns}
+    assert columns["zip"].type == "text" and columns["zip"].values[0] == "01000"
+    assert len(set(columns["order"].values)) == 40
+    assert columns["result"].type == "number"
+    assert columns["result"].values[0] is None and columns["result"].values[7] is None
+    # Named with a unit, five whole values are a quantity, not codes.
+    assert columns["unit_kg"].role == "measure"
+
+
+def test_dates_are_typed_whichever_way_they_are_written(tmp_path: Path) -> None:
+    lines = ["visit,iso,dotted,us,stamp"]
+    lines += [
+        f"V{row},2024-03-{row % 28 + 1:02d},{row % 28 + 1:02d}.03.2024,"
+        f"03/{row % 28 + 1:02d}/2024,2024-03-01 {row % 24:02d}:15"
+        for row in range(30)
+    ]
+
+    types = _types(_parse_csv(tmp_path, "visits.csv", lines))
+    parsed = _parse_csv(tmp_path, "visits.csv", lines)
+
+    assert {name: kind for name, (kind, _) in types.items()} == {
+        "visit": "text",
+        "iso": "date",
+        "dotted": "date",
+        "us": "date",
+        "stamp": "date",
+    }
+    columns = {column.name: column for column in parsed.data_tables[0].columns}
+    # Month first: the second part runs past 12.
+    assert columns["us"].values[20] == "2024-03-21"
+    assert columns["dotted"].values[1] == "2024-03-02"
+    assert columns["stamp"].values[2] == "2024-03-01T02:15:00"
+    assert columns["iso"].role == "dimension"
+
+
+def test_the_csv_delimiter_is_the_one_that_splits_records_evenly(tmp_path: Path) -> None:
+    decimal = ["time;temperature;pressure"] + [
+        f"{row},5;{row % 9 + 15},3;1016,{row % 9}" for row in range(30)
+    ]
+    quoted = ["id,amount,note"] + [f'{row},{row * 3},"line one\nline two"' for row in range(30)]
+
+    semicolons = _parse_csv(tmp_path, "sensors.csv", decimal)
+    multiline = _parse_csv(tmp_path, "notes.csv", quoted)
+
+    assert _types(semicolons)["temperature"] == ("number", "measure")
+    [table] = multiline.data_tables
+    assert table.row_count == 30
+    assert table.columns[2].values[0] == "line one\nline two"
+
+
+def test_the_header_is_the_row_whose_records_pass() -> None:
+    body = _survey(30)
+    titled = [["Report:", "Quarterly sales"], ["Exported:", "2024-04-01"], *body]
+    years = [["country", "2019", "2020", "2021"]] + [
+        [f"Country {row}", str(row), str(row * 2), str(row * 3)] for row in range(30)
+    ]
+    repeated = [["date", "value", "value", "note"]] + [
+        [f"2024-03-{row % 28 + 1:02d}", str(row), str(row * 2), "ok"] for row in range(30)
+    ]
+    unnamed = [["", "height", "group"]] + [[str(row), str(row + 150), "a"] for row in range(30)]
+
+    read = read_data_tables(
+        [
+            SheetGrid("Titled", 1, titled),
+            SheetGrid("Years", 2, years),
+            SheetGrid("Repeated", 3, repeated),
+            SheetGrid("Unnamed", 4, unnamed),
+        ],
+        "sheets.xlsx",
+    )
+
+    names = {table.name: [column.name for column in table.columns] for table in read.tables}
+    assert names["Titled"][:2] == ["resp_id", "region"]
+    assert names["Years"] == ["country", "2019", "2020", "2021"]
+    assert names["Repeated"] == ["date", "value", "value (2)", "note"]
+    assert names["Unnamed"] == ["column 1", "height", "group"]
+
+
+def test_a_report_with_totals_or_block_labels_is_not_a_data_table() -> None:
+    totals = [["area", "sales", "units"]] + [
+        [f"Area {row}", str(row * 10), str(row)] for row in range(25)
+    ]
+    totals.append(["Total", "3000", "300"])
+    blocks = [["product", "month", "sales"]]
+    for block in ("Alpha", "Beta", "Gamma"):
+        blocks.append([block, "", ""])
+        blocks += [[block.lower(), f"2024-{month:02d}", str(month * 7)] for month in range(1, 10)]
+
+    read = read_data_tables(
+        [SheetGrid("Totals", 1, totals), SheetGrid("Blocks", 2, blocks)], "report.xlsx"
+    )
+
+    assert read.tables == []
+
+
+def test_a_long_table_of_records_is_not_taken_for_a_codebook() -> None:
+    wide = [["timestamp", "temp", "humidity", "pressure"]]
+    long = [["timestamp", "variable", "value"]]
+    for row in range(40):
+        stamp = f"2024-03-01 {row // 4:02d}:{row % 4 * 15:02d}"
+        values = [f"{20 + row % 5}.5", f"{40 + row % 7}.1", f"{1010 + row % 3}.2"]
+        wide.append([stamp, *values])
+        long += [
+            [stamp, name, value]
+            for name, value in zip(("temp", "humidity", "pressure"), values, strict=True)
+        ]
+
+    read = read_data_tables(
+        [SheetGrid("Wide", 1, wide), SheetGrid("Long", 2, long)], "sensors.xlsx"
+    )
+
+    assert [table.name for table in read.tables] == ["Wide", "Long"]
+    wide_table = read.tables[0]
+    assert wide_table.codebook is None
+    assert {column.name: column.role for column in wide_table.columns}["temp"] == "measure"
+
+
+@pytest.mark.parametrize(
+    ("name", "role"),
+    [
+        ("weight", "weight"),
+        ("final_weight", "weight"),
+        ("wgt_w2", "weight"),
+        ("birth_weight", "measure"),
+        ("sample_weight_g", "measure"),
+        ("weight_kg", "measure"),
+    ],
+)
+def test_only_a_column_named_as_a_survey_weight_weights_rows(name: str, role: str) -> None:
+    rows = [["resp", name]] + [[f"R{row}", f"{0.6 + (row % 9) / 10:.2f}"] for row in range(30)]
+
+    [table] = read_data_tables([SheetGrid("Data", 1, rows)], "w.xlsx").tables
+
+    assert table.columns[1].role == role
+
+
+@pytest.mark.parametrize(
+    ("name", "role"),
+    [("sample_id", "identifier"), ("Use case", "dimension"), ("Medical record", "dimension")],
+)
+def test_identifier_names_are_names_of_identifiers(name: str, role: str) -> None:
+    rows = [["group", name]] + [[f"G{row % 3}", f"V{row % 4}"] for row in range(30)]
+
+    [table] = read_data_tables([SheetGrid("Data", 1, rows)], "ids.xlsx").tables
+
+    assert table.columns[1].role == role
+
+
+_STYLES = (
+    '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+    '<numFmts count="1"><numFmt numFmtId="164" formatCode="dd/mm/yyyy\\ hh:mm"/></numFmts>'
+    '<cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/></cellXfs>'
+    "</styleSheet>"
+)
+
+
+def test_a_cell_formatted_as_a_date_reads_as_its_date(tmp_path: Path) -> None:
+    rows = [["visit", "visited", "logged", "minutes"]]
+    # 45292 is 2024-01-01; .5 of a day is noon.
+    rows += [[f"V{row}", str(45292 + row), f"{45292 + row}.5", str(row + 5)] for row in range(30)]
+    styled = {("Visits", row + 2, 1): 1 for row in range(30)}
+    styled.update({("Visits", row + 2, 2): 2 for row in range(30)})
+    workbook = tmp_path / "visits.xlsx"
+    _write_workbook(workbook, {"Visits": rows}, styles=_STYLES, styled=styled)
+
+    parsed = BuiltinTextOcrProvider().parse(LocalFileSource(workbook).list_files()[0], OcrOptions())
+
+    [table] = parsed.data_tables
+    columns = {column.name: column for column in table.columns}
+    assert columns["visited"].type == "date"
+    assert columns["visited"].values[:2] == ["2024-01-01", "2024-01-02"]
+    assert columns["logged"].values[0] == "2024-01-01T12:00:00"
+    assert columns["minutes"].type == "number"
+    assert "2024-01-01" in parsed.pages[0].markdown
+
+
+def test_a_manifest_published_before_data_tables_reads_them_as_empty() -> None:
+    manifest = GraphDatasetManifest(
+        run_id="r",
+        graph_id="g",
+        engine="spark",
+        tables={"documents": DatasetTableManifest(name="documents", row_count=0)},
+    )
+
+    assert manifest.table("data_values").row_count == 0
+    with pytest.raises(ValueError, match="missing table 'nodes'"):
+        manifest.table("nodes")
