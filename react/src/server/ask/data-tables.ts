@@ -338,17 +338,33 @@ function allowedTables(data: DataTables, documentIds?: readonly string[], tableI
 function tableHeading(table: DataTable): string {
   const weight = table.columns.find((column) => column.role === "weight");
   const file = table.documentName ? `in ${table.documentName}, ` : "";
-  const grain = table.grain ? ` (one row per ${table.grain})` : "";
   return (
     `## Data table "${table.name}" (${file}table ${table.id}, document ${table.documentId}): ` +
-    `${table.rowCount.toLocaleString("en-US")} rows${grain}, ${table.columns.length.toLocaleString("en-US")} columns` +
+    `${table.rowCount.toLocaleString("en-US")} rows, ${table.columns.length.toLocaleString("en-US")} columns` +
     (table.codebook ? `, labels from codebook "${table.codebook}"` : ", no codebook: codes are unlabelled") +
     (weight ? `, weight column ${weight.name}` : "") +
-    (table.timeColumn ? `, time column ${table.timeColumn}` : "") +
-    (table.keyColumns.length ? `, key ${table.keyColumns.join(", ")}` : "") +
-    (table.description ? `\n${table.description}${table.modelled ? " (described from its columns)" : ""}` : "") +
-    (table.measures.length ? `\nNamed measures (pass as use): ${table.measures.map((item) => `"${item.name}" - ${item.description}`).join("; ")}` : "")
+    modelLine(table) +
+    (table.measures.length
+      ? `\nMeasures proposed from its columns (pass as use; check what each counts): ${table.measures.map((item) => `"${item.name}" - ${item.description}`).join("; ")}`
+      : "")
   );
+}
+
+/**
+ * What the table's semantic model says of it, on a line of its own marked as
+ * inferred: a model wrote it from the column names and values, and the
+ * table's values, not the model, are the facts.
+ */
+function modelLine(table: DataTable): string {
+  const parts = [
+    table.description ? `"${table.description}"` : null,
+    table.grain ? `one row per ${table.grain}` : null,
+    table.timeColumn ? `time column ${table.timeColumn}` : null,
+    table.keyColumns.length ? `key ${table.keyColumns.join(", ")}` : null,
+  ].filter(Boolean);
+  if (parts.length === 0) return "";
+  const source = table.modelled ? "inferred from its columns - check against the values" : "from its column names and types";
+  return `\nModel of the table (${source}): ${parts.join("; ")}.`;
 }
 
 function describeColumn(column: DataColumn, rowCount: number): string {
@@ -621,12 +637,20 @@ function withNamedMeasure(table: DataTable, query: DataQuery): DataQuery & { mea
     const known = table.measures.map((item) => `"${item.name}"`).join(", ");
     throw new DataQueryError(`Table "${table.name}" names no measure "${query.use}".${known ? ` It names ${known}.` : ""}`);
   }
+  if (query.measure && query.measure !== named.measure) {
+    throw new DataQueryError(`"${named.name}" is a ${named.measure}; ask for a ${query.measure} without use, or use it as it is.`);
+  }
+  if (query.columns?.length && named.measure === "share" && named.values?.length && !query.values?.length) {
+    throw new DataQueryError(`"${named.name}" counts values of ${named.columns.join(", ")}; to share other columns, give the values that count without use.`);
+  }
+  // A filter the query gives on a column replaces the measure's filter on it.
+  const own = new Set((query.filters ?? []).map((filter) => filter.column.toLowerCase()));
   return {
     ...query,
     measure: named.measure,
     columns: query.columns?.length ? query.columns : named.columns,
     values: query.values?.length ? query.values : named.values,
-    filters: [...(named.filters ?? []), ...(query.filters ?? [])],
+    filters: [...(named.filters ?? []).filter((filter) => !own.has(filter.column.toLowerCase())), ...(query.filters ?? [])],
     base: query.base ?? named.base,
   };
 }
@@ -914,7 +938,8 @@ function definition(
   }
   parts.push(weight ? `weighted by ${weight.name} (the table's weight column; weighted: false for unweighted)` : "unweighted");
   const file = table.documentName ? ` in ${table.documentName}` : "";
-  return `Data table "${table.name}"${file} (${table.rowCount} rows): ${parts.join("; ")}.`;
+  const proposed = query.use ? `measure "${query.use}" (proposed from the columns), as ` : "";
+  return `Data table "${table.name}"${file} (${table.rowCount} rows): ${proposed}${parts.join("; ")}.`;
 }
 
 // The text of a result a citation quotes, at most.

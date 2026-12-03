@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-from typing import Protocol
+from typing import Any, Protocol
 
 from kg_processor.domain.documents import InputFile
 from kg_processor.domain.extraction import ColumnRelation, EntityMention, ExtractionObservations
@@ -44,6 +44,12 @@ class DistributedPipeline(Protocol):
         the shard's trace and skipped; without it the failure is raised, for a
         caller that still has attempts left to retry it.
         """
+        ...
+
+    def model_missing_data_tables(
+        self, prepared: PreparedDocumentShard, trace: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Model the prepared data tables a stored trace holds no model for."""
         ...
 
     def extract_window_entities(

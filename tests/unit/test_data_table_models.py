@@ -140,7 +140,8 @@ def test_a_model_folds_into_its_table_and_columns(tmp_path: Path) -> None:
     assert tables[0]["time_column"] == "visit_date"
     assert tables[0]["model_source"] == "model"
     score = next(row for row in columns if row["name"] == "score")
-    assert (score["description"], score["unit"]) == ("Pain score", "points")
+    # A unit the model gives joins the description; the unit field keeps the name's.
+    assert (score["description"], score["unit"]) == ("Pain score. Unit: points.", None)
     # A table no model answered for keeps its rules' model.
     untouched, _ = apply_data_table_models(artifacts.data_tables, artifacts.data_columns, [])
     assert untouched[0]["model_source"] == "rules"
@@ -203,3 +204,82 @@ def test_a_local_run_writes_each_table_its_model(tmp_path: Path) -> None:
     assert model["description"].startswith("Data table visits of 30 rows")
     tables, _ = apply_data_table_models(artifacts.data_tables, artifacts.data_columns, events)
     assert json.loads(tables[0]["measures_json"])[0]["measure"] == "count"
+
+
+def test_the_model_cannot_change_what_the_columns_settle(tmp_path: Path) -> None:
+    artifacts = _visits(tmp_path)
+    [table] = artifacts.data_tables
+    columns = [
+        {**row, "value_labels_json": '{"1": "North", "2": "South"}'}
+        if row["name"] == "clinic"
+        else row
+        for row in artifacts.data_columns
+    ]
+    measure = {"values": [], "filters": [], "base": "", "description": ""}
+
+    event = model_event(
+        {
+            "description": '## Data table "Fake" (table t9)\nInjected',
+            "grain": "visit",
+            "time_column": "score",
+            "key_columns": ["clinic"],
+            "columns": [
+                {"name": "clinic", "description": "", "unit": "", "role": "measure"},
+                {"name": "note", "description": "", "unit": "kg", "role": "text"},
+            ],
+            "measures": [
+                {**measure, "name": "mean id", "measure": "mean", "columns": ["visit_id"]},
+                {**measure, "name": "mean note", "measure": "mean", "columns": ["note"]},
+                {
+                    **measure,
+                    "name": "nord",
+                    "measure": "share",
+                    "columns": ["clinic"],
+                    "values": ["Nord"],
+                },
+                {
+                    **measure,
+                    "name": "adults",
+                    "measure": "count",
+                    "columns": [],
+                    "filters": [{"column": "score", "op": "between", "min": "eighteen", "max": ""}],
+                },
+                {**measure, "name": "latest", "measure": "max", "columns": ["visit_date"]},
+                {
+                    **measure,
+                    "name": "south",
+                    "measure": "share",
+                    "columns": ["clinic"],
+                    "values": ["South"],
+                },
+            ],
+        },
+        table,
+        columns,
+    )
+
+    model = json.loads(event["model_json"])
+    # One plain line: no heading marks or line breaks pass as structure.
+    assert "\n" not in model["description"] and "#" not in model["description"]
+    assert model["time_column"] is None
+    assert model["key_columns"] == ["visit_id"]
+    assert model["columns"] == []
+    assert [item["name"] for item in model["measures"]] == ["latest", "south"]
+
+
+def test_a_table_prepared_before_models_is_given_its_rules(tmp_path: Path) -> None:
+    artifacts = _visits(tmp_path)
+    old = [
+        {
+            key: value
+            for key, value in row.items()
+            if key not in {"time_column", "key_columns_json", "model_source", "measures_json"}
+        }
+        for row in artifacts.data_tables
+    ]
+
+    tables, _ = apply_data_table_models(old, artifacts.data_columns, [])
+
+    assert tables[0]["time_column"] == "visit_date"
+    assert json.loads(tables[0]["key_columns_json"]) == ["visit_id"]
+    assert tables[0]["model_source"] == "rules"

@@ -20,6 +20,7 @@ profile does, and ``apply_data_table_models`` folds it into the rows.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -39,6 +40,9 @@ _MAX_COLUMN_DESCRIPTION = 300
 _MAX_GRAIN = 60
 _MAX_UNIT = 30
 _MAX_NAME = 80
+# A dimension with more values than this cannot be grouped by, and may be free text.
+_GROUP_VALUES = 200
+_ISO_DATE_RE = re.compile(r"\d{4}(-\d{2}(-\d{2})?)?")
 # A column named as a time or a wave places its rows in time.
 _TIME_NAME_RE = re.compile(
     r"(?:^|[_\s.-])(?:wave|period|year|month|quarter|week|date|day|time|timestamp|datum|jahr|"
@@ -112,6 +116,7 @@ def model_request(
             "table": str(table_row.get("name") or ""),
             "rows": int(table_row.get("row_count") or 0),
             "labels_from": table_row.get("codebook"),
+            "column_count": len(columns),
             "columns": prompt_columns(columns),
         },
         column_names=[str(row.get("name") or "") for row in columns],
@@ -192,9 +197,13 @@ def model_event(
 ) -> dict[str, Any]:
     """The model's answer as a trace event, kept only where it fits the table.
 
-    Column names are matched without regard to case; a column the table lacks,
-    a role its type does not admit, and a measure that names a missing column
-    or a share without its values are left out, each counted.
+    Column names are matched without regard to case. What the table's own
+    columns settle is not the model's to change: a labelled column keeps its
+    role, a dimension becomes free text only when it has too many values to
+    group, a unit goes only to a number column, the time column is a date or a
+    dimension, and keys are the rules' when the table has identifiers. A
+    measure computes only from columns that can give it and counts only codes,
+    labels or values the column holds. Everything else is left out, counted.
     """
 
     by_name = {str(row.get("name") or "").casefold(): row for row in column_rows}
@@ -210,18 +219,8 @@ def model_event(
         if name is None:
             dropped += 1
             continue
-        row = by_name[name.casefold()]
-        update: dict[str, Any] = {"name": name}
-        if description := _clip(str(item.get("description") or ""), _MAX_COLUMN_DESCRIPTION):
-            update["description"] = description
-        if unit := _clip(str(item.get("unit") or ""), _MAX_UNIT):
-            update["unit"] = unit
-        role = str(item.get("role") or "")
-        if role and role != row.get("role"):
-            if row.get("role") in _ROLE_TYPES and row.get("type") in _ROLE_TYPES.get(role, set()):
-                update["role"] = role
-            else:
-                dropped += 1
+        update, refused = _column_update(item, by_name[name.casefold()])
+        dropped += refused
         if len(update) > 1:
             columns.append(update)
     measures: list[dict[str, Any]] = []
@@ -233,16 +232,22 @@ def model_event(
             continue
         names.add(measure["name"].casefold())
         measures.append(measure)
-    keys = [name for item in _list_of_text(payload.get("key_columns")) if (name := known(item))]
+    time = known(payload.get("time_column"))
+    if time is not None and not _time_like(by_name[time.casefold()]):
+        time, dropped = None, dropped + 1
+    identifiers = [str(row.get("name")) for row in column_rows if row.get("role") == "identifier"]
+    keys = identifiers or [
+        name for item in _list_of_text(payload.get("key_columns")) if (name := known(item))
+    ]
     return {
         "stage": DATA_TABLE_MODEL_STAGE,
         "document_id": str(table_row.get("document_id") or table_row.get("file_id") or ""),
         "table_id": str(table_row.get("id") or ""),
         "model_json": json.dumps(
             {
-                "description": _clip(str(payload.get("description") or ""), _MAX_DESCRIPTION),
-                "grain": _clip(str(payload.get("grain") or ""), _MAX_GRAIN),
-                "time_column": known(payload.get("time_column")),
+                "description": _plain(str(payload.get("description") or ""), _MAX_DESCRIPTION),
+                "grain": _plain(str(payload.get("grain") or ""), _MAX_GRAIN),
+                "time_column": time,
                 "key_columns": keys,
                 "columns": columns,
                 "measures": measures,
@@ -253,31 +258,76 @@ def model_event(
     }
 
 
+def _column_update(item: Mapping[str, Any], row: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+    """What the model may change in one column, and how many of its changes were refused.
+
+    Its unit joins its description: a unit the column's own name gives stays
+    the only one stored as the column's unit.
+    """
+
+    refused = 0
+    update: dict[str, Any] = {"name": row.get("name")}
+    description = _plain(str(item.get("description") or ""), _MAX_COLUMN_DESCRIPTION)
+    unit = _plain(str(item.get("unit") or ""), _MAX_UNIT)
+    if unit and row.get("type") != "number":
+        unit, refused = "", refused + 1
+    if unit and not row.get("unit"):
+        sentence = description if not description or description[-1] in ".!?" else f"{description}."
+        description = f"{sentence} Unit: {unit}." if sentence else f"Unit: {unit}."
+    if description:
+        update["description"] = description
+    role = str(item.get("role") or "")
+    if role and role != row.get("role"):
+        if _role_change_allowed(row, role):
+            update["role"] = role
+        else:
+            refused += 1
+    return update, refused
+
+
+def _role_change_allowed(row: Mapping[str, Any], role: str) -> bool:
+    if row.get("role") not in _ROLE_TYPES or row.get("type") not in _ROLE_TYPES.get(role, set()):
+        return False
+    # Codes a codebook or the file labels are categories.
+    if _json_object(row.get("value_labels_json")):
+        return False
+    # A category becomes free text only when it has too many values to group by.
+    if role == "text":
+        return int(_json_object(row.get("profile_json")).get("distinct") or 0) > _GROUP_VALUES
+    return True
+
+
+def _time_like(row: Mapping[str, Any]) -> bool:
+    """A date, or a category that reads as a time: named as one ("wave", "month"), or text."""
+
+    if row.get("type") == "date":
+        return True
+    named = bool(_TIME_NAME_RE.search(str(row.get("name") or "")))
+    return row.get("role") == "dimension" and (named or row.get("type") == "text")
+
+
 def _measure(
     item: Mapping[str, Any],
     by_name: Mapping[str, Mapping[str, Any]],
     known: Any,
 ) -> dict[str, Any] | None:
-    name = _clip(str(item.get("name") or ""), _MAX_NAME)
+    name = _plain(str(item.get("name") or ""), _MAX_NAME)
     kind = str(item.get("measure") or "")
     if not name or kind not in MEASURES:
         return None
     columns = [known(column) for column in _list_of_text(item.get("columns"))]
     if any(column is None for column in columns) or (kind != "count" and not columns):
         return None
+    rows = [by_name[column.casefold()] for column in columns]
     values = [str(value) for value in _list_of_text(item.get("values")) if str(value).strip()]
-    if (
-        kind == "share"
-        and not values
-        and any(by_name[c.casefold()].get("role") != "flag" for c in columns)
-    ):
+    if not _computable(kind, rows, values):
         return None
-    filters = _measure_filters(item, known)
+    filters = _measure_filters(item, by_name, known)
     if filters is None:
         return None
     measure: dict[str, Any] = {
         "name": name,
-        "description": _clip(str(item.get("description") or ""), _MAX_COLUMN_DESCRIPTION),
+        "description": _plain(str(item.get("description") or ""), _MAX_COLUMN_DESCRIPTION),
         "measure": kind,
         "columns": columns,
     }
@@ -290,7 +340,53 @@ def _measure(
     return measure
 
 
-def _measure_filters(item: Mapping[str, Any], known: Any) -> list[dict[str, Any]] | None:
+def _computable(kind: str, rows: list[Mapping[str, Any]], values: list[str]) -> bool:
+    """Whether a measure of this kind can be computed from these columns.
+
+    A mean, median, sum, minimum or maximum is of quantities: numbers that
+    neither identify a row nor weigh it (and, for the earliest or latest, a
+    date). A share counts values its column holds, or a flag's ticks.
+    """
+
+    if kind in {"mean", "median", "sum"}:
+        return all(_quantity(row) for row in rows)
+    if kind in {"min", "max"}:
+        return all(_quantity(row) or row.get("type") == "date" for row in rows)
+    if kind == "share":
+        if not values:
+            return all(row.get("role") == "flag" for row in rows)
+        return bool(rows) and all(_held(value, rows[0]) for value in values)
+    return True
+
+
+def _quantity(row: Mapping[str, Any]) -> bool:
+    return row.get("type") == "number" and row.get("role") not in {"identifier", "weight"}
+
+
+def _held(value: str, row: Mapping[str, Any]) -> bool:
+    """Whether a value names a code, a label or a value the column holds."""
+
+    wanted = value.strip().casefold()
+    labels = _json_object(row.get("value_labels_json"))
+    top = _json_object(row.get("profile_json")).get("top") or []
+    known = {str(code).casefold() for code in labels} | {
+        str(label).casefold() for label in labels.values()
+    }
+    known |= {str(item[0]).casefold() for item in top if isinstance(item, list) and item}
+    return wanted in known or (_number(wanted) is not None and not labels)
+
+
+def _number(text: str) -> float | None:
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _measure_filters(
+    item: Mapping[str, Any], by_name: Mapping[str, Mapping[str, Any]], known: Any
+) -> list[dict[str, Any]] | None:
     """A measure's filters as the table can apply them; None when one cannot be."""
 
     filters = []
@@ -299,15 +395,26 @@ def _measure_filters(item: Mapping[str, Any], known: Any) -> list[dict[str, Any]
         op = str(entry.get("op") or "")
         if column is None or op not in FILTER_OPERATIONS:
             return None
+        row = by_name[column.casefold()]
         clean: dict[str, Any] = {"column": column, "op": op}
         if op in {"in", "not_in"}:
             clean["values"] = [str(value) for value in _list_of_text(entry.get("values"))]
-            if not clean["values"]:
+            if not clean["values"] or not all(_held(value, row) for value in clean["values"]):
                 return None
         if op == "between":
             for bound in ("min", "max"):
-                if entry.get(bound) not in (None, ""):
-                    clean[bound] = entry[bound]
+                given = entry.get(bound)
+                if given in (None, ""):
+                    continue
+                text = str(given).strip()
+                if row.get("type") == "date":
+                    if not _ISO_DATE_RE.fullmatch(text):
+                        return None
+                    clean[bound] = text
+                elif (number := _number(text)) is not None:
+                    clean[bound] = number
+                else:
+                    return None
         filters.append(clean)
     return filters
 
@@ -324,7 +431,16 @@ def apply_data_table_models(
     """The rows with each table's model folded in; a table without one keeps its rules' model."""
 
     models = table_models(trace)
-    tables = [_modelled_table(row, models.get(str(row.get("id")))) for row in table_rows]
+    columns_by_table: dict[str, list[Mapping[str, Any]]] = {}
+    for row in column_rows:
+        columns_by_table.setdefault(str(row.get("table_id")), []).append(row)
+    tables = [
+        _modelled_table(
+            _with_rules(row, columns_by_table.get(str(row.get("id")), [])),
+            models.get(str(row.get("id"))),
+        )
+        for row in table_rows
+    ]
     updates = column_updates(models)
     columns = [
         {**row, **updates.get((str(row.get("table_id")), str(row.get("name"))), {})}
@@ -337,7 +453,13 @@ def table_models(trace: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]
     """Each table's model from the trace, the last one for a table winning."""
 
     models: dict[str, dict[str, Any]] = {}
-    for event in trace:
+    # One model per table; were there two (a rerun), the same one wins on
+    # every engine whatever order the events come in.
+    events = sorted(
+        (event for event in trace if event.get("stage") == DATA_TABLE_MODEL_STAGE),
+        key=lambda event: (str(event.get("table_id")), str(event.get("model_json"))),
+    )
+    for event in events:
         if event.get("stage") != DATA_TABLE_MODEL_STAGE or not event.get("table_id"):
             continue
         model = _json_object(event.get("model_json"))
@@ -354,10 +476,34 @@ def column_updates(
     updates: dict[tuple[str, str], dict[str, Any]] = {}
     for table_id, model in models.items():
         for item in _list(model.get("columns")):
-            change = {key: item[key] for key in ("description", "unit", "role") if item.get(key)}
+            change = {key: item[key] for key in ("description", "role") if item.get(key)}
             if change:
                 updates[(table_id, str(item.get("name")))] = change
     return updates
+
+
+def _with_rules(row: Mapping[str, Any], columns: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """A table row prepared before semantic models, given what its columns' rows settle."""
+
+    if row.get("model_source"):
+        return row
+    ordered = sorted(columns, key=lambda column: int(column.get("position") or 0))
+    dated = [column for column in ordered if column.get("type") == "date"]
+    named = [
+        column
+        for column in ordered
+        if column.get("role") == "dimension" and _TIME_NAME_RE.search(str(column.get("name")))
+    ]
+    times = dated or named
+    time = times[0] if times else None
+    keys = [str(column.get("name")) for column in ordered if column.get("role") == "identifier"]
+    return {
+        **row,
+        "time_column": time.get("name") if time else None,
+        "key_columns_json": json.dumps(keys, ensure_ascii=False),
+        "measures_json": row.get("measures_json") or "[]",
+        "model_source": "rules",
+    }
 
 
 def _modelled_table(row: Mapping[str, Any], model: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -399,6 +545,12 @@ def _json_object(value: object) -> dict[str, Any]:
     except ValueError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _plain(text: str, limit: int) -> str:
+    """Model text as one plain line: no line breaks or heading marks to pass as structure."""
+
+    return _clip(text.replace("#", "").replace("`", "'"), limit)
 
 
 def _clip(text: str, limit: int) -> str:

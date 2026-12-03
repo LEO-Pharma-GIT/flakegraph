@@ -820,7 +820,12 @@ class DistributedWorker:
             contextualized = prepared.model_copy(
                 update={
                     "document_context_entities": stored.document_context_entities,
-                    "trace": stored.trace,
+                    # A stored context from before data table models, or one
+                    # whose call failed, gains the models it lacks.
+                    "trace": [
+                        *stored.trace,
+                        *run.pipeline.model_missing_data_tables(prepared, stored.trace),
+                    ],
                 }
             )
         else:
