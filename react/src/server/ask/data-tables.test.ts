@@ -242,6 +242,11 @@ describe("share bases", () => {
     expect(result.rows[0]).toMatchObject({ count: 2, n: 3 });
     expect(result.definition).toContain("base: rows that answered");
     expect(result.notes.join(" ")).toContain("asked: 1 rows have no value");
+
+    // Asked for over every row, the share among those who answered is said beside it.
+    const everyRow = await queryDataTable(data, { table: "t1", measure: "share", columns: ["asked"], base: "all" });
+    expect(everyRow.rows[0]).toMatchObject({ count: 2, n: 4 });
+    expect(everyRow.notes.join(" ")).toContain("of the 3 that answered it, 66.67% (2)");
   });
 });
 
