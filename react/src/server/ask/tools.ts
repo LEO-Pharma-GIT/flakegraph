@@ -749,7 +749,10 @@ Name the table and columns exactly as findDataColumns returned them; give values
         period: z.enum(PERIODS).optional().describe("How a date column in groupBy groups rows; month when omitted."),
         bins: z.number().int().min(2).max(50).optional().describe("Cut a numeric measure column in groupBy into this many equal ranges."),
         weighted: z.boolean().optional(),
-        base: z.enum(["answered", "asked", "all"]).optional(),
+        base: z
+          .enum(["answered", "asked", "all"])
+          .optional()
+          .describe("Leave out: the tool takes those who answered, or for a ticked option those asked its question. all also counts rows never asked as not ticking it - only when the question asks for a share of everyone."),
         documentIds: z.array(z.string().min(1)).optional(),
       }),
       execute: async ({ documentIds, ...query }) => {
