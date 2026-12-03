@@ -508,6 +508,9 @@ describe("semantic model", () => {
     const south = await queryDataTable(modelled(), { table: "t1", use: "North visits", filters: [{ column: "region", op: "in", values: ["South"] }] });
     expect(south.rows[0]!.result).toBe(3);
     expect(south.definition).toContain('measure "North visits" (proposed from the columns), as count of rows');
+  });
+});
+
 describe("graph documents", () => {
   it("names a table's document by the id the graph gives it", async () => {
     const { graphDataTables } = await import("./data-tables");
