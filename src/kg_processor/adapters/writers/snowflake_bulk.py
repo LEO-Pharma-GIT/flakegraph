@@ -47,6 +47,10 @@ from kg_processor.application.snowflake_schema import (
     render_snowflake_schema_sql,
     split_sql_statements,
 )
+from kg_processor.application.snowflake_semantic_views import (
+    existing_table_ids,
+    publish_semantic_views,
+)
 from kg_processor.domain.graph import GraphWriteBatch
 
 _UNSAFE_STAGE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_.$=-]+")
@@ -184,6 +188,7 @@ class SnowflakeBulkWriter:
                 def commit() -> None:
                     """Publish only after the caller validates the durable lease."""
 
+                    previous = existing_table_ids(cursor, batch)
                     with snowflake_transaction(connection) as transaction:
                         if (
                             generation is not None
@@ -211,6 +216,9 @@ class SnowflakeBulkWriter:
                             transaction.execute(sql, params)
                         for sql, params in build_node_reconciliation_statements(batch):
                             transaction.execute(sql, params)
+                    # Its data tables as Snowflake tables and semantic views,
+                    # once the rows they are built from are committed.
+                    publish_semantic_views(cursor, batch, previous)
 
                 yield commit
         finally:

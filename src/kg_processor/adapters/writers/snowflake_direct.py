@@ -30,6 +30,10 @@ from kg_processor.application.snowflake_schema import (
     render_snowflake_schema_sql,
     split_sql_statements,
 )
+from kg_processor.application.snowflake_semantic_views import (
+    existing_table_ids,
+    publish_semantic_views,
+)
 from kg_processor.domain.graph import Chunk, GraphWriteBatch
 from kg_processor.domain.ids import stable_id
 
@@ -402,6 +406,7 @@ class SnowflakeDirectWriter:
 
         connection = self.connector_factory(**self.config.connect_kwargs())
         try:
+            previous = existing_table_ids(connection.cursor(), batch)
             with snowflake_transaction(connection) as cursor:
                 for statement in split_sql_statements(
                     render_snowflake_schema_sql(self.embedding_dimension)
@@ -423,6 +428,9 @@ class SnowflakeDirectWriter:
                     cursor.execute(sql, params)
                 for sql, params in build_node_reconciliation_statements(batch):
                     cursor.execute(sql, params)
+            # Its data tables as Snowflake tables and semantic views, once the
+            # rows they are built from are committed.
+            publish_semantic_views(connection.cursor(), batch, previous)
         finally:
             connection.close()
 

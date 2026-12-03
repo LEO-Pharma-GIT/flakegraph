@@ -857,8 +857,14 @@ describe("Snowflake preflight", () => {
 
 describe("Snowflake graph deletion", () => {
   const stateRoot = () => mkdtemp(path.join(tmpdir(), "fg-snow-delete-"));
-  const deleting = (uploadPrefix: string, status = "SUCCEEDED", tables: readonly string[] = GRAPH_DATA_TABLES) =>
+  const deleting = (
+    uploadPrefix: string,
+    status = "SUCCEEDED",
+    tables: readonly string[] = GRAPH_DATA_TABLES,
+    extra: Array<[string, Record<string, unknown>[]]> = [],
+  ) =>
     new RecordingSql([
+      ...extra,
       OWNED_BY_ALICE,
       ["SHOW TABLES", tables.map((name) => ({ name }))],
       ["UNION ALL", [{ table_name: "KG_NODE", row_count: 97 }, { table_name: "KG_EDGE", row_count: 0 }]],
@@ -883,6 +889,17 @@ describe("Snowflake graph deletion", () => {
     expect(removed).toEqual({ KG_NODE: 97, runs: 1, uploads: 1 });
     const cleared = sql.texts.filter((text) => text.startsWith("DELETE FROM ")).map((text) => text.split(" ")[2]);
     expect(new Set(cleared)).toEqual(new Set(GRAPH_DATA_TABLES));
+  });
+
+  it("drops the tables and semantic views its data tables were built as", async () => {
+    const sql = deleting("app/ALICE/run-1", "SUCCEEDED", GRAPH_DATA_TABLES, [
+      ["SELECT ID FROM KG_DATA_TABLE WHERE GRAPH_ID", [{ id: `data_table_${"ab".repeat(16)}` }]],
+    ]);
+
+    await Effect.runPromise(runtime(sql, viewer("ALICE"), { stateRoot: await stateRoot() }).deleteGraph("graph-1"));
+
+    expect(sql.texts).toContain(`DROP SEMANTIC VIEW IF EXISTS KG_SV_${"AB".repeat(16)}`);
+    expect(sql.texts).toContain(`DROP TABLE IF EXISTS KG_DT_${"AB".repeat(16)}`);
   });
 
   it("leaves out a graph table the schema does not have yet", async () => {
