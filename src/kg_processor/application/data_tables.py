@@ -860,14 +860,15 @@ def _find_codebook(
             if not values:
                 continue
             matches = len(values & names)
+            # The shape is checked last: it reads the whole sheet.
             if (
-                _codebook_shaped(body, column)
-                and matches
+                matches
                 >= max(
                     _CODEBOOK_MIN_MATCHES, min(_CODEBOOK_ENOUGH, _CODEBOOK_TABLE_SHARE * len(names))
                 )
                 and matches >= _CODEBOOK_OWN_SHARE * len(values)
                 and (best is None or matches > best[0])
+                and _codebook_shaped(body, column)
             ):
                 best = (matches, grid, header, body, column)
     if best is None:
