@@ -185,6 +185,9 @@ class SnowflakeBulkWriter:
                         raise ValueError("publication requires an identity and positive generation")
                     ensure_publication_fence(cursor)
 
+                # The tables that were there before, once the publication commits.
+                committed: list[list[str]] = []
+
                 def commit() -> None:
                     """Publish only after the caller validates the durable lease."""
 
@@ -216,11 +219,15 @@ class SnowflakeBulkWriter:
                             transaction.execute(sql, params)
                         for sql, params in build_node_reconciliation_statements(batch):
                             transaction.execute(sql, params)
-                    # Its data tables as Snowflake tables and semantic views,
-                    # once the rows they are built from are committed.
-                    publish_semantic_views(cursor, batch, previous)
+                    committed.append(previous)
 
                 yield commit
+                # Its data tables as Snowflake tables and semantic views, once
+                # the rows they are built from are committed and the caller has
+                # released whatever it held while committing (a publication's
+                # locks): building them can take minutes.
+                if committed:
+                    publish_semantic_views(cursor, batch, committed[0])
         finally:
             best_effort_remove_stage_prefix(cursor, connection, self.bulk_stage, prefix)
             cursor.close()

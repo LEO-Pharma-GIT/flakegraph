@@ -1982,13 +1982,27 @@ export class SnowflakeRuntime implements GraphAccessPlane {
    * Drop the Snowflake table and semantic view each of a graph's data tables
    * was built as (the Python package's application/snowflake_semantic_views.py).
    */
+  /**
+   * Drop the tables and semantic views the graph's data tables were built as.
+   * One that cannot be dropped - a role without the privilege - is logged and
+   * left: the graph's own rows are deleted either way.
+   */
   private async dropDataTableViews(graphId: string): Promise<void> {
     const rows = await this.sql.query("SELECT ID FROM KG_DATA_TABLE WHERE GRAPH_ID = ?", [graphId]);
+    const failures: string[] = [];
     for (const row of rows) {
       const key = text(row.id).replace(/^data_table_/, "").toUpperCase();
       if (!/^[0-9A-F]+$/.test(key)) continue;
-      await this.sql.query(`DROP SEMANTIC VIEW IF EXISTS KG_SV_${key}`);
-      await this.sql.query(`DROP TABLE IF EXISTS KG_DT_${key}`);
+      for (const statement of [`DROP SEMANTIC VIEW IF EXISTS KG_SV_${key}`, `DROP TABLE IF EXISTS KG_DT_${key}`]) {
+        try {
+          await this.sql.query(statement);
+        } catch (error) {
+          failures.push(`${statement}: ${messageOf(error)}`);
+        }
+      }
+    }
+    if (failures.length > 0) {
+      console.error(`Graph ${graphId}: ${failures.length} data table view(s) were not dropped: ${failures.slice(0, 3).join("; ")}`);
     }
   }
 

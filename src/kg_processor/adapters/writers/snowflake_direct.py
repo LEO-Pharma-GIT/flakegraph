@@ -406,7 +406,11 @@ class SnowflakeDirectWriter:
 
         connection = self.connector_factory(**self.config.connect_kwargs())
         try:
-            previous = existing_table_ids(connection.cursor(), batch)
+            lookup = connection.cursor()
+            try:
+                previous = existing_table_ids(lookup, batch)
+            finally:
+                lookup.close()
             with snowflake_transaction(connection) as cursor:
                 for statement in split_sql_statements(
                     render_snowflake_schema_sql(self.embedding_dimension)
@@ -430,7 +434,11 @@ class SnowflakeDirectWriter:
                     cursor.execute(sql, params)
             # Its data tables as Snowflake tables and semantic views, once the
             # rows they are built from are committed.
-            publish_semantic_views(connection.cursor(), batch, previous)
+            views = connection.cursor()
+            try:
+                publish_semantic_views(views, batch, previous)
+            finally:
+                views.close()
         finally:
             connection.close()
 

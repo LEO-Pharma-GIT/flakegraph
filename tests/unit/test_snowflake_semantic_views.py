@@ -14,6 +14,7 @@ from kg_processor.application.snowflake_semantic_views import (
     build_semantic_view_statement,
     build_table_statement,
     drop_statements,
+    existing_table_ids,
     metric_expression,
     object_names,
     publish_semantic_views,
@@ -103,6 +104,8 @@ def test_the_table_is_built_from_its_value_segments_inside_snowflake() -> None:
     assert "MAX(IFF(COLUMN_ID = 'col2', TRY_TO_DOUBLE(V::STRING), NULL)) AS C2_VISITS" in sql
     assert "TRY_TO_TIMESTAMP_NTZ(V::STRING)" in sql
     assert "col7" not in sql
+    # Parameters as every Snowflake adapter here binds them.
+    assert "v.GRAPH_ID = ? AND v.TABLE_ID = ?" in sql and "%s" not in sql
     assert params == ["g1", _TABLE_ID]
 
 
@@ -159,15 +162,110 @@ def test_a_ticked_option_is_shared_over_every_row_and_odd_measures_are_left_out(
     )
 
 
+def test_measures_count_what_ask_counts() -> None:
+    columns = [
+        *_COLUMNS,
+        _column(8, "brand", "text", "dimension", labels={"A1": "Alpha", "B2": "Beta"}),
+        _column(9, "ticked", "text", "flag"),
+    ]
+    chosen = {column.row["name"]: column for column in view_columns(_table(), columns)}
+    weight = "COALESCE(t.f_c3_weight, 0)"
+
+    # A text column's dimension holds its codes: a label is matched as its code,
+    # without regard to case or spaces.
+    brand = metric_expression(
+        {"measure": "share", "columns": ["brand"], "values": [" beta "]}, chosen, "1"
+    )
+    assert brand is not None and "UPPER(TRIM(t.d_c8_brand)) IN ('B2')" in brand
+    # A count of a column counts those who answered it.
+    assert metric_expression({"measure": "count", "columns": ["visits"]}, chosen, weight) == (
+        f"SUM(IFF(TRUE AND t.f_c2_visits IS NOT NULL, {weight}, 0))"
+    )
+    # Weighted, a row of no weight is no minimum; a weighted median is left to Ask.
+    low = metric_expression({"measure": "min", "columns": ["visits"]}, chosen, weight)
+    assert low is not None and f"{weight} > 0" in low
+    assert metric_expression({"measure": "median", "columns": ["visits"]}, chosen, weight) is None
+    assert metric_expression({"measure": "median", "columns": ["visits"]}, chosen, "1") == (
+        "MEDIAN(IFF(TRUE AND t.f_c2_visits IS NOT NULL, t.f_c2_visits, NULL))"
+    )
+    # A ticked text option compares as text.
+    ticked = metric_expression({"measure": "share", "columns": ["ticked"]}, chosen, "1")
+    assert ticked is not None and "t.d_c9_ticked <> '0'" in ticked
+    # A date bound at its own precision: "2024-03" holds all of March.
+    dated = metric_expression(
+        {
+            "measure": "count",
+            "filters": [{"column": "visited", "op": "between", "min": "2024-03", "max": "2024-03"}],
+        },
+        chosen,
+        "1",
+    )
+    assert dated is not None
+    assert "LEFT(TO_VARCHAR(t.d_c5_visited, 'YYYY-MM-DD\"T\"HH24:MI:SS'), 7) >= '2024-03'" in dated
+    assert "<= '2024-03'" in dated
+    # A bound that is no date, on a date column, is refused rather than compared as text.
+    assert (
+        metric_expression(
+            {"measure": "count", "filters": [{"column": "visited", "op": "between", "min": "x"}]},
+            chosen,
+            "1",
+        )
+        is None
+    )
+
+
+def test_metric_names_stay_distinct_and_literals_are_never_clipped() -> None:
+    long_label = "L" * 1200
+    columns = [*_COLUMNS[:1], _column(1, "region", "number", "dimension", labels={"1": long_label})]
+    measures = [
+        {"name": "Größe", "measure": "count"},
+        {"name": "größe", "measure": "count"},
+        {"name": "日本", "measure": "count"},
+        {"name": "long", "measure": "share", "columns": ["region"], "values": ["1"]},
+    ]
+    table = _table(measures=measures)
+
+    sql = build_semantic_view_statement(table, view_columns(table, columns))
+
+    assert "t.m_gr_e AS" in sql and "t.m_gr_e_1 AS" in sql and "t.m_measure AS" in sql
+    assert f"THEN '{long_label}'" in sql
+
+
 class _Cursor:
-    def __init__(self, failing: str | None = None) -> None:
+    def __init__(self, failing: str | None = None, rows: list[tuple[str]] | None = None) -> None:
         self.statements: list[str] = []
+        self.params: list[list[object] | None] = []
         self.failing = failing
+        self.rows = rows or []
 
     def execute(self, sql: str, params: list[object] | None = None) -> None:
         self.statements.append(sql)
+        self.params.append(params)
         if self.failing and self.failing in sql:
-            raise RuntimeError("refused")
+            raise RuntimeError(
+                f"SQL access control error: Insufficient privileges ({self.failing})"
+            )
+
+    def fetchall(self) -> list[tuple[str]]:
+        return self.rows
+
+
+def test_the_tables_replaced_are_the_graphs_or_the_files_rewritten() -> None:
+    snapshot = SimpleNamespace(graph_id="g1", write_scope="graph_snapshot", documents=[])
+    cursor = _Cursor(rows=[("data_table_x",)])
+
+    assert existing_table_ids(cursor, snapshot) == ["data_table_x"]
+    assert cursor.statements[-1] == "SELECT ID FROM KG_DATA_TABLE WHERE GRAPH_ID = ?"
+
+    files = SimpleNamespace(
+        graph_id="g1",
+        write_scope="file_batch",
+        documents=[{"file_id": "f2"}],
+        reindex_file_ids=["f1", "f2"],
+    )
+    existing_table_ids(cursor, files)
+    assert cursor.statements[-1].endswith("FILE_ID IN (?, ?)")
+    assert cursor.params[-1] == ["g1", "f1", "f2"]
 
 
 def test_publishing_builds_each_table_and_drops_those_gone() -> None:
@@ -196,6 +294,22 @@ def test_a_table_that_cannot_be_built_is_reported_and_leaves_the_graph_written()
 
     failures = publish_semantic_views(cursor, batch, [])
 
-    assert len(failures) == 1 and "refused" in failures[0]
+    assert len(failures) == 1 and "Insufficient privileges" in failures[0]
     # No view over a table that was not built.
     assert not any("SEMANTIC VIEW" in statement for statement in cursor.statements)
+
+
+def test_a_role_that_may_not_create_views_stops_after_the_first() -> None:
+    second = dict(_table(), id="data_table_" + "ef" * 16)
+    batch = SimpleNamespace(
+        graph_id="g1",
+        documents=[],
+        data_tables=[_table(), second],
+        data_columns=[*_COLUMNS, *(dict(row, table_id=second["id"]) for row in _COLUMNS)],
+    )
+    cursor = _Cursor(failing="CREATE OR REPLACE SEMANTIC VIEW")
+
+    failures = publish_semantic_views(cursor, batch, [])
+
+    assert len(failures) == 1
+    assert sum("SEMANTIC VIEW" in statement for statement in cursor.statements) == 1
