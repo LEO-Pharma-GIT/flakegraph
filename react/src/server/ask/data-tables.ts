@@ -467,9 +467,14 @@ export interface DataQuery {
   bins?: number;
   /** Whether rows count with the table's weight column; default yes when it has one. */
   weighted?: boolean;
-  /** For a share or distribution: of the rows that answered the column, or of every row. */
-  base?: "answered" | "all";
+  /**
+   * For a share or distribution: of the rows that answered the column, of
+   * those asked its question (that ticked any of its options), or of every row.
+   */
+  base?: DataBase;
 }
+
+export type DataBase = "answered" | "asked" | "all";
 
 export interface DataResultRow {
   group: Record<string, string>;
@@ -558,7 +563,21 @@ export async function queryDataTable(
   const weight = query.weighted === false ? undefined : table.columns.find((candidate) => candidate.role === "weight");
   const filters = (query.filters ?? []).map((filter) => ({ filter, column: column(filter.column), wanted: wantedCodes(column(filter.column), filter.values ?? []) }));
   const wanted = query.measure === "share" && query.values?.length ? wantedCodes(measured[0]!, query.values) : null;
-  const used = [...new Map([...measured, ...groups, ...filters.map((item) => item.column), ...(weight ? [weight] : [])].map((target) => [target.id, target])).values()];
+  // A ticked option's base is who was asked its question: the rows that ticked any of its options.
+  const askedBy = new Map(
+    measured
+      .filter(() => query.measure === "share" || query.measure === "distribution")
+      .filter((target) => (query.base ?? defaultBase(table, target)) === "asked")
+      .map((target) => [target.id, questionOptions(table, target)]),
+  );
+  const used = [
+    ...new Map(
+      [...measured, ...groups, ...filters.map((item) => item.column), ...(weight ? [weight] : []), ...[...askedBy.values()].flat()].map((target) => [
+        target.id,
+        target,
+      ]),
+    ).values(),
+  ];
   if (used.length * table.rowCount > MAX_QUERY_VALUES) {
     throw new DataQueryError(
       `This query would read ${used.length} columns of ${table.rowCount.toLocaleString("en-US")} rows; ask for fewer columns at once.`,
@@ -625,7 +644,11 @@ export async function queryDataTable(
       continue;
     }
     for (const target of measured) {
-      results.push(...measure(query, target, valuesOf(target), wanted, rows, group, target === weight ? () => 1 : rowWeight, weight !== undefined && target !== weight, notes));
+      const options = askedBy.get(target.id);
+      const asked = options ? rows.filter((row) => options.some((option) => valuesOf(option)[row] !== null)) : null;
+      results.push(
+        ...measure(query, table, target, valuesOf(target), wanted, rows, asked, group, target === weight ? () => 1 : rowWeight, weight !== undefined && target !== weight, notes),
+      );
     }
   }
   const listed = results.length > MAX_RESULT_ROWS ? results.slice(0, MAX_RESULT_ROWS) : results;
@@ -730,10 +753,12 @@ function periodOf(value: string, period: Period): string | null {
 
 function measure(
   query: DataQuery,
+  table: DataTable,
   target: DataColumn,
   values: readonly DataValue[],
   wanted: string[] | null,
   rows: number[],
+  asked: number[] | null,
   group: Record<string, string>,
   rowWeight: (row: number) => number,
   weighted: boolean,
@@ -743,10 +768,12 @@ function measure(
   const total = (subset: number[]) => sum(subset.map(rowWeight));
   const withWeights = (subset: number[]) => (weighted ? { weightedN: round(total(subset)) } : {});
   if (query.measure === "distribution" || query.measure === "share") {
-    const base = query.base ?? defaultBase(target);
-    const over = base === "all" ? rows : answered;
+    const base = query.base ?? defaultBase(table, target);
+    const over = base === "all" ? rows : base === "asked" ? (asked ?? rows) : answered;
     if (base === "answered") {
       notes.count(`unanswered:${target.name}`, rows.length - answered.length, (count) => `${target.name}: ${count} rows have no value (not asked or skipped) and are outside the base.`);
+    } else if (base === "asked" && asked) {
+      notes.count(`unasked:${target.question ?? target.name}`, rows.length - asked.length, (count) => `${count} rows ticked none of the options of ${target.name}'s question (not asked it) and are outside the base.`);
     }
     const denominator = total(over);
     if (query.measure === "share") {
@@ -830,13 +857,24 @@ function measure(
 
 /**
  * Whom a share or distribution is of when the query does not say. A ticked
- * option recorded as 1 or blank is a share of every row, a blank being an
- * option not ticked; one that also records 0 marks who was asked and did not
- * tick it, so its blanks were not asked, and like any other answer it is a
- * share of those who answered.
+ * option recorded as 1 or blank is, alone, a share of every row, a blank
+ * being an option not ticked; as one option of a question (its columns share
+ * the question), a share of those asked it - the rows that ticked any of its
+ * options - since a question not everyone was asked leaves all its options
+ * blank. One that also records 0 marks who was asked and did not tick it, so
+ * its blanks were not asked, and like any other answer it is a share of those
+ * who answered.
  */
-function defaultBase(column: DataColumn): "all" | "answered" {
-  return column.role === "flag" && !column.profile.zeros ? "all" : "answered";
+function defaultBase(table: DataTable, column: DataColumn): DataBase {
+  if (column.role !== "flag" || column.profile.zeros) return "answered";
+  return questionOptions(table, column).length > 1 ? "asked" : "all";
+}
+
+/** The options of a ticked option's question: the table's flags that share its question. */
+function questionOptions(table: DataTable, column: DataColumn): DataColumn[] {
+  const question = column.question?.trim();
+  if (!question) return [column];
+  return table.columns.filter((candidate) => candidate.role === "flag" && candidate.question?.trim() === question);
 }
 
 function passes(filter: DataFilter, column: DataColumn, wanted: string[], value: DataValue): boolean {
@@ -925,8 +963,9 @@ function definition(
     parts.push(`counting ${wantedCodes(measured[0], query.values).map((value) => labelled(measured[0]!, value)).join(" or ")}`);
   }
   if (query.measure === "share" || query.measure === "distribution") {
-    const bases = new Set(measured.map((column) => query.base ?? defaultBase(column)));
-    parts.push(`base: ${[...bases].map((base) => (base === "all" ? "all rows" : "rows that answered")).join(" or ")}`);
+    const bases = new Set(measured.map((column) => query.base ?? defaultBase(table, column)));
+    const said = { all: "all rows", asked: "rows asked the question (any option ticked)", answered: "rows that answered" } as const;
+    parts.push(`base: ${[...bases].map((base) => said[base]).join(" or ")}`);
   }
   if (filters.length > 0) {
     parts.push(
