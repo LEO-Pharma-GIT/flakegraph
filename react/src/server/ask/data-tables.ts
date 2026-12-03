@@ -50,6 +50,20 @@ export interface DataColumn {
   /** What each coded value stands for, keyed by the code as text ("1"). */
   valueLabels: Record<string, string>;
   profile: ColumnProfile;
+  /** What the column holds and its unit, where its semantic model says. */
+  description: string | null;
+  unit: string | null;
+}
+
+/** A measure a table's semantic model names: a query to run by its name. */
+export interface DataMeasure {
+  name: string;
+  description: string;
+  measure: Measure;
+  columns: string[];
+  values?: string[];
+  filters?: DataFilter[];
+  base?: "answered" | "all";
 }
 
 export interface DataTable {
@@ -63,6 +77,14 @@ export interface DataTable {
   rowCount: number;
   codebook: string | null;
   columns: DataColumn[];
+  /** The table's semantic model: what it records, what a row is, its time and key columns, named measures. */
+  description: string | null;
+  grain: string | null;
+  timeColumn: string | null;
+  keyColumns: string[];
+  measures: DataMeasure[];
+  /** Whether a model wrote it, or rules alone. */
+  modelled: boolean;
 }
 
 export interface DataTables {
@@ -110,6 +132,12 @@ export function dataTablesFromRows(
       rowCount: Number(row.row_count ?? 0),
       codebook: optional(row.codebook),
       columns: [],
+      description: optional(row.description),
+      grain: optional(row.grain),
+      timeColumn: optional(row.time_column),
+      keyColumns: jsonStrings(row.key_columns_json),
+      measures: jsonMeasures(row.measures_json),
+      modelled: text(row.model_source) === "model",
     });
   }
   for (const row of columnRows) {
@@ -127,6 +155,8 @@ export function dataTablesFromRows(
       role: (text(row.role) || "measure") as ColumnRole,
       valueLabels: jsonObject(row.value_labels_json),
       profile: columnProfile(row.profile_json),
+      description: optional(row.description),
+      unit: optional(row.unit),
     });
   }
   const tables = [...byId.values()].filter((table) => table.columns.length > 0);
@@ -248,7 +278,7 @@ function columnSearchText(column: DataColumn): string {
     .replace(/[_.]+/g, " ")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")}`;
-  return [name, column.label, column.question, column.group, ...Object.values(column.valueLabels)]
+  return [name, column.label, column.question, column.group, column.description, ...Object.values(column.valueLabels)]
     .filter(Boolean)
     .join(" ");
 }
@@ -308,17 +338,24 @@ function allowedTables(data: DataTables, documentIds?: readonly string[], tableI
 function tableHeading(table: DataTable): string {
   const weight = table.columns.find((column) => column.role === "weight");
   const file = table.documentName ? `in ${table.documentName}, ` : "";
+  const grain = table.grain ? ` (one row per ${table.grain})` : "";
   return (
     `## Data table "${table.name}" (${file}table ${table.id}, document ${table.documentId}): ` +
-    `${table.rowCount.toLocaleString("en-US")} rows, ${table.columns.length.toLocaleString("en-US")} columns` +
+    `${table.rowCount.toLocaleString("en-US")} rows${grain}, ${table.columns.length.toLocaleString("en-US")} columns` +
     (table.codebook ? `, labels from codebook "${table.codebook}"` : ", no codebook: codes are unlabelled") +
-    (weight ? `, weight column ${weight.name}` : "")
+    (weight ? `, weight column ${weight.name}` : "") +
+    (table.timeColumn ? `, time column ${table.timeColumn}` : "") +
+    (table.keyColumns.length ? `, key ${table.keyColumns.join(", ")}` : "") +
+    (table.description ? `\n${table.description}${table.modelled ? " (described from its columns)" : ""}` : "") +
+    (table.measures.length ? `\nNamed measures (pass as use): ${table.measures.map((item) => `"${item.name}" - ${item.description}`).join("; ")}` : "")
   );
 }
 
 function describeColumn(column: DataColumn, rowCount: number): string {
-  const parts = [`${column.name} [${column.role}]`];
+  const parts = [`${column.name} [${column.role}${column.unit ? `, ${column.unit}` : ""}]`];
   if (column.label) parts.push(column.label);
+  // A description the semantic model wrote for a column no codebook explains.
+  if (column.description && !column.label && !column.question) parts.push(`(inferred) ${clip(column.description, 160)}`);
   if (column.question && column.question !== column.label) parts.push(`question: ${clip(column.question, 220)}`);
   const { profile } = column;
   parts.push(`answered by ${profile.answered} of ${rowCount} rows`);
@@ -388,7 +425,9 @@ export interface DataFilter {
 
 export interface DataQuery {
   table: string;
-  measure: Measure;
+  /** A measure the table's semantic model names, run with this query's filters and groups. */
+  use?: string;
+  measure?: Measure;
   /** The columns measured; each gets its own result (the options of a grid, say). */
   columns?: string[];
   /** For a share: the values that count (codes or their labels). */
@@ -476,6 +515,7 @@ export async function queryDataTable(
   if (!table) {
     throw new DataQueryError(`No data table "${query.table}" here. Find one with findDataColumns.`);
   }
+  query = withNamedMeasure(table, query);
   const notes = new Notes();
   const column = (name: string) => resolveColumn(table, name);
   const measured = (query.columns ?? []).map(column);
@@ -565,6 +605,30 @@ export async function queryDataTable(
   if (results.length > MAX_RESULT_ROWS) notes.add(`Showing ${MAX_RESULT_ROWS} of ${results.length} results; narrow the query for the rest.`);
   if (weight && measured.includes(weight)) notes.add(`${weight.name} is the weight column; it is not weighted by itself.`);
   return { table, definition: definition(table, query, measured, groups, filters, weight), rows: listed, notes: notes.list() };
+}
+
+/**
+ * A query that names one of its table's measures, as that measure with the
+ * query's own filters added and its groups, base and weighting kept.
+ */
+function withNamedMeasure(table: DataTable, query: DataQuery): DataQuery & { measure: Measure } {
+  if (!query.use) {
+    if (!query.measure) throw new DataQueryError("Give a measure, or use one the table names.");
+    return query as DataQuery & { measure: Measure };
+  }
+  const named = table.measures.find((item) => sameText(item.name, query.use!));
+  if (!named) {
+    const known = table.measures.map((item) => `"${item.name}"`).join(", ");
+    throw new DataQueryError(`Table "${table.name}" names no measure "${query.use}".${known ? ` It names ${known}.` : ""}`);
+  }
+  return {
+    ...query,
+    measure: named.measure,
+    columns: query.columns?.length ? query.columns : named.columns,
+    values: query.values?.length ? query.values : named.values,
+    filters: [...(named.filters ?? []), ...(query.filters ?? [])],
+    base: query.base ?? named.base,
+  };
 }
 
 /** Whether rows can be grouped by a column: by categories, a date's periods, or a quantity's ranges. */
@@ -998,6 +1062,20 @@ function columnProfile(value: unknown): ColumnProfile {
     mean: number("mean"),
     top,
   };
+}
+
+function jsonStrings(value: unknown): string[] {
+  const parsed = parseJson(value);
+  return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+}
+
+function jsonMeasures(value: unknown): DataMeasure[] {
+  const parsed = parseJson(value);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (item): item is DataMeasure =>
+      Boolean(item) && typeof item === "object" && typeof item.name === "string" && MEASURES.includes(item.measure),
+  );
 }
 
 function jsonArray(value: unknown): DataValue[] {

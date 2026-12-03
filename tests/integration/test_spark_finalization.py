@@ -17,6 +17,7 @@ from kg_processor.adapters.distributed.local_blob import LocalBlobStore
 from kg_processor.adapters.files.local import LocalFileSource
 from kg_processor.adapters.ocr.builtin_text import BuiltinTextOcrProvider
 from kg_processor.adapters.writers.local_artifacts import LocalArtifactsWriter
+from kg_processor.application.data_table_models import model_event
 from kg_processor.application.document_normalization import build_document_artifacts
 from kg_processor.application.graph_dataset import GraphDatasetReader
 from kg_processor.application.rejected_records import (
@@ -1032,3 +1033,84 @@ def test_spark_publishes_a_data_file_tables_as_the_local_writer_does(tmp_path: P
     by_column = {row["column_id"]: row for row in batch.data_values}
     for row in artifacts.data_values:
         assert by_column[row["column_id"]]["values_json"] == row["values_json"]
+
+
+def test_spark_folds_a_data_table_model_into_its_rows(tmp_path: Path) -> None:
+    """The model a data table's context stage wrote lands on its table and column rows."""
+
+    source = tmp_path / "visits.csv"
+    source.write_text(
+        "\n".join(
+            ["id,region,visits"]
+            + [f"{row},{['North', 'South'][row % 2]},{row}" for row in range(30)]
+        )
+        + "\n"
+    )
+    file = LocalFileSource(source).list_files()[0]
+    parsed = BuiltinTextOcrProvider().parse(file, OcrOptions())
+    artifacts = build_document_artifacts("model-graph", file, parsed, "ocr", False)
+    root = tmp_path / "artifacts"
+    store = LocalBlobStore(root.as_uri())
+    store.initialize()
+    prepared = PreparedDocumentShard(
+        file_ids=[file.id],
+        files_seen=1,
+        documents_processed=1,
+        document_rows=[artifacts.document],
+        data_table_rows=artifacts.data_tables,
+        data_column_rows=artifacts.data_columns,
+        data_value_rows=artifacts.data_values,
+        chunks=[_chunk("chunk-data", file.id, "id region visits")],
+    )
+    [table] = artifacts.data_tables
+    event = model_event(
+        {
+            "description": "Visits by region.",
+            "grain": "visit",
+            "time_column": "",
+            "key_columns": ["id"],
+            "columns": [
+                {"name": "visits", "description": "Visits made", "unit": "visits", "role": ""}
+            ],
+            "measures": [],
+        },
+        table,
+        artifacts.data_columns,
+    )
+    extracted = ExtractedDocumentShard(
+        prepared=prepared,
+        observations=ExtractionObservations(chunk_count=1, window_count=1, trace=[event]),
+    )
+    store.put(
+        "model-run/prepared_document/prepared.json",
+        prepared.model_dump_json().encode(),
+        "application/json",
+    )
+    store.put(
+        "model-run/extracted_document/extracted.json",
+        extracted.model_dump_json().encode(),
+        "application/json",
+    )
+
+    manifest = SparkGraphFinalizer(_settings(tmp_path, root, "model-graph")).finalize(
+        SparkFinalizationRequest(
+            run_id="model-run",
+            graph_id="model-graph",
+            attempt=1,
+            artifact_ids=LINKED,
+            prepared_run_ids=frozenset({"model-run"}),
+            extracted_run_ids=frozenset({"model-run"}),
+        )
+    )
+    batch = GraphDatasetReader(store).read(manifest)
+
+    [published] = batch.data_tables
+    assert (published["description"], published["grain"], published["model_source"]) == (
+        "Visits by region.",
+        "visit",
+        "model",
+    )
+    visits = next(row for row in batch.data_columns if row["name"] == "visits")
+    assert (visits["description"], visits["unit"]) == ("Visits made", "visits")
+    region = next(row for row in batch.data_columns if row["name"] == "region")
+    assert region["description"] is None

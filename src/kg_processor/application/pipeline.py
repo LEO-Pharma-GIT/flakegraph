@@ -38,6 +38,15 @@ from kg_processor.application.content_kinds import (
     source_roots,
     window_filter,
 )
+from kg_processor.application.data_table_models import (
+    apply_data_table_models,
+)
+from kg_processor.application.data_table_models import (
+    model_event as data_table_model_event,
+)
+from kg_processor.application.data_table_models import (
+    model_request as data_table_model_request_for,
+)
 from kg_processor.application.discarded_windows import (
     discarded_windows_from_trace,
     is_discarded_window_event,
@@ -363,6 +372,7 @@ class KgProcessorPipeline:
         data_value_rows = prepared.data_value_rows
         ocr_cache_hits = prepared.ocr_cache_hits
         trace.extend(prepared.trace)
+        trace.extend(self._model_data_tables(data_table_rows, data_column_rows, document_rows))
         trace.append(
             {
                 "stage": "chunking",
@@ -503,6 +513,11 @@ class KgProcessorPipeline:
         subjects, trace = self._extract_document_context_entities(
             prepared.chunks,
             {str(row.get("file_id")): row for row in prepared.document_rows},
+        )
+        trace.extend(
+            self._model_data_tables(
+                prepared.data_table_rows, prepared.data_column_rows, prepared.document_rows
+            )
         )
         return prepared.model_copy(
             deep=True,
@@ -1575,6 +1590,10 @@ class KgProcessorPipeline:
                 failed_documents=failed_documents,
             )
         )
+        # Each data table's model, written in the context stage, folded into its rows.
+        modelled_tables, modelled_columns = apply_data_table_models(
+            data_table_rows or [], data_column_rows or [], trace
+        )
         return (
             GraphWriteBatch(
                 graph_id=self.settings.job.graph_id,
@@ -1584,8 +1603,8 @@ class KgProcessorPipeline:
                 pages=page_rows,
                 blocks=block_rows,
                 assets=asset_rows,
-                data_tables=data_table_rows or [],
-                data_columns=data_column_rows or [],
+                data_tables=modelled_tables,
+                data_columns=modelled_columns,
                 data_values=data_value_rows or [],
                 chunks=chunks,
                 nodes=assembly.nodes,
@@ -2121,6 +2140,57 @@ class KgProcessorPipeline:
 
         return ordered_map(
             selected,
+            write,
+            parallelism=self.settings.graph.extraction_parallelism,
+            contain=contain,
+        )
+
+    def _model_data_tables(
+        self,
+        table_rows: Sequence[Mapping[str, Any]],
+        column_rows: Sequence[Mapping[str, Any]],
+        document_rows: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Write each data table's semantic model, as trace events its rows read.
+
+        One structured call per table over its columns' names, labels and
+        profiles (application.data_table_models). A call that fails leaves
+        the table its rules' model and is recorded; the run goes on.
+        """
+
+        if not self.settings.graph.data_table_models or not table_rows:
+            return []
+        llm = self._cached_llm()
+        if not isinstance(llm, StructuredCompletionProvider):
+            return [{"stage": "data_table_model", "skipped": True, "reason": "no_structured_llm"}]
+        columns_by_table: dict[str, list[Mapping[str, Any]]] = {}
+        for row in column_rows:
+            columns_by_table.setdefault(str(row.get("table_id")), []).append(row)
+        documents = {str(row.get("file_id")): row for row in document_rows}
+
+        def write(_index: int, table: Mapping[str, Any]) -> dict[str, Any]:
+            columns = columns_by_table.get(str(table.get("id")), [])
+            document = documents.get(str(table.get("file_id")))
+            request = data_table_model_request_for(
+                table,
+                columns,
+                file_name=file_display_name(dict(document)) if document else str(table.get("name")),
+                model=self.settings.llm.model,
+                timeout_seconds=self.settings.llm.timeout_seconds,
+                seed=self.settings.graph.deterministic_seed,
+            )
+            return data_table_model_event(llm.complete_structured(request).payload, table, columns)
+
+        def contain(_index: int, table: Mapping[str, Any], exc: Exception) -> dict[str, Any]:
+            return {
+                "stage": "data_table_model_error",
+                "table_id": str(table.get("id")),
+                "document_id": str(table.get("file_id")),
+                "error": error_metadata(exc),
+            }
+
+        return ordered_map(
+            list(table_rows),
             write,
             parallelism=self.settings.graph.extraction_parallelism,
             contain=contain,

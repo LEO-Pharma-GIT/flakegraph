@@ -35,6 +35,12 @@ from kg_processor.application.community_reports import (
 )
 from kg_processor.application.consumption import PERSISTED_EVENT_LIMIT, ConsumptionCollector
 from kg_processor.application.content_kinds import DATASET_PROFILE_STAGE, annotate_documents
+from kg_processor.application.data_table_models import (
+    DATA_TABLE_MODEL_STAGE,
+    apply_data_table_models,
+    column_updates,
+    table_models,
+)
 from kg_processor.application.discarded_windows import (
     DISCARDED_WINDOW_STAGES,
     PREVIEW_CHARACTERS,
@@ -232,12 +238,14 @@ _EMPTY_SCHEMAS = {
     "data_tables": (
         "id string, graph_id string, file_id string, document_id string, name string, "
         "sheet string, page_number int, row_count long, column_count int, codebook string, "
-        "described boolean"
+        "described boolean, description string, grain string, time_column string, "
+        "key_columns_json string, measures_json string, model_source string"
     ),
     "data_columns": (
         "id string, graph_id string, file_id string, table_id string, position int, "
         "name string, label string, question string, group_name string, type string, "
-        "role string, value_labels_json string, profile_json string"
+        "role string, value_labels_json string, description string, unit string, "
+        "profile_json string"
     ),
     "data_values": (
         "id string, graph_id string, file_id string, table_id string, column_id string, "
@@ -346,6 +354,7 @@ _TRACE_SCHEMA = (
     "array<struct<stage:string, window_id:string, document_id:string, "
     "chunk_ids:array<string>, input_records:bigint, accepted_records:bigint, "
     "supported_records:bigint, skipped:string, kind:string, summary:string, card_json:string, "
+    "table_id:string, model_json:string, "
     "record_actions:map<string,bigint>, rejected_records:array<struct<kind:string, "
     "reason:string, name:string, type:string, source:string, source_type:string, "
     "target:string, target_type:string, quote:string, chunk_id:string>>>>"
@@ -945,6 +954,9 @@ class SparkGraphFinalizer:
         data_values = _explode_struct(
             prepared, "data_value_rows", _EMPTY_SCHEMAS["data_values"]
         ).dropDuplicates(["id"])
+        data_tables, data_columns = self._modelled_data_tables(
+            spark, data_tables, data_columns, extracted
+        )
 
         chunks = _explode_struct(
             prepared,
@@ -2233,6 +2245,65 @@ class SparkGraphFinalizer:
             .select(*_column_names(_EMPTY_SCHEMAS["failed_documents"]))
             .dropDuplicates(["id"])
         )
+
+    def _modelled_data_tables(
+        self,
+        spark: SparkSession,
+        data_tables: DataFrame,
+        data_columns: DataFrame,
+        extracted: DataFrame,
+    ) -> tuple[DataFrame, DataFrame]:
+        """Fold each data table's semantic model into its rows, as a local run does.
+
+        Models are one small event per table, and tables one row per sheet, so
+        both reach the driver; a column's description, unit and role join to
+        the column rows by table and name, which can be many.
+        """
+
+        from pyspark.sql import functions as F
+
+        events = [
+            row.asDict()
+            for row in extracted.select(F.explode_outer("observations.trace").alias("event"))
+            .where(F.col("event.stage") == DATA_TABLE_MODEL_STAGE)
+            .select("event.stage", "event.table_id", "event.model_json")
+            .collect()
+        ]
+        models = table_models(events)
+        if not models:
+            return data_tables, data_columns
+        tables, _ = apply_data_table_models(
+            [row.asDict(recursive=True) for row in data_tables.collect()], [], events
+        )
+        modelled_tables = spark.createDataFrame(tables, schema=_EMPTY_SCHEMAS["data_tables"])
+        updates = [
+            {
+                "table_id": table_id,
+                "name": name,
+                "model_description": change.get("description"),
+                "model_unit": change.get("unit"),
+                "model_role": change.get("role"),
+            }
+            for (table_id, name), change in column_updates(models).items()
+        ]
+        if not updates:
+            return modelled_tables, data_columns
+        changes = spark.createDataFrame(
+            updates,
+            schema=(
+                "table_id string, name string, model_description string, model_unit string, "
+                "model_role string"
+            ),
+        )
+        modelled_columns = (
+            data_columns.join(changes, ["table_id", "name"], "left")
+            .withColumn("description", F.coalesce("model_description", "description"))
+            .withColumn("unit", F.coalesce("model_unit", "unit"))
+            .withColumn("role", F.coalesce("model_role", "role"))
+            .drop("model_description", "model_unit", "model_role")
+            .select(*data_columns.columns)
+        )
+        return modelled_tables, modelled_columns
 
     def _annotated_documents(
         self,

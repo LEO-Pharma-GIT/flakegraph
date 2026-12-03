@@ -959,6 +959,141 @@ def extraction_contract_fingerprint() -> str:
     return sha256_hex(payload)
 
 
+# How much of a data table's model a reply may hold.
+_MAX_TABLE_MODEL_COLUMNS = 300
+_MAX_TABLE_MEASURES = 12
+_TABLE_MODEL_TEXT = 600
+_TABLE_MODEL_NAME = 120
+# A column list naming only a few columns is given as an enum the reply must match.
+_TABLE_MODEL_ENUM_COLUMNS = 400
+
+
+def data_table_model_request(
+    payload: dict[str, Any],
+    *,
+    column_names: list[str],
+    model: str,
+    timeout_seconds: int,
+    seed: int,
+) -> StructuredCompletionRequest:
+    """Build a request that writes a data table's semantic model from its columns.
+
+    See ``application.data_table_models``: the reply describes the table, names
+    its grain, time and key columns, describes cryptic columns, and proposes
+    named measures; every column it names is checked against the table.
+    """
+
+    name: dict[str, Any] = (
+        {"type": "string", "enum": column_names}
+        if 0 < len(column_names) <= _TABLE_MODEL_ENUM_COLUMNS
+        else {"type": "string", "maxLength": _TABLE_MODEL_NAME}
+    )
+    optional_name: dict[str, Any] = (
+        {"type": "string", "enum": [*column_names, ""]}
+        if 0 < len(column_names) <= _TABLE_MODEL_ENUM_COLUMNS
+        else {"type": "string", "maxLength": _TABLE_MODEL_NAME}
+    )
+    text = {"type": "string", "maxLength": _TABLE_MODEL_TEXT}
+    short = {"type": "string", "maxLength": _TABLE_MODEL_NAME}
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "description": text,
+            "grain": short,
+            "time_column": optional_name,
+            "key_columns": {"type": "array", "items": name, "maxItems": 8},
+            "columns": {
+                "type": "array",
+                "maxItems": _MAX_TABLE_MODEL_COLUMNS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": name,
+                        "description": text,
+                        "unit": short,
+                        "role": {"type": "string", "enum": ["", "dimension", "measure", "text"]},
+                    },
+                    "required": ["name", "description", "unit", "role"],
+                    "additionalProperties": False,
+                },
+            },
+            "measures": {
+                "type": "array",
+                "maxItems": _MAX_TABLE_MEASURES,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": short,
+                        "description": text,
+                        "measure": {
+                            "type": "string",
+                            "enum": [
+                                "count",
+                                "share",
+                                "mean",
+                                "median",
+                                "sum",
+                                "min",
+                                "max",
+                                "distribution",
+                            ],
+                        },
+                        "columns": {"type": "array", "items": name, "maxItems": 20},
+                        "values": {"type": "array", "items": short, "maxItems": 20},
+                        "filters": {
+                            "type": "array",
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "column": name,
+                                    "op": {
+                                        "type": "string",
+                                        "enum": [
+                                            "in",
+                                            "not_in",
+                                            "between",
+                                            "answered",
+                                            "unanswered",
+                                        ],
+                                    },
+                                    "values": {"type": "array", "items": short, "maxItems": 20},
+                                    "min": short,
+                                    "max": short,
+                                },
+                                "required": ["column", "op", "values", "min", "max"],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "base": {"type": "string", "enum": ["", "answered", "all"]},
+                    },
+                    "required": [
+                        "name",
+                        "description",
+                        "measure",
+                        "columns",
+                        "values",
+                        "filters",
+                        "base",
+                    ],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["description", "grain", "time_column", "key_columns", "columns", "measures"],
+        "additionalProperties": False,
+    }
+    return _request(
+        task_name="data_table_model",
+        model=model,
+        payload=payload,
+        schema=schema,
+        timeout_seconds=timeout_seconds,
+        max_tokens=8192,
+        seed=seed,
+    )
+
+
 def _request(
     *,
     task_name: str,

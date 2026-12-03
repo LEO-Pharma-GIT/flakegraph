@@ -15,6 +15,7 @@ from kg_processor.application.content_kinds import (
     content_kind,
     location_text,
 )
+from kg_processor.application.data_table_models import column_unit, key_columns, time_column
 from kg_processor.application.data_tables import DATA_VALUE_SEGMENT_ROWS, column_profile
 from kg_processor.domain.documents import InputFile, ParsedAsset, ParsedDocument, ParsedPage
 from kg_processor.domain.ids import stable_id
@@ -244,6 +245,14 @@ def data_table_rows(graph_id: str, file: InputFile, parsed: ParsedDocument) -> l
             "column_count": len(table.columns),
             "codebook": table.codebook,
             "described": table.described,
+            # Its semantic model as rules settle it; a model call adds the rest
+            # (application.data_table_models).
+            "description": None,
+            "grain": None,
+            "time_column": time_column(table),
+            "key_columns_json": json.dumps(key_columns(table), ensure_ascii=False),
+            "measures_json": "[]",
+            "model_source": "rules",
         }
         for table in parsed.data_tables
     ]
@@ -279,6 +288,8 @@ def data_column_rows(
                     "type": column.type,
                     "role": column.role,
                     "value_labels_json": json.dumps(column.value_labels, ensure_ascii=False),
+                    "description": None,
+                    "unit": column_unit(column),
                     "profile_json": json.dumps(column_profile(column.values), ensure_ascii=False),
                 }
             )

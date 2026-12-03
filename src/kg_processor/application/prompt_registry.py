@@ -31,6 +31,10 @@ EXTRACTION_SYSTEM_PROMPTS = (
     "folder_entity",
     "entity_resolution",
 )
+# Prompts built like extraction prompts whose output is no extraction result:
+# a data table's model is cached per call, so its prompt is no part of the
+# extraction cache's fingerprint and editing it re-extracts nothing.
+STRUCTURED_SYSTEM_PROMPTS = ("data_table_model",)
 
 PROMPT_REVISIONS = {
     "document_context_extraction": TWO_PASS_PROMPT_REVISION,
@@ -41,6 +45,7 @@ PROMPT_REVISIONS = {
     "relation_relabel": TWO_PASS_PROMPT_REVISION,
     "entity_grounding": TWO_PASS_PROMPT_REVISION,
     "dataset_profile": TWO_PASS_PROMPT_REVISION,
+    "data_table_model": "data-table-model-v1",
     "folder_entity": TWO_PASS_PROMPT_REVISION,
     "entity_resolution": TWO_PASS_PROMPT_REVISION,
     "extraction_input": TWO_PASS_PROMPT_REVISION,
@@ -122,7 +127,7 @@ def extraction_prompt(name: str, payload: dict[str, Any]) -> GraphPrompt:
     these mappings in a fixed order, so the same window renders the same bytes.
     """
 
-    if name not in EXTRACTION_SYSTEM_PROMPTS:
+    if name not in EXTRACTION_SYSTEM_PROMPTS and name not in STRUCTURED_SYSTEM_PROMPTS:
         raise ValueError(f"Unknown extraction prompt: {name}")
     system = get_prompt_template(name)
     user = render_prompt_template(
