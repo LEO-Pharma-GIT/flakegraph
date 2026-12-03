@@ -40,6 +40,7 @@ from kg_processor.application.content_kinds import (
 )
 from kg_processor.application.data_table_models import (
     apply_data_table_models,
+    table_models,
 )
 from kg_processor.application.data_table_models import (
     model_event as data_table_model_event,
@@ -2144,6 +2145,15 @@ class KgProcessorPipeline:
             parallelism=self.settings.graph.extraction_parallelism,
             contain=contain,
         )
+
+    def model_missing_data_tables(
+        self, prepared: PreparedDocumentShard, trace: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Model the prepared tables a trace holds no model for (a reused context's)."""
+
+        modelled = set(table_models(trace))
+        missing = [row for row in prepared.data_table_rows if str(row.get("id")) not in modelled]
+        return self._model_data_tables(missing, prepared.data_column_rows, prepared.document_rows)
 
     def _model_data_tables(
         self,

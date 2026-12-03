@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -476,6 +476,13 @@ class RecordingPipeline:
 
         self.context_file_ids.append(prepared.file_ids)
         return prepared.model_copy(update={"trace": [*prepared.trace, *self.context_trace]})
+
+    def model_missing_data_tables(
+        self, prepared: PreparedDocumentShard, trace: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Model nothing: the fake's documents hold no data tables."""
+
+        return []
 
     def extract_window_entities(self, prepared: PreparedDocumentShard) -> EntityWindowShard:
         """Record a first-phase extraction without copying prepared metadata."""

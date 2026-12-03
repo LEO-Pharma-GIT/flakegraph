@@ -967,8 +967,6 @@ _TABLE_MODEL_COLUMN_TEXT = 200
 _MAX_TABLE_MEASURES = 12
 _TABLE_MODEL_TEXT = 600
 _TABLE_MODEL_NAME = 120
-# A column list naming only a few columns is given as an enum the reply must match.
-_TABLE_MODEL_ENUM_COLUMNS = 400
 
 
 def data_table_model_request(
@@ -986,16 +984,12 @@ def data_table_model_request(
     named measures; every column it names is checked against the table.
     """
 
-    name: dict[str, Any] = (
-        {"type": "string", "enum": column_names}
-        if 0 < len(column_names) <= _TABLE_MODEL_ENUM_COLUMNS
-        else {"type": "string", "maxLength": _TABLE_MODEL_NAME}
-    )
-    optional_name: dict[str, Any] = (
-        {"type": "string", "enum": [*column_names, ""]}
-        if 0 < len(column_names) <= _TABLE_MODEL_ENUM_COLUMNS
-        else {"type": "string", "maxLength": _TABLE_MODEL_NAME}
-    )
+    # Names are plain text checked against the table afterwards: an enum of a
+    # wide table's names, repeated wherever a name goes, passes what strict
+    # schemas allow.
+    del column_names
+    name: dict[str, Any] = {"type": "string", "maxLength": _TABLE_MODEL_NAME}
+    optional_name = name
     text = {"type": "string", "maxLength": _TABLE_MODEL_TEXT}
     short = {"type": "string", "maxLength": _TABLE_MODEL_NAME}
     schema: dict[str, Any] = {

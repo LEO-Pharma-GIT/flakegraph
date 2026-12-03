@@ -480,10 +480,10 @@ describe("semantic model", () => {
   it("describes a table by its model and lists its named measures", () => {
     const { text } = findDataColumns(modelled(), { query: "minutes visit took" });
 
-    expect(text).toContain("8 rows (one row per visit)");
-    expect(text).toContain("time column visited");
-    expect(text).toContain("Clinic visits in March, one row per visit. (described from its columns)");
-    expect(text).toContain('"North visits" - Visits in the north.');
+    expect(text).toContain(
+      'Model of the table (inferred from its columns - check against the values): "Clinic visits in March, one row per visit."; one row per visit; time column visited; key visit_id.',
+    );
+    expect(text).toContain('Measures proposed from its columns (pass as use; check what each counts): "North visits" - Visits in the north.');
     expect(text).not.toContain("broken");
     expect(text).toContain("mins [measure, min] | (inferred) Minutes the visit took");
   });
@@ -501,5 +501,30 @@ describe("semantic model", () => {
 
     await expect(queryDataTable(modelled(), { table: "t1", use: "nothing" })).rejects.toThrow(/names no measure "nothing". It names "North visits", "Alpha share"/);
     await expect(queryDataTable(modelled(), { table: "t1" })).rejects.toThrow(/Give a measure/);
+    await expect(queryDataTable(modelled(), { table: "t1", use: "North visits", measure: "mean", columns: ["mins"] })).rejects.toThrow(/is a count/);
+    // A flag's share moved to a coded column has no values to count.
+    await expect(queryDataTable(modelled(), { table: "t1", use: "Alpha share", columns: ["region"] })).rejects.toThrow(/needs the values/);
+    // The query's own filter on a column replaces the measure's.
+    const south = await queryDataTable(modelled(), { table: "t1", use: "North visits", filters: [{ column: "region", op: "in", values: ["South"] }] });
+    expect(south.rows[0]!.result).toBe(3);
+    expect(south.definition).toContain('measure "North visits" (proposed from the columns), as count of rows');
+  });
+});
+
+describe("graph documents", () => {
+  it("names a table's document by the id the graph gives it", async () => {
+    const { graphDataTables } = await import("./data-tables");
+    const { attachDataTableRows } = await import("../graph-retrieval");
+    const dataset = { documents: [{ id: "document_ab12", file_id: "file_1" }], nodes: [] } as never;
+    attachDataTableRows(dataset, {
+      tables: [{ id: "t1", file_id: "file_1", document_id: "file_1", name: "Answers", row_count: 1 }],
+      columns: [{ id: "c", table_id: "t1", position: 0, name: "x", type: "number", role: "measure", profile_json: "{}" }],
+      values: memorySource({}),
+    });
+
+    const data = graphDataTables(dataset)!;
+
+    expect(data.tables[0]!.documentId).toBe("document_ab12");
+    expect(findDataColumns(data, { documentIds: ["document_ab12"] }).tables).toHaveLength(1);
   });
 });
