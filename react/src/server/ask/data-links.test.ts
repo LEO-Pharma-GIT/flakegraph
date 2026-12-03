@@ -126,6 +126,39 @@ describe("link precision", () => {
     expect(data.links.documents.get("t1")).toEqual(["document_bb"]);
   });
 
+  it("links, in a graph of few folders, the documents naming the product its file is named for", () => {
+    const folder = (name: string, file: string, kind?: string) => ({
+      id: file,
+      file_id: file,
+      folder: name,
+      source_uri: `file:///c/${encodeURIComponent(name)}/${encodeURIComponent(file)}`,
+      ...(kind ? { kind } : {}),
+    });
+    const data = graphDataTables(
+      graph([
+        { ...folder("900100 Raw Data Zentrix", "Zentrix_raw data.xlsx", "dataset"), id: "f-raw", file_id: "f-raw" },
+        folder("800201 Zentrix ATU UK", "Zentrix UK pre-launch.pptx"),
+        folder("800202 Zentrix ATU FR", "Zentrix FR wave 2.pptx"),
+        folder("800203 Zentrix ATU IT", "Zentrix IT.pptx"),
+        folder("900200 Raw Data Brandy", "Brandy_raw data.xlsx", "dataset"),
+        folder("800301 Brandy ATU", "Brandy ATU.pptx"),
+      ]),
+    )!;
+
+    expect(data.links.documents.get("t1")).toEqual(["Zentrix FR wave 2.pptx", "Zentrix IT.pptx", "Zentrix UK pre-launch.pptx"]);
+
+    // A table whose subject no other document names is linked by no study type it shares.
+    const other = graphDataTables(
+      graph([
+        { ...folder("900200 Raw Data Brandy", "Brandy ATU_raw data.xlsx", "dataset"), id: "f-raw", file_id: "f-raw" },
+        folder("800201 Zentrix ATU UK", "Zentrix UK.pptx"),
+        folder("800202 Zentrix ATU FR", "Zentrix FR.pptx"),
+        folder("800203 Zentrix report", "Zentrix IT.pptx"),
+      ]),
+    )!;
+    expect(other.links.documents.get("t1")).toEqual([]);
+  });
+
   it("is not linked by a shared category folder, nor to other data files", () => {
     const data = graphDataTables(
       graph([

@@ -335,7 +335,7 @@ def _measure(
         measure["values"] = values
     if filters:
         measure["filters"] = filters
-    if item.get("base") in {"answered", "all"}:
+    if item.get("base") in {"answered", "asked", "all"}:
         measure["base"] = item["base"]
     return measure
 

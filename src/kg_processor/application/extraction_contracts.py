@@ -1062,7 +1062,7 @@ def data_table_model_request(
                                 "additionalProperties": False,
                             },
                         },
-                        "base": {"type": "string", "enum": ["", "answered", "all"]},
+                        "base": {"type": "string", "enum": ["", "answered", "asked", "all"]},
                     },
                     "required": [
                         "name",
