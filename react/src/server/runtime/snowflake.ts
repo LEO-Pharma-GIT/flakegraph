@@ -54,7 +54,7 @@ import { ControlPlaneError, forbidden, fromCause, invalid, notFound, notSupporte
 import type { GraphAccessPlane, GraphLoadOptions, ModelChoices, SnowflakePublishing, StageChoice, StageFolder } from "../protocol/runtime";
 import { cortexModelChoices, documentStageChoices, readableStageFolders } from "../snowflake/choices";
 import { cortexSearch } from "../snowflake/cortex-search";
-import { attachExternalSearch } from "../graph-retrieval";
+import { attachDataTableRows, attachExternalSearch, type DataTableRows } from "../graph-retrieval";
 import { embeddingDimension } from "../providers";
 import {
   listLocalObjects,
@@ -82,6 +82,8 @@ import {
   REQUIRED_TABLES,
   REVIEW_RECORD_TABLES,
   REVIEW_TABLE_LIMITS,
+  DATA_COLUMN_QUERY,
+  DATA_TABLE_QUERY,
   RETRIEVAL_CHUNK_QUERY,
   RETRIEVAL_NODE_QUERY,
   RUN_REPORT_QUERY,
@@ -1877,11 +1879,29 @@ export class SnowflakeRuntime implements GraphAccessPlane {
     const chunks = (await this.sql.query(RETRIEVAL_CHUNK_QUERY, [graphId])).map(withoutEmbedding);
     const nodes = (await this.sql.query(RETRIEVAL_NODE_QUERY, [graphId])).map(withoutEmbedding);
     const retrieval = { ...dataset, chunks, nodes };
+    attachDataTableRows(retrieval, await this.dataTableRows(graphId));
     const service = process.env.FLAKEGRAPH_CORTEX_SEARCH_SERVICE?.trim();
     if (service) {
       attachExternalSearch(retrieval, cortexSearch(this.sql, service, graphId));
     }
     return retrieval;
+  }
+
+  /**
+   * The graph's data tables with their columns. A schema from before data
+   * tables existed has neither table, and its graphs have none to read.
+   */
+  private async dataTableRows(graphId: string): Promise<DataTableRows> {
+    try {
+      const tables = await this.sql.query(DATA_TABLE_QUERY, [graphId]);
+      if (tables.length === 0) return { tables: [], columns: [] };
+      return { tables, columns: await this.sql.query(DATA_COLUMN_QUERY, [graphId]) };
+    } catch (error) {
+      if (error instanceof Error && /does not exist|not authorized/i.test(error.message)) {
+        return { tables: [], columns: [] };
+      }
+      throw error;
+    }
   }
 
   /** Put what each relation's observations state on the edge a review reads it from, as a stored graph's are. */

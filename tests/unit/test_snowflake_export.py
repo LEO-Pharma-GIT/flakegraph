@@ -109,6 +109,8 @@ def test_export_writes_every_inspection_artifact(tmp_path: Path) -> None:
         "pages",
         "blocks",
         "assets",
+        "data_tables",
+        "data_columns",
         "chunks",
         "nodes",
         "edges",

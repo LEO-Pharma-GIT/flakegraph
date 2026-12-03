@@ -75,3 +75,24 @@ export function attachExternalSearch(dataset: GraphDataset, search: ExternalSear
 export function externalSearch(dataset: GraphDataset): ExternalSearch | undefined {
   return externalSearches.get(dataset);
 }
+
+/**
+ * The rows of a graph's data tables and their columns (`data_tables` and
+ * `data_columns`), as a runtime read them, for questions answered by
+ * aggregating them (ask/data-tables.ts). Kept beside the dataset for the same
+ * reason as a retrieval source: a column row carries every value of its column.
+ */
+export interface DataTableRows {
+  tables: readonly Record<string, unknown>[];
+  columns: readonly Record<string, unknown>[];
+}
+
+const dataTables = new WeakMap<GraphDataset, DataTableRows>();
+
+export function attachDataTableRows(dataset: GraphDataset, rows: DataTableRows): void {
+  if (rows.tables.length > 0) dataTables.set(dataset, rows);
+}
+
+export function dataTableRows(dataset: GraphDataset): DataTableRows | undefined {
+  return dataTables.get(dataset);
+}

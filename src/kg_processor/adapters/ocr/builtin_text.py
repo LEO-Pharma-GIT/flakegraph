@@ -11,6 +11,7 @@ listed as assets whose bytes ``read_image_bytes`` returns on request.
 from __future__ import annotations
 
 import codecs
+import csv
 import importlib
 import math
 import multiprocessing
@@ -50,6 +51,8 @@ from kg_processor.adapters.ocr.table_structure import (
     build_rows,
     table_from_rows,
 )
+from kg_processor.application.data_tables import SheetGrid, read_data_tables
+from kg_processor.domain.data_tables import DataTable
 from kg_processor.domain.documents import (
     InputFile,
     ParsedAsset,
@@ -92,6 +95,8 @@ _UTF16_NONZERO_LANE_RATIO = 0.2
 # A superscript written as a number: an exponent, or a footnote's mark.
 _RAISED_NUMBER_RE = re.compile(r"[+\-−]?\d+(?:[.,]\d+)*\s*")
 _CONTENT_CHARSET_RE = re.compile(r"\bcharset\s*=\s*([A-Za-z0-9._:-]+)", re.IGNORECASE)
+# Delimited text files: their rows are records under a header, as a sheet's are.
+DELIMITED_SUFFIXES = frozenset({".csv", ".tsv"})
 _TEXT_BOMS = (
     (codecs.BOM_UTF32_LE, "utf-32"),
     (codecs.BOM_UTF32_BE, "utf-32"),
@@ -141,6 +146,8 @@ class BuiltinTextOcrProvider:
             pages = self._parse_pptx(converted_pptx(file.path), file, parts)
         elif suffix == ".xlsx":
             pages = self._parse_xlsx(file.path, file, parts)
+        elif suffix in DELIMITED_SUFFIXES:
+            pages = self._parse_delimited(file.path, file, parts)
         else:
             raise ValueError(f"builtin_text OCR does not support {suffix}")
         pages = _select_pages(pages, options.page_range)
@@ -162,6 +169,7 @@ class BuiltinTextOcrProvider:
             mime_type=file.mime_type,
             pages=pages,
             assets=[asset for asset in parts.assets if asset.page_number in kept_pages],
+            data_tables=[table for table in parts.data_tables if table.page_number in kept_pages],
             provider_metadata={
                 "provider": "builtin_text",
                 "language": options.language,
@@ -303,9 +311,13 @@ class BuiltinTextOcrProvider:
 
         The cell text is exactly what ``_xlsx_sheet_text`` writes; charts and
         pictures the sheet's drawing holds follow it as blocks of their own.
+        A sheet of records is also kept as a data table, and one too large to
+        read row by row reads as its description instead of its cells (see
+        ``kg_processor.application.data_tables``).
         """
 
-        pages: list[ParsedPage] = []
+        sheets: list[tuple[list[dict[int, str]], list[_Segment]]] = []
+        grids: list[SheetGrid] = []
         with zipfile.ZipFile(path) as archive:
             sheet_names, shared_string_names, control_names = _xlsx_member_names(path, archive)
             readable = [*control_names, *shared_string_names, *sheet_names]
@@ -316,13 +328,50 @@ class BuiltinTextOcrProvider:
                 archive,
                 shared_string_names[0] if shared_string_names else None,
             )
+            titles = _xlsx_sheet_titles(path, archive, sheet_names)
             for index, name in enumerate(sheet_names, start=1):
-                text = _xlsx_sheet_text(_read_zip_member(path, archive, name), shared_strings)
-                segments = [_Segment("lines", text), *_xlsx_drawing_segments(package, name, index)]
-                pages.append(_page_from_segments(file, index, segments))
-        if not pages:
+                rows = _xlsx_sheet_rows(_read_zip_member(path, archive, name), shared_strings)
+                drawings = _xlsx_drawing_segments(package, name, index)
+                sheets.append((rows, drawings))
+                grids.append(
+                    SheetGrid(titles.get(name), index, _grid(rows), drawings=bool(drawings))
+                )
+        if not sheets:
             raise ValueError(f"XLSX file contains no worksheets: {path}")
+        read = read_data_tables(grids, path.name)
+        parts.data_tables.extend(read.tables)
+        pages: list[ParsedPage] = []
+        for index, (rows, drawings) in enumerate(sheets, start=1):
+            text = read.pages.get(index)
+            if text is None:
+                pages.append(
+                    _page_from_segments(
+                        file, index, [_Segment("lines", _rows_text(rows)), *drawings]
+                    )
+                )
+            else:
+                pages.append(_page_from_segments(file, index, [_Segment("lines", text)]))
         return pages
+
+    def _parse_delimited(
+        self, path: Path, file: InputFile, parts: _DocumentParts
+    ) -> list[ParsedPage]:
+        """Read a CSV or TSV file as one page of tab-separated rows.
+
+        A file of records is kept as a data table too, and one too large to
+        read row by row reads as its description, as a worksheet does.
+        """
+
+        text = _read_text_document(path)
+        rows = _delimited_rows(text, path.suffix.lower())
+        read = read_data_tables([SheetGrid(path.stem, 1, rows)], path.name)
+        parts.data_tables.extend(read.tables)
+        page_text = read.pages.get(1)
+        if page_text is None:
+            page_text = "\n".join(
+                "\t".join(cell.strip() for cell in row) for row in rows if any(row)
+            )
+        return [_page_from_segments(file, 1, [_Segment("lines", page_text)])]
 
 
 def _text_run_collector(runs: list[tuple[float, float]]) -> Callable[..., None]:
@@ -655,6 +704,7 @@ class _DocumentParts:
 
         self.file = file
         self.assets: list[ParsedAsset] = []
+        self.data_tables: list[DataTable] = []
         self.charts = 0
         self.charts_unreadable = 0
         self.charts_empty = 0
@@ -2681,6 +2731,12 @@ def _xlsx_sheet_text(xml_payload: bytes, shared_strings: list[str]) -> str:
     table that only repeats what the row already says (_beyond_the_table).
     """
 
+    return _rows_text(_xlsx_sheet_rows(xml_payload, shared_strings))
+
+
+def _xlsx_sheet_rows(xml_payload: bytes, shared_strings: list[str]) -> list[dict[int, str]]:
+    """A sheet's non-empty rows, each cell under its column (see _xlsx_sheet_text)."""
+
     root = ElementTree.fromstring(xml_payload)
     rows: list[dict[int, str]] = []
     for row in root.iter():
@@ -2700,14 +2756,59 @@ def _xlsx_sheet_text(xml_payload: bytes, shared_strings: list[str]) -> str:
                 cells[column] = value
         if cells:
             rows.append(cells)
+    return _beyond_the_table(rows) if rows else rows
+
+
+def _rows_text(rows: list[dict[int, str]]) -> str:
     if not rows:
         return ""
-    rows = _beyond_the_table(rows)
     first = min(min(cells) for cells in rows)
     return "\n".join(
         "\t".join(cells.get(column, "") for column in range(first, max(cells) + 1))
         for cells in rows
     )
+
+
+def _grid(rows: list[dict[int, str]]) -> list[list[str]]:
+    """Rows as lists of cells from the sheet's first used column."""
+
+    if not rows:
+        return []
+    first = min(min(cells) for cells in rows)
+    return [[cells.get(column, "") for column in range(first, max(cells) + 1)] for cells in rows]
+
+
+def _delimited_rows(text: str, suffix: str) -> list[list[str]]:
+    """A CSV or TSV file's rows; a CSV may use commas, semicolons or tabs."""
+
+    if suffix == ".tsv":
+        delimiter = "\t"
+    else:
+        sample = "\n".join(text.splitlines()[:20])
+        counts = {mark: sample.count(mark) for mark in (",", ";", "\t")}
+        delimiter = max(counts, key=lambda mark: counts[mark]) if any(counts.values()) else ","
+    return [row for row in csv.reader(text.splitlines(), delimiter=delimiter)]
+
+
+def _xlsx_sheet_titles(path: Path, archive: zipfile.ZipFile, members: list[str]) -> dict[str, str]:
+    """The name each worksheet part has in the workbook, as its tab shows it."""
+
+    names = set(archive.namelist())
+    workbook_name = "xl/workbook.xml"
+    relationships_name = "xl/_rels/workbook.xml.rels"
+    if workbook_name not in names or relationships_name not in names:
+        return {}
+    relationships = _office_relationships(path, archive, workbook_name, relationships_name)
+    root = ElementTree.fromstring(_read_zip_member(path, archive, workbook_name))
+    titles: dict[str, str] = {}
+    for node in root.iter():
+        if _local_name(node.tag) != "sheet":
+            continue
+        target = relationships.get(_office_document_relationship_id(node) or "")
+        title = node.attrib.get("name")
+        if target and title and target[0] in members:
+            titles[target[0]] = title
+    return titles
 
 
 # The rows that must use a column for it to be part of the table, and how often

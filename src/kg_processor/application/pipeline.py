@@ -358,6 +358,8 @@ class KgProcessorPipeline:
         page_rows = prepared.page_rows
         block_rows = prepared.block_rows
         asset_rows = prepared.asset_rows
+        data_table_rows = prepared.data_table_rows
+        data_column_rows = prepared.data_column_rows
         ocr_cache_hits = prepared.ocr_cache_hits
         trace.extend(prepared.trace)
         trace.append(
@@ -418,6 +420,8 @@ class KgProcessorPipeline:
             page_rows=page_rows,
             block_rows=block_rows,
             asset_rows=asset_rows,
+            data_table_rows=data_table_rows,
+            data_column_rows=data_column_rows,
             ocr_cache_hits=ocr_cache_hits,
             extraction_cache_hit=extraction_cache_hit,
             write=True,
@@ -474,6 +478,8 @@ class KgProcessorPipeline:
             page_rows=prepared.page_rows,
             block_rows=prepared.block_rows,
             asset_rows=prepared.asset_rows,
+            data_table_rows=prepared.data_table_rows,
+            data_column_rows=prepared.data_column_rows,
             chunks=prepared.chunks,
             ocr_cache_hits=prepared.ocr_cache_hits,
             trace=trace,
@@ -708,6 +714,8 @@ class KgProcessorPipeline:
             page_rows=[row for shard in prepared for row in shard.page_rows],
             block_rows=[row for shard in prepared for row in shard.block_rows],
             asset_rows=[row for shard in prepared for row in shard.asset_rows],
+            data_table_rows=[row for shard in prepared for row in shard.data_table_rows],
+            data_column_rows=[row for shard in prepared for row in shard.data_column_rows],
             ocr_cache_hits=sum(shard.ocr_cache_hits for shard in prepared),
             extraction_cache_hit=False,
             write=write,
@@ -729,6 +737,8 @@ class KgProcessorPipeline:
         ocr_cache_hits: int,
         extraction_cache_hit: bool,
         write: bool,
+        data_table_rows: list[dict[str, Any]] | None = None,
+        data_column_rows: list[dict[str, Any]] | None = None,
     ) -> GraphWriteBatch:
         """Turn a resolved extraction into a published graph, the same way for every entry.
 
@@ -770,6 +780,8 @@ class KgProcessorPipeline:
             page_rows=page_rows,
             block_rows=block_rows,
             asset_rows=asset_rows,
+            data_table_rows=data_table_rows,
+            data_column_rows=data_column_rows,
             chunks=chunks,
             extraction=extraction,
             entities=filtered.entities,
@@ -1003,6 +1015,8 @@ class KgProcessorPipeline:
         page_rows: list[dict[str, Any]] = []
         block_rows: list[dict[str, Any]] = []
         asset_rows: list[dict[str, Any]] = []
+        data_table_rows: list[dict[str, Any]] = []
+        data_column_rows: list[dict[str, Any]] = []
         trace: list[dict[str, Any]] = []
         ocr_cache_hits = 0
 
@@ -1086,6 +1100,8 @@ class KgProcessorPipeline:
             page_rows.extend(artifacts.pages)
             block_rows.extend(artifacts.blocks)
             asset_rows.extend(artifacts.assets)
+            data_table_rows.extend(artifacts.data_tables)
+            data_column_rows.extend(artifacts.data_columns)
             chunks.extend(
                 chunk_document(
                     parsed,
@@ -1118,6 +1134,8 @@ class KgProcessorPipeline:
             page_rows=page_rows,
             block_rows=block_rows,
             asset_rows=asset_rows,
+            data_table_rows=data_table_rows,
+            data_column_rows=data_column_rows,
             ocr_cache_hits=ocr_cache_hits,
             trace=trace,
         )
@@ -1421,6 +1439,8 @@ class KgProcessorPipeline:
         trace: list[dict[str, Any]],
         ocr_cache_hits: int,
         extraction_cache_hit: bool,
+        data_table_rows: list[dict[str, Any]] | None = None,
+        data_column_rows: list[dict[str, Any]] | None = None,
     ) -> tuple[GraphWriteBatch, GraphQualityResult]:
         """Evaluate final quality and assemble all persistence and report artifacts.
 
@@ -1554,6 +1574,8 @@ class KgProcessorPipeline:
                 pages=page_rows,
                 blocks=block_rows,
                 assets=asset_rows,
+                data_tables=data_table_rows or [],
+                data_columns=data_column_rows or [],
                 chunks=chunks,
                 nodes=assembly.nodes,
                 edges=assembly.edges,
@@ -2199,6 +2221,8 @@ class _PreparedFiles:
     page_rows: list[dict[str, Any]]
     block_rows: list[dict[str, Any]]
     asset_rows: list[dict[str, Any]]
+    data_table_rows: list[dict[str, Any]]
+    data_column_rows: list[dict[str, Any]]
     ocr_cache_hits: int
     trace: list[dict[str, Any]]
 
@@ -2252,6 +2276,7 @@ def build_job_file_results(
             "pages": sum(1 for row in batch.pages if row.get("file_id") == file_id),
             "blocks": sum(1 for row in batch.blocks if row.get("file_id") == file_id),
             "assets": sum(1 for row in batch.assets if row.get("file_id") == file_id),
+            "data_tables": sum(1 for row in batch.data_tables if row.get("file_id") == file_id),
             "chunks": sum(1 for chunk in batch.chunks if chunk.file_id == file_id),
             "nodes": node_rows,
             "edges": edge_rows,
@@ -2320,6 +2345,7 @@ def _write_counts(batch: GraphWriteBatch) -> dict[str, int]:
         "pages": len(batch.pages),
         "blocks": len(batch.blocks),
         "assets": len(batch.assets),
+        "data_tables": len(batch.data_tables),
         "chunks": len(batch.chunks),
         "nodes": len(batch.nodes),
         "edges": len(batch.edges),

@@ -71,6 +71,34 @@ _PAGE_COLUMNS = [
     "raw_text",
     "detected_language",
 ]
+_DATA_TABLE_COLUMNS = [
+    "id",
+    "graph_id",
+    "file_id",
+    "document_id",
+    "name",
+    "sheet",
+    "page_number",
+    "row_count",
+    "column_count",
+    "codebook",
+    "described",
+]
+_DATA_COLUMN_COLUMNS = [
+    "id",
+    "graph_id",
+    "file_id",
+    "table_id",
+    "position",
+    "name",
+    "label",
+    "question",
+    "group_name",
+    "type",
+    "role",
+    "value_labels_json",
+    "values_json",
+]
 _CHUNK_COLUMNS = list(Chunk.model_fields)
 _NODE_COLUMNS = list(GraphNode.model_fields)
 _EDGE_COLUMNS = list(GraphEdge.model_fields)
@@ -92,6 +120,8 @@ _TABLES: tuple[tuple[str, list[str], type[BaseModel] | None], ...] = (
     ("pages", _PAGE_COLUMNS, None),
     ("blocks", _BLOCK_COLUMNS, None),
     ("assets", _ASSET_COLUMNS, None),
+    ("data_tables", _DATA_TABLE_COLUMNS, None),
+    ("data_columns", _DATA_COLUMN_COLUMNS, None),
     ("chunks", _CHUNK_COLUMNS, Chunk),
     ("nodes", _NODE_COLUMNS, GraphNode),
     ("edges", _EDGE_COLUMNS, GraphEdge),

@@ -475,7 +475,8 @@ configuration that turns the page off is refused when it loads.
 ## Documents, Datasets, And Images
 
 Each source file is a document, a dataset, or an image, by its type. A dataset -
-a spreadsheet or delimited table - is profiled from its name and opening rows:
+a spreadsheet or delimited table (`.xlsx`, `.csv`, `.tsv`) - is profiled from
+its name and opening rows:
 
 | Profile | Entity pass | Relation pass |
 | --- | --- | --- |
@@ -496,6 +497,40 @@ subject is the relation's source or its target - and a column the ontology
 cannot hold is turned away with its reason (`unknown_relation`,
 `relation_type_rules`, `no_subject`, ...). The profile event in the extraction
 trace records both the kept `columns` and the `rejected_columns`.
+
+### Data tables
+
+A sheet of records - one row per respondent, sample or sale, one column per
+variable - answers questions by counting, averaging and comparing its values,
+which no reading of its rows as text can do. Every worksheet and every CSV or
+TSV file is tested for this shape, without a model: a header row among its
+first ten rows, at least 20 records and two columns, each column holding one
+kind of value (numbers or text) in 95% of its cells and nine columns in ten
+doing so, few cells past the header's columns, little prose (long cells under
+a tenth of the filled ones), and no chart or picture on the sheet. A sheet
+that passes is kept as a **data table** (`data_tables`, `data_columns`;
+`KG_DATA_TABLE`, `KG_DATA_COLUMN`): each column with its values, as JSON, and
+its role - `identifier`, `weight`, `flag` (a ticked option), `dimension` (a
+category or code), `measure`, or `text`.
+
+A codebook anywhere in the workbook explains it: a sheet with a column whose
+values are mostly the table's column names, an optional column of short
+codes, and text that either changes with the code (a value's label: 1 =
+Germany) or stays the same for the variable (its label and question). Columns
+answering one question, or sharing a name's shortest common stem, form a group.
+
+A data table with at least 10,000 filled cells, half of them numbers - or with
+200,000 cells of any kind - is too large to read row by row: its page reads
+as a description of the table (its size, columns, labels, questions and codes)
+instead of its cells, and its codebook's page says it is one. Every other data
+table keeps its page as it was, so a small table's rows are still read for what
+they state, and is kept as data besides. Ask answers from a data table with two
+tools (`react/src/server/ask/data-tables.ts`): `findDataColumns` finds the
+columns a question is about, and `queryDataTable` evaluates a structured query -
+a count, share, mean, median, sum, minimum, maximum or distribution, over rows
+that pass filters, per group, weighted by the table's weight column when it has
+one - over the values in memory, the same way in every runtime. Its answer
+states its definition and base (n); nothing a model writes runs as SQL.
 
 A worksheet is read row by row with each cell under its own column, an empty
 cell kept as an empty field. A row copied across the sheet - its cells repeated

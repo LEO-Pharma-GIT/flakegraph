@@ -15,6 +15,15 @@ import {
   TOOL_NEIGHBORHOOD_RELATION_MAX,
   TOOL_RELATION_SEGMENT_CHAR_LIMIT,
 } from "./constants";
+import {
+  DataQueryError,
+  FILTER_OPERATIONS,
+  MEASURES,
+  findDataColumns,
+  graphDataTables,
+  queryDataTable,
+  renderDataResult,
+} from "./data-tables";
 import { askEmbeddingFor, prepareDense } from "./dense";
 import { resolveAskEmbeddings } from "./embedding-model";
 import { formatGraphSearch, hasGraphHit } from "./format";
@@ -90,6 +99,8 @@ export const ASK_TOOL_NAMES = [
   "searchEvidence",
   "getNeighborhood",
   "listDocuments",
+  "findDataColumns",
+  "queryDataTable",
   "readDocumentEvidence",
   "getEntityEvidence",
   "getRelationEvidence",
@@ -131,6 +142,8 @@ export function createAskTools(input: AskToolSession) {
     }
     return { documentIds: merged };
   };
+  // The data files' tables travel beside the graph as loaded, not its scoped copy.
+  const data = graphDataTables(input.dataset);
   const documentNames = documentNameIndex(session.dataset.documents);
   const records = documentRecords(session.dataset);
   const entityDocuments = entityDocumentIndex(session.dataset);
@@ -670,6 +683,83 @@ Use this as the first action when the user refers to "the file", a document name
           graphAvailable: true,
         })),
       }),
+    }),
+    findDataColumns: tool({
+      description: `Find the columns of the graph's data tables - spreadsheets and CSV files kept as data: one row per respondent, sample or record, one column per variable - that a question is about.
+
+Each column comes with its table id, role (dimension, flag, measure, weight, identifier, text), label, the question it answers, its codes and labels or its range. Use it before queryDataTable, and whenever a question asks for a share, count, average or comparison across respondents or records that a data file can answer. Search with the words the question uses; pass tableId to list a table's columns.`,
+      inputSchema: z.object({
+        query: z.string().optional().describe("Words for what the columns hold, such as 'prescribe oral JAK' or 'country'."),
+        tableId: z.string().optional().describe("Only this table's columns (an id or name findDataColumns returned)."),
+        documentIds: z.array(z.string().min(1)).optional(),
+        limit: z.number().int().min(1).max(80).optional(),
+      }),
+      execute: async ({ query, tableId, documentIds, limit }) => {
+        session.onProgress?.({ phase: "searching_evidence", message: "Looking up data table columns", detail: query });
+        if (!data) {
+          return structuredObservation("GRAPH_EMPTY_RESULT", { tool: "findDataColumns", reason: "This graph holds no data tables." });
+        }
+        const scoped = documentScope(documentIds);
+        if (scoped.mismatch) {
+          return structuredObservation("GRAPH_DOCUMENT_SCOPE_MISMATCH", scoped.mismatch);
+        }
+        const result = findDataColumns(data, { query, tableId, documentIds: scoped.documentIds, limit });
+        if (result.tables.length === 0) {
+          return structuredObservation("GRAPH_EMPTY_RESULT", { query, tool: "findDataColumns" });
+        }
+        return { text: result.text, documentIds: result.tables.map((table) => table.documentId) };
+      },
+    }),
+    queryDataTable: tool({
+      description: `Compute a number from a data table's values: a count of rows, the share of rows with a value, a mean, median, sum, minimum or maximum, or a column's distribution - over rows that pass filters, and per group when grouped.
+
+Name the table and columns exactly as findDataColumns returned them; give values as codes or their labels. A share counts the values you give among the rows that answered the column; a ticked option recorded only as 1 or blank (no 0s) is a share of every row, a blank being an option not ticked. The result says which base it used and how many rows had no value - say so when you report it. Rows are weighted by the table's weight column when it has one. Report the result with its base (n) and what was counted, as the tool states it; several columns at once compare the options of one question.`,
+      inputSchema: z.object({
+        table: z.string().min(1).describe("The table's id or name."),
+        measure: z.enum(MEASURES),
+        columns: z.array(z.string().min(1)).max(40).optional().describe("The columns measured; each gets its own result."),
+        values: z.array(z.union([z.string(), z.number()])).max(40).optional().describe("For a share: the codes or labels that count."),
+        filters: z
+          .array(
+            z.object({
+              column: z.string().min(1),
+              op: z.enum(FILTER_OPERATIONS),
+              values: z.array(z.union([z.string(), z.number()])).max(60).optional(),
+              min: z.number().optional(),
+              max: z.number().optional(),
+            }),
+          )
+          .max(8)
+          .optional(),
+        groupBy: z.array(z.string().min(1)).max(2).optional().describe("Up to two columns to give a result per value of."),
+        weighted: z.boolean().optional(),
+        base: z.enum(["answered", "all"]).optional(),
+        documentIds: z.array(z.string().min(1)).optional(),
+      }),
+      execute: async ({ documentIds, ...query }) => {
+        session.onProgress?.({ phase: "searching_evidence", message: "Computing from a data table", detail: query.table });
+        if (!data) {
+          return structuredObservation("GRAPH_EMPTY_RESULT", { tool: "queryDataTable", reason: "This graph holds no data tables." });
+        }
+        const scoped = documentScope(documentIds);
+        if (scoped.mismatch) {
+          return structuredObservation("GRAPH_DOCUMENT_SCOPE_MISMATCH", scoped.mismatch);
+        }
+        try {
+          const result = queryDataTable(data, query, scoped.documentIds);
+          const text = renderDataResult(result);
+          return {
+            text,
+            documentIds: [result.table.documentId],
+            citations: [named({ quote: text, documentId: result.table.documentId, entityId: null, entityName: null })],
+          };
+        } catch (error) {
+          if (error instanceof DataQueryError) {
+            return structuredObservation("INVALID_DATA_QUERY", { tool: "queryDataTable", reason: error.message });
+          }
+          throw error;
+        }
+      },
     }),
     readDocumentEvidence: tool({
       description: `Read an ordered window of source quotes from one document id returned by listDocuments.

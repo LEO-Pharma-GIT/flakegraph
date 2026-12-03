@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -27,6 +28,8 @@ class DocumentArtifacts:
     blocks: list[dict[str, Any]]
     assets: list[dict[str, Any]]
     trace_event: dict[str, Any]
+    data_tables: list[dict[str, Any]] = field(default_factory=list)
+    data_columns: list[dict[str, Any]] = field(default_factory=list)
 
 
 def build_document_artifacts(
@@ -45,6 +48,8 @@ def build_document_artifacts(
         blocks=block_rows(graph_id, file, parsed),
         assets=asset_rows(graph_id, file, parsed),
         trace_event=ocr_trace_event(file, parsed, ocr_cache_id, cache_hit),
+        data_tables=data_table_rows(graph_id, file, parsed),
+        data_columns=data_column_rows(graph_id, file, parsed),
     )
 
 
@@ -216,3 +221,63 @@ def asset_rows(graph_id: str, file: InputFile, parsed: ParsedDocument) -> list[d
         }
         for asset in parsed.assets
     ]
+
+
+def data_table_rows(graph_id: str, file: InputFile, parsed: ParsedDocument) -> list[dict[str, Any]]:
+    """One row for each data table the file holds (kg_processor.domain.data_tables)."""
+
+    return [
+        {
+            "id": data_table_id(graph_id, file.id, table.page_number),
+            "graph_id": graph_id,
+            "file_id": file.id,
+            "document_id": file.id,
+            "name": table.name,
+            "sheet": table.sheet,
+            "page_number": table.page_number,
+            "row_count": table.row_count,
+            "column_count": len(table.columns),
+            "codebook": table.codebook,
+            "described": table.described,
+        }
+        for table in parsed.data_tables
+    ]
+
+
+def data_column_rows(
+    graph_id: str, file: InputFile, parsed: ParsedDocument
+) -> list[dict[str, Any]]:
+    """One row for each column of the file's data tables, its values as JSON.
+
+    Values and codes travel as JSON text, so a column of numbers, text and
+    blanks keeps its exact values through Parquet and Snowflake alike.
+    """
+
+    rows: list[dict[str, Any]] = []
+    for table in parsed.data_tables:
+        table_id = data_table_id(graph_id, file.id, table.page_number)
+        for column in table.columns:
+            rows.append(
+                {
+                    "id": stable_id("data_column", table_id, column.position),
+                    "graph_id": graph_id,
+                    "file_id": file.id,
+                    "table_id": table_id,
+                    "position": column.position,
+                    "name": column.name,
+                    "label": column.label,
+                    "question": column.question,
+                    "group_name": column.group,
+                    "type": column.type,
+                    "role": column.role,
+                    "value_labels_json": json.dumps(column.value_labels, ensure_ascii=False),
+                    "values_json": json.dumps(column.values, ensure_ascii=False),
+                }
+            )
+    return rows
+
+
+def data_table_id(graph_id: str, file_id: str, page_number: int) -> str:
+    """A data table's id: one per sheet of one file in one graph."""
+
+    return stable_id("data_table", graph_id, file_id, page_number)

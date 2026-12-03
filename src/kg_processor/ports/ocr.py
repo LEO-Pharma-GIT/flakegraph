@@ -44,6 +44,8 @@ OCR_SUPPORTED_SUFFIXES: dict[str, frozenset[str]] = {
             ".pptm",
             ".ppt",
             ".xlsx",
+            ".csv",
+            ".tsv",
         }
     ),
     "tesseract_internal": frozenset(

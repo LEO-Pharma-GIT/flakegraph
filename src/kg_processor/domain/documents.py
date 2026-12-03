@@ -14,6 +14,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from kg_processor.domain.data_tables import DataTable
+
 
 class InputFile(BaseModel):
     """A locally readable document plus immutable provenance from its source."""
@@ -85,3 +87,5 @@ class ParsedDocument(BaseModel):
     pages: list[ParsedPage]
     assets: list[ParsedAsset] = Field(default_factory=list)
     provider_metadata: dict[str, Any] = Field(default_factory=dict)
+    # The sheets read as records, kept as data (see kg_processor.domain.data_tables).
+    data_tables: list[DataTable] = Field(default_factory=list)

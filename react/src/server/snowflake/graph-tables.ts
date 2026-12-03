@@ -54,6 +54,8 @@ export const GRAPH_DATA_TABLES = [
   "KG_CHUNK",
   "KG_COMMUNITY",
   "KG_COMMUNITY_FINDING",
+  "KG_DATA_COLUMN",
+  "KG_DATA_TABLE",
   "KG_DISCARDED_WINDOW",
   "KG_DOCUMENT",
   "KG_EDGE",
@@ -127,6 +129,10 @@ export function reviewEdgeQuery(nodeLimit: number, edgeLimit: number): string {
 export const RETRIEVAL_CHUNK_QUERY =
   "SELECT ID, GRAPH_ID, FILE_ID, DOCUMENT_ID, PAGE_NUMBER, CHUNK_INDEX, CONTENT, START_OFFSET, END_OFFSET, " +
   "SECTION_PATH, BLOCK_IDS FROM KG_CHUNK WHERE GRAPH_ID = ? ORDER BY DOCUMENT_ID, CHUNK_INDEX";
+
+/** A graph's data tables and their columns, values included, for questions that aggregate them. */
+export const DATA_TABLE_QUERY = "SELECT * FROM KG_DATA_TABLE WHERE GRAPH_ID = ? ORDER BY ID";
+export const DATA_COLUMN_QUERY = "SELECT * FROM KG_DATA_COLUMN WHERE GRAPH_ID = ? ORDER BY TABLE_ID, POSITION";
 
 /** Every entity of a graph as question answering reads it, without its vector. */
 export const RETRIEVAL_NODE_QUERY = "SELECT * EXCLUDE EMBEDDING FROM KG_NODE WHERE GRAPH_ID = ? ORDER BY DEGREE DESC NULLS LAST, ID";

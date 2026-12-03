@@ -397,6 +397,9 @@ class GraphWriteBatch(BaseModel):
     pages: list[dict[str, Any]]
     blocks: list[dict[str, Any]] = Field(default_factory=list)
     assets: list[dict[str, Any]] = Field(default_factory=list)
+    # The data files' tables and their columns (kg_processor.domain.data_tables).
+    data_tables: list[dict[str, Any]] = Field(default_factory=list)
+    data_columns: list[dict[str, Any]] = Field(default_factory=list)
     chunks: list[Chunk]
     nodes: list[GraphNode]
     edges: list[GraphEdge]
