@@ -513,9 +513,13 @@ level, which settles whether a numeric column is a category or a quantity -
 and Parquet, Feather/Arrow and JSON records (`.jsonl`, `.ndjson`, or a `.json`
 list of objects, nested objects flattened into dotted columns) their types and
 any field descriptions. A JSON document that is not a list of records reads as
-text. A file of more than 50 million cells is refused rather than read in
-part. Its page reads as its rows, codes by their labels, or as its description
-when large, as a sheet's does.
+text, as does JSON that does not parse; the fields beside a document's list of
+records read as a page of their own. A missing value a statistical file
+declares (an SPSS user-missing code) is a blank whose label says so. A file of
+more than 20 million cells, a text file or OpenDocument sheet part over 50 MB,
+and a columnar file with list columns are refused rather than read in part,
+each counted before its values are held. Its page reads as its rows, codes by
+their labels, or as its description when large, as a sheet's does.
 
 Every worksheet - of an `.xlsx`, legacy `.xls` or OpenDocument `.ods` workbook -
 and every CSV or TSV file is tested for the shape of a table, without a model:
