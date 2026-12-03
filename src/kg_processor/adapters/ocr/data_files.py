@@ -36,6 +36,7 @@ from typing import Any, cast
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pyreadstat
 import xlrd  # type: ignore[import-untyped]
@@ -65,6 +66,11 @@ MAX_CELLS = 20_000_000
 # A text file (JSON) or an archive member (an OpenDocument sheet) is read only
 # up to this size, as the built-in parser reads any other text or Office part.
 MAX_FILE_BYTES = 50 * 1024 * 1024
+# A file's cells may hold this many characters of text in all, and its decoded
+# columns this many bytes - what a compressed or dictionary-encoded file can
+# unpack to is bounded however small the file is.
+MAX_CHARACTERS = 50_000_000
+MAX_DECODED_BYTES = 512 * 1024 * 1024
 # One cell's text is kept up to this many characters, and a table's rows read
 # as its page only up to this many; a longer table reads as its description.
 _CELL_CHARACTERS = 10_000
@@ -75,15 +81,16 @@ _JSON_PAGE_CHARACTERS = 200_000
 # A JSON Lines file may hold this share of lines that are no JSON object and
 # still be a table; a file with more is read as text.
 _BAD_LINE_SHARE = 0.1
+# Text whose every other byte is mostly zero is UTF-16.
+_UTF16_ZEROS = 0.3
 _LEVELS = frozenset({"nominal", "ordinal", "scale"})
+# A columnar file is decoded this many rows at a time.
+_ARROW_BATCH_ROWS = 10_000
 # Nested JSON objects are flattened into dotted columns ("address.city") this deep.
 _JSON_DEPTH = 3
 # Whole numbers past this lose digits as floats, and are kept as their text.
 _EXACT_INTEGER = 2**53
 _EXACT_DIGITS = 15
-# A missing-value range a statistical file declares is listed code by code up
-# to this wide.
-_MISSING_RANGE = 100
 _ODS_NS = {
     "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
     "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
@@ -201,9 +208,10 @@ _STATISTICAL_KINDS = {
 def _statistical_columns(path: Path) -> tuple[list[ColumnSource], str | None]:
     """A statistical file's columns, with its variable labels, value labels and levels.
 
-    A value the file declares missing (an SPSS user-missing code) is a blank,
-    and its label says it is a missing value, so a question about who refused
-    or did not know is told why those rows have none.
+    A value the file declares missing (an SPSS user-missing code, a Stata
+    ``.a``-``.z``) is a blank in its column, so no mean counts it; beside the
+    column, "<name> (missing)" says which missing value each such row has,
+    by its label, so who refused or did not know can still be counted.
     """
 
     readers: dict[str, Any] = {
@@ -217,36 +225,80 @@ def _statistical_columns(path: Path) -> tuple[list[ColumnSource], str | None]:
     reader = readers[path.suffix.lower()]
     _, meta = reader(str(path), metadataonly=True)
     width = max(len(meta.column_names), 1)
+    declared = _missing_meta(reader, path, meta)
+    keep_missing = declared is not meta
+    options: dict[str, Any] = {"user_missing": True} if keep_missing else {}
     if meta.number_rows is not None:
-        _check_size(path, int(meta.number_rows) * width)
-        frame, meta = reader(str(path))
+        rows = int(meta.number_rows)
+        _check_size(path, rows * width)
+        _check_text_width(path, meta, rows)
+        frame, meta = reader(str(path), **options)
     else:
         # A format that does not say how many rows it holds is read one row
         # past the limit, to tell whether it passes it.
         limit = MAX_CELLS // width + 1
-        frame, meta = reader(str(path), row_limit=limit)
+        frame, meta = reader(str(path), row_limit=limit, **options)
         _check_size(path, len(frame) * width if len(frame) < limit else MAX_CELLS + 1)
     names_to_labels = dict(meta.column_names_to_labels or {})
     value_labels = dict(meta.variable_value_labels or {})
     levels = dict(getattr(meta, "variable_measure", None) or {})
-    missing = _declared_missing(_missing_meta(reader, path, meta))
-    columns = [
-        ColumnSource(
-            name=str(name),
-            values=[_cell(value) for value in frame[name].tolist()],
-            **_label_or_question(names_to_labels.get(name)),
-            value_labels=_value_labels(value_labels.get(name, {}), missing.get(str(name), set())),
-            level=_level(levels.get(name)),
+    missing = _declared_missing(declared)
+    columns: list[ColumnSource] = []
+    for name in meta.column_names:
+        labels = _value_labels(value_labels.get(name, {}))
+        raw = [_cell(value) for value in frame[name].tolist()]
+        is_missing = missing.get(str(name))
+        numeric = sum(1 for value in raw if isinstance(value, float))
+        reasons: list[DataValue] = []
+        values: list[DataValue] = []
+        for value in raw:
+            # Stata's extended missing values come as their letter in a numeric variable.
+            letter = isinstance(value, str) and numeric and len(value) == 1 and value.isalpha()
+            if letter or (is_missing is not None and value is not None and is_missing(value)):
+                text = f".{value}" if letter else _code(value)
+                reasons.append(labels.get(text) or labels.get(str(value)) or text)
+                values.append(None)
+            else:
+                reasons.append(None)
+                values.append(value)
+        columns.append(
+            ColumnSource(
+                name=str(name),
+                values=values,
+                **_label_or_question(names_to_labels.get(name)),
+                value_labels=labels,
+                level=_level(levels.get(name)),
+            )
         )
-        for name in meta.column_names
-    ]
+        if any(reason is not None for reason in reasons):
+            columns.append(
+                ColumnSource(
+                    name=f"{name} (missing)",
+                    values=reasons,
+                    label=f"Which missing value {name} holds, where it holds one",
+                )
+            )
     labelled = any(column.label or column.question or column.value_labels for column in columns)
     kind = _STATISTICAL_KINDS[path.suffix.lower()]
     return columns, (f"the {kind} file's own variable and value labels" if labelled else None)
 
 
+def _check_text_width(path: Path, meta: Any, rows: int) -> None:
+    """Refuse a file whose text variables would unpack to more than the character budget."""
+
+    types = dict(getattr(meta, "readstat_variable_types", None) or {})
+    widths = dict(getattr(meta, "variable_storage_width", None) or {})
+    per_row = sum(int(widths.get(name) or 0) for name, kind in types.items() if kind == "string")
+    if per_row * rows > MAX_CHARACTERS:
+        raise DataFileTooLargeError(
+            f"{path.name}'s text variables hold up to {per_row * rows:,} characters, more than "
+            f"the {MAX_CHARACTERS:,} a data file may have to be read as data"
+        )
+
+
 def _missing_meta(reader: Any, path: Path, meta: Any) -> Any:
-    """The file's metadata with its declared missing values, which a plain read leaves out."""
+    """The file's metadata with its declared missing values, which a plain read leaves out;
+    ``meta`` itself for a format that declares none."""
 
     try:
         _, declared = reader(str(path), metadataonly=True, user_missing=True)
@@ -256,37 +308,51 @@ def _missing_meta(reader: Any, path: Path, meta: Any) -> Any:
     return declared
 
 
-def _declared_missing(meta: Any) -> dict[str, set[str]]:
-    """The codes each variable declares missing, as text: SPSS ranges and values."""
+@dataclass(frozen=True)
+class _Missing:
+    """The values a variable declares missing: codes, and ranges of numbers."""
 
-    declared: dict[str, set[str]] = {}
-    for name, ranges in (getattr(meta, "missing_ranges", None) or {}).items():
-        for item in ranges or []:
-            low, high = item.get("lo"), item.get("hi")
-            codes: set[str] = set()
-            numeric = isinstance(low, int | float) and isinstance(high, int | float)
-            if numeric and float(high) - float(low) <= _MISSING_RANGE:
-                codes = {_code(float(value)) for value in range(int(low), int(high) + 1)}
-            else:
-                codes = {_code(_cell(bound)) for bound in (low, high) if _cell(bound) is not None}
-            declared.setdefault(str(name), set()).update(codes)
-    for name, values in (getattr(meta, "missing_user_values", None) or {}).items():
-        declared.setdefault(str(name), set()).update(
-            _code(_cell(value)) for value in values if _cell(value) is not None
+    codes: frozenset[str]
+    ranges: tuple[tuple[object, object], ...]
+
+    def __call__(self, value: DataValue) -> bool:
+        if _code(value) in self.codes:
+            return True
+        return any(_within(value, low, high) for low, high in self.ranges)
+
+
+def _within(value: DataValue, low: object, high: object) -> bool:
+    if isinstance(value, float) and isinstance(low, int | float) and isinstance(high, int | float):
+        return float(low) <= value <= float(high)
+    return _code(value) in {_code(_cell(low)), _code(_cell(high))}
+
+
+def _declared_missing(meta: Any) -> dict[str, _Missing]:
+    """For each variable that declares missing values, which values are."""
+
+    ranges_by_name = dict(getattr(meta, "missing_ranges", None) or {})
+    values_by_name = dict(getattr(meta, "missing_user_values", None) or {})
+    declared: dict[str, _Missing] = {}
+    for name in {*ranges_by_name, *values_by_name}:
+        ranges = tuple(
+            (item.get("lo"), item.get("hi"))
+            for item in ranges_by_name.get(name) or []
+            if isinstance(item, dict)
         )
+        cells = (_cell(value) for value in values_by_name.get(name) or [])
+        codes = frozenset(_code(cell) for cell in cells if cell is not None)
+        declared[str(name)] = _Missing(codes, ranges)
     return declared
 
 
-def _value_labels(labels: dict[object, object], missing: set[str]) -> dict[str, str]:
+def _value_labels(labels: dict[object, object]) -> dict[str, str]:
     """A variable's value labels keyed by its codes as text: 1.0 is "1"."""
 
     coded: dict[str, str] = {}
     for code, label in labels.items():
         key = _cell(code)
-        if key is None or label is None:
-            continue
-        text = _code(key)
-        coded[text] = f"{label} (missing value)" if text in missing else str(label)
+        if key is not None and label is not None:
+            coded[_code(key)] = str(label)
     return coded
 
 
@@ -311,75 +377,82 @@ def _label_or_question(value: object) -> dict[str, str | None]:
 
 
 def _columnar_columns(path: Path) -> list[ColumnSource]:
-    """A Parquet, Feather or Arrow file's columns, decoded to plain values."""
+    """A Parquet, Feather or Arrow file's columns, decoded batch by batch within the budget."""
 
-    table = _arrow_table(path)
+    schema, batches = _arrow_batches(path)
+    budget = _Budget(path)
+    values: list[list[DataValue]] = [[] for _ in schema]
+    for batch in batches:
+        budget.spend_cells(batch.num_rows * batch.num_columns)
+        budget.spend_bytes(batch.nbytes)
+        for index, column in enumerate(batch.columns):
+            values[index].extend(_decoded(column, budget))
     columns: list[ColumnSource] = []
-    for field_, column in zip(table.schema, table.columns, strict=True):
+    for field_, column_values in zip(schema, values, strict=True):
         description = (field_.metadata or {}).get(b"description")
         columns.append(
             ColumnSource(
                 name=field_.name,
-                values=[_cell(value) for value in column.to_pylist()],
+                values=_exact_integers(field_.type, column_values),
                 label=description.decode("utf-8", "replace") if description else None,
             )
         )
     return columns
 
 
-def _arrow_table(path: Path) -> pa.Table:
-    """A columnar file's table, its size checked from its metadata before it is read."""
+def _arrow_batches(path: Path) -> tuple[pa.Schema, Iterator[pa.RecordBatch]]:
+    """A columnar file's schema and its batches, read one at a time.
+
+    A Parquet file's row and column counts are checked from its footer before
+    any batch is read; an Arrow file or stream is checked as each batch comes.
+    """
 
     if path.suffix.lower() == ".parquet":
         parquet = cast(Any, pq).ParquetFile(path)
         _check_size(path, parquet.metadata.num_rows * parquet.metadata.num_columns)
-        _check_nested(path, parquet.schema_arrow)
-        return cast(pa.Table, parquet.read())
+        return parquet.schema_arrow, parquet.iter_batches(batch_size=_ARROW_BATCH_ROWS)
     try:
         reader = cast(Any, ipc).open_file(pa.memory_map(str(path)))
     except pa.ArrowInvalid:
-        return _arrow_stream(path)
-    _check_nested(path, reader.schema)
-    # Batches of an Arrow file are mapped, not read: counting their rows
-    # touches only their headers.
-    rows = sum(reader.get_batch(index).num_rows for index in range(reader.num_record_batches))
-    _check_size(path, rows * len(reader.schema))
-    return cast(pa.Table, reader.read_all())
+        try:
+            stream = cast(Any, ipc).open_stream(pa.memory_map(str(path)))
+        except pa.ArrowInvalid:
+            # Feather version 1 is neither an Arrow file nor a stream.
+            table = cast(pa.Table, cast(Any, feather).read_table(str(path)))
+            return table.schema, iter(table.to_batches(max_chunksize=_ARROW_BATCH_ROWS))
+        return stream.schema, iter(stream)
+    return reader.schema, (reader.get_batch(index) for index in range(reader.num_record_batches))
 
 
-def _arrow_stream(path: Path) -> pa.Table:
-    """An Arrow stream's table, counted batch by batch; Feather version 1 read whole."""
+def _decoded(column: pa.Array, budget: _Budget) -> list[DataValue]:
+    """One batch's values of a column, text clipped before it is unpacked.
 
-    try:
-        stream = cast(Any, ipc).open_stream(pa.memory_map(str(path)))
-    except pa.ArrowInvalid:
-        # Feather version 1 is neither an Arrow file nor a stream.
-        table = cast(pa.Table, cast(Any, feather).read_table(str(path)))
-        _check_size(path, table.num_rows * table.num_columns)
-        _check_nested(path, table.schema)
-        return table
-    _check_nested(path, stream.schema)
-    batches = []
-    cells = 0
-    for batch in stream:
-        cells += batch.num_rows * batch.num_columns
-        _check_size(path, cells)
-        batches.append(batch)
-    return pa.Table.from_batches(batches, schema=stream.schema)
-
-
-def _check_nested(path: Path, schema: pa.Schema) -> None:
-    """Refuse a list column: one cell of it may hold any number of values.
-
-    A struct is a few named fields, kept as JSON text as a nested JSON object
-    is; a list's length is bounded by nothing the size check reads.
+    A dictionary-encoded column repeats one long string by reference; its
+    dictionary is clipped first, so each row unpacks a clipped copy.
     """
 
-    for field_ in schema:
-        if pa.types.is_list(field_.type) or pa.types.is_large_list(field_.type):
-            raise DataFileTooLargeError(
-                f"{path.name}: column {field_.name} holds lists, which a data table does not keep"
-            )
+    if pa.types.is_dictionary(column.type):
+        dictionary = column.dictionary
+        if pa.types.is_string(dictionary.type) or pa.types.is_large_string(dictionary.type):
+            dictionary = cast(Any, pc).utf8_slice_codeunits(dictionary, 0, _CELL_CHARACTERS)
+        column = pa.DictionaryArray.from_arrays(column.indices, dictionary)
+    elif pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+        column = cast(Any, pc).utf8_slice_codeunits(column, 0, _CELL_CHARACTERS)
+    values = [_cell(value) for value in column.to_pylist()]
+    budget.spend_characters(sum(len(value) for value in values if isinstance(value, str)))
+    return values
+
+
+def _exact_integers(kind: pa.DataType, values: list[DataValue]) -> list[DataValue]:
+    """An integer column with a value no float holds exactly keeps every value as text.
+
+    Such a column is an identifier (an order number), whose values a float
+    would merge; kept as text, its values stay apart and are never summed.
+    """
+
+    if not pa.types.is_integer(kind) or not any(isinstance(value, str) for value in values):
+        return values
+    return [None if value is None else _code(value) for value in values]
 
 
 # ---------------------------------------------------------------------------
@@ -390,14 +463,17 @@ def _records(path: Path) -> DataFileRead:
     """A file of JSON records as a table; any other JSON document as a page of text.
 
     The fields beside a document's list of records (a title, a summary) read
-    as a page of their own; JSON that does not parse reads as text.
+    as a page of their own; JSON that does not parse, and records too sparse
+    to be a table of cells (a log whose every line has keys of its own), read
+    as text.
     """
 
     text = _read_text(path)
     records: list[object] | None
     siblings: dict[str, object] = {}
+    skipped = 0
     if path.suffix.lower() in {".jsonl", ".ndjson"}:
-        records = _json_lines(text)
+        records, skipped = _json_lines(text)
     else:
         try:
             document = json.loads(text)
@@ -410,23 +486,33 @@ def _records(path: Path) -> DataFileRead:
     names: dict[str, None] = {}
     for row in rows:
         names.update(dict.fromkeys(row))
-    # Sparse records - each with a few keys of many - count the cells they fill.
-    _check_size(path, sum(len(row) for row in rows))
+    # Every column holds a value per row, filled or not.
+    if len(rows) * len(names) > MAX_CELLS:
+        return DataFileRead(tables=[], pages=[_text_page(text)])
+    budget = _Budget(path)
+    budget.spend_characters(len(text))
     columns = [
         ColumnSource(name=name, values=[_cell(row.get(name)) for row in rows]) for name in names
     ]
+    notes = dict(siblings)
+    if skipped:
+        notes["lines that are no JSON object and were left out"] = skipped
     extra = (
-        [_text_page(json.dumps(siblings, ensure_ascii=False, indent=1, default=_json_default))]
-        if siblings
+        [_text_page(json.dumps(notes, ensure_ascii=False, indent=1, default=_json_default))]
+        if notes
         else []
     )
     return _typed(path, columns, None, extra)
 
 
-def _json_lines(text: str) -> list[object] | None:
-    """A JSON Lines file's records, without lines that hold none; None when too many do not."""
+def _json_lines(text: str) -> tuple[list[object] | None, int]:
+    """A JSON Lines file's records and how many lines held none; None when too many did not.
 
-    lines = [line for line in text.splitlines() if line.strip()]
+    Records are split at line feeds only: a JSON string may hold any other
+    line-separating character.
+    """
+
+    lines = [line for line in text.split("\n") if line.strip()]
     records: list[object] = []
     for line in lines:
         try:
@@ -435,19 +521,24 @@ def _json_lines(text: str) -> list[object] | None:
             continue
         if isinstance(value, dict):
             records.append(value)
-    if not lines or len(lines) - len(records) > _BAD_LINE_SHARE * len(lines):
-        return None
-    return records
+    skipped = len(lines) - len(records)
+    if not lines or skipped > _BAD_LINE_SHARE * len(lines):
+        return None, skipped
+    return records, skipped
 
 
 def _json_records(document: object) -> tuple[list[object] | None, dict[str, object]]:
-    """The records a JSON document holds - a list of them, or the one list an
-    object wraps - and the object's other fields."""
+    """The records a JSON document holds - a list of them, or the one list of
+    objects an object wraps - and the object's other fields."""
 
     if isinstance(document, list):
         return document, {}
     if isinstance(document, dict):
-        lists = {key: value for key, value in document.items() if isinstance(value, list)}
+        lists = {
+            key: value
+            for key, value in document.items()
+            if isinstance(value, list) and value and all(isinstance(item, dict) for item in value)
+        }
         if len(lists) == 1:
             key, records = next(iter(lists.items()))
             return records, {name: value for name, value in document.items() if name != key}
@@ -487,6 +578,13 @@ def _read_text(path: Path) -> str:
     for bom, encoding in _TEXT_BOMS:
         if payload.startswith(bom):
             return payload.decode(encoding, errors="replace")
+    # UTF-16 without a mark: one byte of each pair is zero for ASCII text.
+    sample = payload[:4096]
+    pairs = len(sample) // 2
+    if pairs and sample[1::2].count(0) > _UTF16_ZEROS * pairs:
+        return payload.decode("utf-16-le", errors="replace")
+    if pairs and sample[0::2].count(0) > _UTF16_ZEROS * pairs:
+        return payload.decode("utf-16-be", errors="replace")
     return payload.decode("utf-8", errors="replace")
 
 
@@ -504,23 +602,30 @@ def _text_page(text: str) -> str:
 
 
 def _xls_grids(path: Path) -> list[SheetGrid]:
-    """A legacy Excel workbook's worksheets as text cells, row by row."""
+    """A legacy Excel workbook's worksheets as text cells, one sheet loaded at a time."""
 
+    size = path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        raise DataFileTooLargeError(
+            f"{path.name} is {size:,} bytes, more than the {MAX_FILE_BYTES:,} a workbook may have"
+        )
     book = xlrd.open_workbook(str(path), on_demand=True)
+    budget = _Budget(path)
     try:
-        cells = sum(sheet.nrows * sheet.ncols for sheet in book.sheets())
-        _check_size(path, cells)
         grids = []
-        for index, sheet in enumerate(book.sheets(), start=1):
-            rows = []
-            for row in range(sheet.nrows):
-                rows.append(
-                    [
-                        _xls_text(sheet.cell(row, column), book.datemode)
-                        for column in range(sheet.ncols)
-                    ]
-                )
-            grids.append(SheetGrid(sheet.name, index, rows))
+        for index in range(book.nsheets):
+            sheet = book.sheet_by_index(index)
+            budget.spend_cells(sheet.nrows * sheet.ncols)
+            rows = [
+                [
+                    _clip(_xls_text(sheet.cell(row, column), book.datemode))
+                    for column in range(sheet.ncols)
+                ]
+                for row in range(sheet.nrows)
+            ]
+            budget.spend_characters(sum(len(cell) for row in rows for cell in row))
+            grids.append(SheetGrid(sheet.name, index + 1, rows))
+            book.unload_sheet(index)
         return grids
     finally:
         book.release_resources()
@@ -562,7 +667,7 @@ def _ods_grids(path: Path) -> list[SheetGrid]:
             )
         content = archive.read(member)
     root = ElementTree.fromstring(content)
-    budget = _CellBudget(path)
+    budget = _Budget(path)
     # The workbook's own sheets: a table nested in a shape or a cell is none.
     sheets = [
         sheet
@@ -576,19 +681,37 @@ def _ods_grids(path: Path) -> list[SheetGrid]:
     ]
 
 
-class _CellBudget:
-    """The cells a workbook may still expand into, counted before they are made."""
+class _Budget:
+    """What a file may still unpack into - cells, characters, decoded bytes - counted
+    before it is made."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.used = 0
+        self.cells = 0
+        self.characters = 0
+        self.bytes = 0
 
-    def spend(self, cells: int) -> None:
-        self.used += cells
-        _check_size(self.path, self.used)
+    def spend_cells(self, cells: int) -> None:
+        self.cells += cells
+        _check_size(self.path, self.cells)
+
+    def spend_characters(self, characters: int) -> None:
+        self.characters += characters
+        if self.characters > MAX_CHARACTERS:
+            raise DataFileTooLargeError(
+                f"{self.path.name} holds more than {MAX_CHARACTERS:,} characters of text, "
+                "more than a data file may have to be read as data"
+            )
+
+    def spend_bytes(self, size: int) -> None:
+        self.bytes += size
+        if self.bytes > MAX_DECODED_BYTES:
+            raise DataFileTooLargeError(
+                f"{self.path.name} unpacks to more than {MAX_DECODED_BYTES:,} bytes of values"
+            )
 
 
-def _ods_rows(sheet: Any, budget: _CellBudget) -> list[list[str]]:
+def _ods_rows(sheet: Any, budget: _Budget) -> list[list[str]]:
     """A sheet's rows, repeats expanded only where content follows them.
 
     A sheet's formatting often repeats an empty row or cell to the sheet's
@@ -606,7 +729,7 @@ def _ods_rows(sheet: Any, budget: _CellBudget) -> list[list[str]]:
             if tag not in {"table-cell", "covered-table-cell"}:
                 continue
             repeat = max(int(cell.attrib.get(f"{{{table}}}number-columns-repeated", "1")), 1)
-            cells.append((_ods_text(cell), repeat))
+            cells.append((_clip(_ods_text(cell)), repeat))
         while cells and not cells[-1][0]:
             cells.pop()
         repeat = max(int(row.attrib.get(f"{{{table}}}number-rows-repeated", "1")), 1)
@@ -615,7 +738,8 @@ def _ods_rows(sheet: Any, budget: _CellBudget) -> list[list[str]]:
         runs.pop()
     rows: list[list[str]] = []
     for cells, repeat in runs:
-        budget.spend(max(sum(count for _, count in cells), 1) * repeat)
+        budget.spend_cells(max(sum(count for _, count in cells), 1) * repeat)
+        budget.spend_characters(sum(len(text) * count for text, count in cells) * repeat)
         expanded = [text for text, count in cells for _ in range(count)]
         rows.extend(list(expanded) for _ in range(repeat))
     return rows
@@ -663,7 +787,8 @@ def _ods_paragraph(node: Any) -> str:
     for child in node:
         tag = child.tag
         if tag == f"{{{text_ns}}}s":
-            parts.append(" " * int(child.attrib.get(f"{{{text_ns}}}c", "1")))
+            spaces = int(child.attrib.get(f"{{{text_ns}}}c", "1"))
+            parts.append(" " * min(max(spaces, 0), _CELL_CHARACTERS))
         elif tag == f"{{{text_ns}}}tab":
             parts.append("\t")
         elif tag == f"{{{text_ns}}}line-break":

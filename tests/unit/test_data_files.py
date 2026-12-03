@@ -257,22 +257,27 @@ def test_a_missing_datetime_is_a_blank(tmp_path: Path) -> None:
     assert visited.values[0] == "2024-03-01T10:00:00"
 
 
-def test_spss_user_missing_codes_say_so_in_their_labels(tmp_path: Path) -> None:
+def test_spss_missing_codes_are_blanks_whose_reasons_can_be_counted(tmp_path: Path) -> None:
     frame = _survey()
     frame.loc[0:4, "region"] = 99.0
+    frame.loc[5, "region"] = 2.5
     path = tmp_path / "survey.sav"
     pyreadstat.write_sav(
         frame,
         str(path),
         variable_value_labels={"region": {1: "North", 2: "South", 3: "East", 99: "Refused"}},
-        missing_ranges={"region": [99]},
+        missing_ranges={"region": [99, {"lo": 2.4, "hi": 2.6}]},
     )
 
-    [table] = read_data_file(path).tables
+    columns = {column.name: column for column in read_data_file(path).tables[0].columns}
 
-    region = next(column for column in table.columns if column.name == "region")
-    assert region.values[:5] == [None] * 5
-    assert region.value_labels["99"] == "Refused (missing value)"
+    # Missing codes count in no mean; which one each row holds is its own column.
+    assert columns["region"].values[:6] == [None] * 6
+    reasons = columns["region (missing)"].values
+    assert reasons[:6] == ["Refused"] * 5 + ["2.5"]
+    # A range from 2.4 to 2.6 holds 2.5 and no whole code.
+    assert all(reason is None for reason in reasons[6:])
+    assert {2.0, 3.0} <= set(columns["region"].values[6:])
 
 
 def test_a_long_label_is_a_label_and_only_a_label_that_asks_is_a_question(tmp_path: Path) -> None:
@@ -353,7 +358,7 @@ def test_json_beyond_a_table_is_kept_and_bad_json_is_read_as_text(tmp_path: Path
     assert read_data_file(utf16).tables[0].row_count == 30
 
 
-def test_json_records_count_the_cells_they_fill_and_keep_colliding_names(
+def test_json_too_sparse_for_a_table_reads_as_text_and_colliding_names_keep_both(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events = [{"id": row, "attrs": {f"k{row}": row}} for row in range(400)]
@@ -363,11 +368,32 @@ def test_json_records_count_the_cells_they_fill_and_keep_colliding_names(
     clash.write_text(json.dumps([{"a.b": 1, "a": {"b": 2}}] * 25))
     monkeypatch.setattr(data_files, "MAX_CELLS", 1_000)
 
-    # 400 rows of 401 columns, but 800 filled cells.
-    assert read_data_file(sparse).tables[0].row_count == 400
+    # 400 rows of 401 columns would be a table of 160,400 cells.
+    read = read_data_file(sparse)
+    assert read.tables == []
+    assert '"k3": 3' in read.pages[0]
     columns = {column.name: column for column in read_data_file(clash).tables[0].columns}
     assert columns["a.b"].values[0] == 1.0
     assert columns["a.b (nested)"].values[0] == 2.0
+
+
+def test_json_lines_split_only_at_line_feeds_and_documents_pick_their_records(
+    tmp_path: Path,
+) -> None:
+    lines = tmp_path / "notes.jsonl"
+    lines.write_text(
+        "\n".join(
+            json.dumps({"id": row, "note": "one\u2028two"}, ensure_ascii=False) for row in range(30)
+        )
+    )
+    wrapped = tmp_path / "api.json"
+    wrapped.write_text(json.dumps({"data": [{"id": row} for row in range(30)], "errors": []}))
+    utf16 = tmp_path / "plain.json"
+    utf16.write_bytes(json.dumps([{"id": row} for row in range(30)]).encode("utf-16-le"))
+
+    assert read_data_file(lines).tables[0].row_count == 30
+    assert read_data_file(wrapped).tables[0].row_count == 30
+    assert read_data_file(utf16).tables[0].row_count == 30
 
 
 def test_large_integers_and_long_decimals_keep_their_digits(tmp_path: Path) -> None:
@@ -391,11 +417,55 @@ def test_large_integers_and_long_decimals_keep_their_digits(tmp_path: Path) -> N
     assert columns["when"].values[0] == '{"at": "2024-01-01T12:00:00"}'
 
 
-def test_a_column_of_lists_is_refused(tmp_path: Path) -> None:
-    path = tmp_path / "lists.parquet"
-    cast(Any, pq).write_table(pa.table({"values": [[1, 2, 3]] * 25}), path)
+def test_list_columns_read_as_json_and_long_text_is_clipped_before_it_unpacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    long = "x" * 50_000
+    table = pa.table(
+        {
+            "id": list(range(25)),
+            "tags": [["a", "b"]] * 25,
+            "body": pa.array([long] * 25).dictionary_encode(),
+        }
+    )
+    path = tmp_path / "posts.parquet"
+    cast(Any, pq).write_table(table, path)
 
-    with pytest.raises(DataFileTooLargeError, match="holds lists"):
+    columns = {column.name: column for column in read_data_file(path).tables[0].columns}
+
+    assert columns["tags"].values[0] == '["a", "b"]'
+    assert len(str(columns["body"].values[0])) == 10_000
+    monkeypatch.setattr(data_files, "MAX_CHARACTERS", 100_000)
+    with pytest.raises(DataFileTooLargeError, match="characters"):
+        read_data_file(path)
+
+
+def test_an_open_document_cell_cannot_repeat_into_a_huge_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "repeat.ods"
+    _ods(
+        path,
+        '<table:table-row table:number-rows-repeated="1000">'
+        '<table:table-cell table:number-columns-repeated="100"><text:p>'
+        + "y" * 10_800
+        + "</text:p></table:table-cell></table:table-row>",
+    )
+    monkeypatch.setattr(data_files, "MAX_CELLS", 10_000_000)
+
+    with pytest.raises(DataFileTooLargeError, match="characters"):
+        read_data_file(path)
+
+
+def test_wide_text_variables_are_refused_before_they_are_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = pd.DataFrame({"note": ["z" * 500] * 40, "n": [float(row) for row in range(40)]})
+    path = tmp_path / "notes.sav"
+    pyreadstat.write_sav(frame, str(path))
+    monkeypatch.setattr(data_files, "MAX_CHARACTERS", 10_000)
+
+    with pytest.raises(DataFileTooLargeError, match="text variables"):
         read_data_file(path)
 
 

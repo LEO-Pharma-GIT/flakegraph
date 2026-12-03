@@ -514,11 +514,15 @@ and Parquet, Feather/Arrow and JSON records (`.jsonl`, `.ndjson`, or a `.json`
 list of objects, nested objects flattened into dotted columns) their types and
 any field descriptions. A JSON document that is not a list of records reads as
 text, as does JSON that does not parse; the fields beside a document's list of
-records read as a page of their own. A missing value a statistical file
-declares (an SPSS user-missing code) is a blank whose label says so. A file of
-more than 20 million cells, a text file or OpenDocument sheet part over 50 MB,
-and a columnar file with list columns are refused rather than read in part,
-each counted before its values are held. Its page reads as its rows, codes by
+records read as a page of their own; records too sparse to be a table (a log
+whose lines each have keys of their own) read as text. A missing value a
+statistical file declares (an SPSS user-missing code, a Stata `.a`-`.z`) is a
+blank, so no mean counts it, and a column "<name> (missing)" beside it says
+which missing value each such row holds. A list column reads as JSON text, a
+cell as at most 10,000 characters. Every reader spends a budget before it
+unpacks anything - 20 million cells, 50 million characters, 512 MB of decoded
+values, 50 MB of text or sheet XML - and a file past it is refused rather than
+read in part. Its page reads as its rows, codes by
 their labels, or as its description when large, as a sheet's does.
 
 Every worksheet - of an `.xlsx`, legacy `.xls` or OpenDocument `.ods` workbook -
