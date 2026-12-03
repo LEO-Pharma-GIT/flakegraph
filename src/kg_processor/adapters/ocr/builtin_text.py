@@ -38,6 +38,7 @@ from defusedxml import ElementTree
 from pypdf import PdfReader
 from pypdf.errors import LimitReachedError
 
+from kg_processor.adapters.ocr.data_files import DATA_FILE_SUFFIXES, read_data_file
 from kg_processor.adapters.ocr.legacy_office import LEGACY_PRESENTATION_SUFFIX, converted_pptx
 from kg_processor.adapters.ocr.office_charts import EmptyChartError, read_chart
 from kg_processor.adapters.ocr.office_images import (
@@ -150,6 +151,8 @@ class BuiltinTextOcrProvider:
             pages = self._parse_xlsx(file.path, file, parts)
         elif suffix in DELIMITED_SUFFIXES:
             pages = self._parse_delimited(file.path, file, parts)
+        elif suffix in DATA_FILE_SUFFIXES:
+            pages = self._parse_data_file(file.path, file, parts)
         else:
             raise ValueError(f"builtin_text OCR does not support {suffix}")
         pages = _select_pages(pages, options.page_range)
@@ -356,6 +359,23 @@ class BuiltinTextOcrProvider:
             else:
                 pages.append(_page_from_segments(file, index, [_Segment("lines", text)]))
         return pages
+
+    def _parse_data_file(
+        self, path: Path, file: InputFile, parts: _DocumentParts
+    ) -> list[ParsedPage]:
+        """Read a statistical, columnar, JSON-record or legacy spreadsheet file.
+
+        Its tables are kept as data, and each page reads as its rows or, for a
+        table too large to read row by row, its description (see
+        ``kg_processor.adapters.ocr.data_files``).
+        """
+
+        read = read_data_file(path)
+        parts.data_tables.extend(read.tables)
+        return [
+            _page_from_segments(file, index, [_Segment("lines", text)])
+            for index, text in enumerate(read.pages, start=1)
+        ]
 
     def _parse_delimited(
         self, path: Path, file: InputFile, parts: _DocumentParts

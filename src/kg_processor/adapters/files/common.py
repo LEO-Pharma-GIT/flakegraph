@@ -45,6 +45,20 @@ SUPPORTED_SUFFIXES = {
     ".xlsx",
     ".csv",
     ".tsv",
+    ".sav",
+    ".zsav",
+    ".por",
+    ".dta",
+    ".sas7bdat",
+    ".xpt",
+    ".parquet",
+    ".feather",
+    ".arrow",
+    ".jsonl",
+    ".ndjson",
+    ".json",
+    ".xls",
+    ".ods",
 }
 # Object listings and downloads are independent per object, so the pool only
 # bounds how many transfers a single source may run at once.
