@@ -616,8 +616,12 @@ export async function queryDataTable(
   documentIds?: readonly string[],
 ): Promise<DataQueryResult> {
   const allowed = allowedTables(data, documentIds);
+  // By its id, its name, or the SQL name findDataColumns also gives it.
+  const sqlNames = sqlTableNames(data.tables);
   const table = data.tables.find(
-    (candidate) => allowed.has(candidate.id) && (candidate.id === query.table || sameText(candidate.name, query.table)),
+    (candidate) =>
+      allowed.has(candidate.id) &&
+      (candidate.id === query.table || sameText(candidate.name, query.table) || sqlNames.get(candidate.id) === query.table.trim().toLowerCase()),
   );
   if (!table) {
     throw new DataQueryError(`No data table "${query.table}" here. Find one with findDataColumns.`);

@@ -216,6 +216,13 @@ describe("reading values", () => {
 });
 
 describe("share bases", () => {
+  it("finds a table by the SQL name findDataColumns gives it", async () => {
+    const data = tables(2, [{ id: "c", name: "visits", role: "measure", values: [1, 2] }]);
+    (data.tables[0] as { name: string }).name = "Visits (2024)";
+
+    expect((await queryDataTable(data, { table: "visits_2024", measure: "sum", columns: ["visits"] })).rows[0]).toMatchObject({ result: 3 });
+  });
+
   it("shares an option of a question not everyone was asked among those who ticked any option", async () => {
     const asked = "Which do you prescribe?";
     // Rows 4 and 5 were not asked: every option is blank.
