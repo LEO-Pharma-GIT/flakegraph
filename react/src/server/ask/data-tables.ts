@@ -567,7 +567,8 @@ export async function queryDataTable(
   const askedBy = new Map(
     measured
       .filter(() => query.measure === "share" || query.measure === "distribution")
-      .filter((target) => (query.base ?? defaultBase(table, target)) === "asked")
+      // Asked of, or - for a share of every row - to say alongside it.
+      .filter((target) => (query.base ?? defaultBase(table, target)) === "asked" || (query.base === "all" && target.role === "flag" && questionOptions(table, target).length > 1))
       .map((target) => [target.id, questionOptions(table, target)]),
   );
   const used = [
@@ -780,6 +781,21 @@ function measure(
       const hit = (value: DataValue) =>
         value !== null && (wanted ? wanted.includes(matchKey(value)) : value !== 0 && value !== "0");
       const yes = over.filter((row) => hit(values[row] ?? null));
+      if (base === "all") {
+        // A share of every row counts those never asked as not ticking it: the
+        // share among those asked (or who answered) is said beside it.
+        const flagOnly = target.role === "flag" && !target.profile.zeros;
+        const among = asked ?? (flagOnly ? null : answered);
+        if (among && among.length < rows.length && among.length > 0) {
+          const hits = among.filter((row) => hit(values[row] ?? null));
+          const whom = asked ? "were asked its question (ticked any option)" : "answered it";
+          const where = Object.entries(group).map(([key, value]) => `${key} = ${value}`).join(", ");
+          const share = total(among) > 0 ? total(hits) / total(among) : 0;
+          notes.add(
+            `${where ? `${where}: ` : ""}${target.name} over all ${rows.length} rows counts ${rows.length - among.length} rows not asked as not ticking it; of the ${among.length} that ${whom}, ${round(share * 100)}% (${hits.length}). The question's own base is those asked.`,
+          );
+        }
+      }
       return [
         {
           group,
