@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { DataValueSource } from "../graph-retrieval";
 import {
   DataQueryError,
+  DataValuesMissingError,
   dataTablesFromRows,
   findDataColumns,
   queryDataTable,
@@ -120,10 +121,11 @@ describe("data tables", () => {
   it("counts rows per group, leaving rows without a group value out", async () => {
     const result = await queryDataTable(survey(), { table: "Answers", measure: "count", groupBy: ["region"] });
 
+    // Groups in the order of their codes.
     expect(result.rows.map((row) => [row.group.region, row.result])).toEqual([
-      ["East (3)", 1],
       ["North (1)", 3],
       ["South (2)", 3],
+      ["East (3)", 1],
     ]);
     expect(result.notes.join(" ")).toContain("1 rows have no value for region");
   });
@@ -146,8 +148,9 @@ describe("data tables", () => {
     });
     expect(north.rows[0]).toMatchObject({ result: (10 + 20 + 80) / 3, n: 3 });
 
+    // Eight values: the median is midway between the middle two.
     const median = await queryDataTable(survey(), { table: "t1", measure: "median", columns: ["visits"] });
-    expect(median.rows[0]!.result).toBe(40);
+    expect(median.rows[0]!.result).toBe(45);
   });
 
   it("weights rows by the table's weight column unless told not to", async () => {
@@ -220,7 +223,7 @@ describe("share bases", () => {
 
     expect(result.rows[0]).toMatchObject({ count: 2, n: 3 });
     expect(result.definition).toContain("base: rows that answered");
-    expect(result.notes.join(" ")).toContain("1 of 4 rows have no value");
+    expect(result.notes.join(" ")).toContain("asked: 1 rows have no value");
   });
 });
 
@@ -229,5 +232,159 @@ describe("column search", () => {
     const data = tables(1, [{ id: "c", name: "MRK_QCountry", role: "dimension", values: [1] }]);
 
     expect(findDataColumns(data, { query: "country" }).text).toContain("MRK_QCountry");
+  });
+});
+
+describe("review cases", () => {
+  it("lets an empty document scope reach no table", async () => {
+    await expect(queryDataTable(survey(), { table: "t1", measure: "count" }, [])).rejects.toThrow(DataQueryError);
+    expect(findDataColumns(survey(), { query: "region", documentIds: [] }).tables).toEqual([]);
+  });
+
+  it("never weights the weight column by itself, and says so", async () => {
+    const result = await queryDataTable(survey(true), { table: "t1", measure: "mean", columns: ["weight"] });
+
+    expect(result.rows[0]!.result).toBeCloseTo(10 / 8);
+    expect(result.notes.join(" ")).toContain("not weighted by itself");
+  });
+
+  it("gives no weighted mean for rows without weight", async () => {
+    const data = tables(4, [
+      { id: "g", name: "group", role: "dimension", values: [1, 1, 2, 2] },
+      { id: "x", name: "x", role: "measure", values: [5, 7, 9, 11] },
+      { id: "w", name: "weight", role: "weight", values: [1, 1, null, null] },
+    ]);
+
+    const result = await queryDataTable(data, { table: "t1", measure: "mean", columns: ["x"], groupBy: ["group"] });
+
+    expect(result.rows.map((row) => row.result)).toEqual([6, null]);
+    expect(result.notes.join(" ")).toContain("have no weight");
+  });
+
+  it("refuses a label that matches no single code, listing the codes", async () => {
+    const data = tables(3, [
+      { id: "s", name: "satisfaction", role: "dimension", values: [1, 2, 3], labels: { "1": "Very dissatisfied", "2": "Neutral", "3": "Very satisfied" } },
+    ]);
+
+    await expect(queryDataTable(data, { table: "t1", measure: "share", columns: ["satisfaction"], values: ["very"] })).rejects.toThrow(
+      /no single code for "very" \(it matches 2 labels\).*1 = Very dissatisfied/,
+    );
+    await expect(queryDataTable(data, { table: "t1", measure: "share", columns: ["satisfaction"], values: ["Top 2 box"] })).rejects.toThrow(DataQueryError);
+  });
+
+  it("matches text without regard to case, and says when a value is in no row", async () => {
+    const data = tables(3, [{ id: "c", name: "country", role: "dimension", values: ["Germany", "France", "Germany"] }]);
+
+    const germany = await queryDataTable(data, { table: "t1", measure: "count", filters: [{ column: "country", op: "in", values: ["germany"] }] });
+    expect(germany.rows[0]!.result).toBe(2);
+
+    const spain = await queryDataTable(data, { table: "t1", measure: "count", filters: [{ column: "country", op: "in", values: ["Spain"] }] });
+    expect(spain.rows[0]!.result).toBe(0);
+    expect(spain.notes.join(" ")).toContain("country: no row has spain");
+    expect(spain.notes.join(" ")).toContain("No row passes the filters");
+  });
+
+  it("refuses to group by an identifier, and groups a quantity by ranges", async () => {
+    const minutes = Array.from({ length: 30 }, (_, row) => row + 1);
+    const data = tables(30, [
+      { id: "i", name: "visit_id", role: "identifier", values: minutes.map((row) => `V${row}`) },
+      { id: "m", name: "minutes", role: "measure", values: minutes },
+    ]);
+
+    await expect(queryDataTable(data, { table: "t1", measure: "count", groupBy: ["visit_id"] })).rejects.toThrow(/too many to group by/);
+    const ranges = await queryDataTable(data, { table: "t1", measure: "count", groupBy: ["minutes"], bins: 3 });
+    expect(ranges.rows.map((row) => [row.group.minutes, row.result])).toEqual([
+      ["1 to under 10.67", 10],
+      ["10.67 to under 20.33", 10],
+      ["20.33 to 30", 10],
+    ]);
+  });
+
+  it("groups dates by period and filters them by ISO bounds", async () => {
+    const data = dataTablesFromRows(
+      [{ id: "t1", file_id: "f1", document_id: "f1", name: "Visits", row_count: 4 }],
+      [
+        { id: "d", table_id: "t1", position: 0, name: "visited", type: "date", role: "dimension", profile_json: profileOf(["2024-01-05", "2024-02-11", "2024-02-28", "2024-04-02"]) },
+        { id: "a", table_id: "t1", position: 1, name: "amount", type: "number", role: "measure", profile_json: profileOf([10, 20, 30, 40]) },
+      ],
+      memorySource({ d: ["2024-01-05", "2024-02-11", "2024-02-28", "2024-04-02"], a: [10, 20, 30, 40] }),
+    )!;
+
+    const monthly = await queryDataTable(data, { table: "t1", measure: "sum", columns: ["amount"], groupBy: ["visited"] });
+    expect(monthly.rows.map((row) => [row.group.visited, row.result])).toEqual([
+      ["2024-01", 10],
+      ["2024-02", 50],
+      ["2024-04", 40],
+    ]);
+    const quarterly = await queryDataTable(data, { table: "t1", measure: "count", groupBy: ["visited"], period: "quarter" });
+    expect(quarterly.rows.map((row) => row.group.visited)).toEqual(["2024-Q1", "2024-Q2"]);
+    const february = await queryDataTable(data, { table: "t1", measure: "count", filters: [{ column: "visited", op: "between", min: "2024-02", max: "2024-02" }] });
+    expect(february.rows[0]!.result).toBe(2);
+    const latest = await queryDataTable(data, { table: "t1", measure: "max", columns: ["visited"] });
+    expect(latest.rows[0]!.result).toBe("2024-04-02");
+  });
+
+  it("reads numbers written as text, and keeps a leading zero's code", async () => {
+    const data = tables(3, [
+      { id: "z", name: "postcode", role: "dimension", values: ["007", "7", "007"] },
+      { id: "n", name: "score", role: "measure", values: ["7", "9", "x"] },
+    ]);
+
+    const scored = await queryDataTable(data, { table: "t1", measure: "count", filters: [{ column: "score", op: "between", min: 8 }] });
+    expect(scored.rows[0]!.result).toBe(1);
+    const codes = await queryDataTable(data, { table: "t1", measure: "distribution", columns: ["postcode"] });
+    expect(codes.rows.map((row) => [row.value, row.count])).toEqual([
+      ["007", 2],
+      ["7", 1],
+    ]);
+  });
+
+  it("shows a weighted share with its weighted count", async () => {
+    const result = await queryDataTable(survey(true), { table: "t1", measure: "share", columns: ["Q5_alpha"] });
+
+    expect(renderDataResult(result)).toContain("40% (weighted 4 of 10; 4 of n = 8 rows)");
+  });
+
+  it("gives a ticked option's distribution over every row, blanks as not ticked", async () => {
+    const result = await queryDataTable(survey(), { table: "t1", measure: "distribution", columns: ["Q5_alpha"] });
+
+    expect(result.rows.map((row) => [row.value, row.result])).toEqual([
+      ["Product Alpha (1)", 0.5],
+      ["(no value)", 0.5],
+    ]);
+  });
+
+  it("refuses a query that would read too many values", async () => {
+    const data = dataTablesFromRows(
+      [{ id: "t1", file_id: "f1", document_id: "f1", name: "Huge", row_count: 1_000_000 }],
+      Array.from({ length: 30 }, (_, index) => ({ id: `c${index}`, table_id: "t1", position: index, name: `x${index}`, type: "number", role: "measure", profile_json: "{}" })),
+      memorySource({}),
+    )!;
+
+    await expect(
+      queryDataTable(data, { table: "t1", measure: "mean", columns: Array.from({ length: 30 }, (_, index) => `x${index}`) }),
+    ).rejects.toThrow(/ask for fewer columns/);
+  });
+
+  it("reads a column once when two questions need it at once", async () => {
+    const read: string[][] = [];
+    const data = survey(false, read);
+
+    await Promise.all([
+      queryDataTable(data, { table: "t1", measure: "sum", columns: ["visits"] }),
+      queryDataTable(data, { table: "t1", measure: "mean", columns: ["visits"] }),
+    ]);
+
+    expect(read).toEqual([["c2"]]);
+  });
+
+  it("reports stored values it cannot find instead of reading them as blanks", async () => {
+    const data = dataTablesFromRows(
+      [{ id: "t1", file_id: "f1", document_id: "f1", name: "Answers", row_count: 3 }],
+      [{ id: "c", table_id: "t1", position: 0, name: "visits", type: "number", role: "measure", profile_json: profileOf([1, 2, 3]) }],
+      memorySource({}),
+    )!;
+
+    await expect(queryDataTable(data, { table: "t1", measure: "sum", columns: ["visits"] })).rejects.toThrow(DataValuesMissingError);
   });
 });

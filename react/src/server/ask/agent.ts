@@ -7,6 +7,7 @@ import { AskModelMissingError } from "./errors";
 import { budgetedTools, EvidenceBudget } from "./evidence-budget";
 import { answerModel, resolveAskModel } from "./model";
 import { classifyQuestion, scopeNote, spansDocuments } from "./question-scope";
+import { scopedDocumentIds } from "./scope";
 import { createAskTools, type AskQuestionContext, type AskToolSession } from "./tools";
 
 export { AskModelMissingError } from "./errors";
@@ -32,7 +33,8 @@ export function createAskAgent(session: AskToolSession) {
   const tools = budgetedTools(createAskTools({ ...session, question }), budget);
   const startedAt = Date.now();
   const data = graphDataTables(session.dataset);
-  const dataTables = data ? dataTableOverview(data, session.scope?.documentIds) : "";
+  const dataScope = data ? scopedDocumentIds(session.dataset, session.scope) : undefined;
+  const dataTables = data ? dataTableOverview(data, dataScope) : "";
   let reminded = false;
   // A step limited to one tool still offers the data tools when the graph has
   // data tables: a question about a data file's numbers starts by finding its
@@ -54,7 +56,7 @@ Tools:
 - listDocuments, readDocumentEvidence, getEntityEvidence, getRelationEvidence: document ids and verbatim quotes for a known id.${
       dataTables
         ? `
-- findDataColumns, queryDataTable: the data files' tables, one row per respondent or record. findDataColumns finds the columns a question is about; queryDataTable counts, averages and compares their values.
+- findDataColumns, queryDataTable: the data files' tables, one row per record - a respondent, sample, transaction or event. findDataColumns finds the columns a question is about; queryDataTable counts, averages, totals and compares their values.
 
 Data tables in this graph:
 ${dataTables}`
@@ -73,7 +75,7 @@ Rules:
 - If the documents do not contain the answer, say it is not in this graph. Never answer from general knowledge.${
       dataTables
         ? `
-- When a question asks for a share, count, average or comparison across respondents or records that a data table holds, compute it with queryDataTable after finding the columns with findDataColumns, and give the number with its base (n), what was counted and whether it is weighted. A question about raw or survey data, respondents or records asks about a data table even when a report states a figure for it: compute the data's figure too. A report's own figure and the data's may differ: give both, each with its source. A table without a codebook has unlabelled codes; say so instead of guessing what a code means.`
+- When a question asks for a share, count, average, total or comparison across the rows a data table holds, compute it with queryDataTable after finding the columns with findDataColumns, and give the number with its base (n), what was counted and whether it is weighted. A question about raw data, respondents, records or measurements asks about a data table even when a report states a figure for it: compute the data's figure too. A report's own figure and the data's may differ: give both, each with its source. A table without a codebook has unlabelled codes; say so instead of guessing what a code means.`
         : ""
     }
 - Cite only what tools returned. Name entities exactly as returned. Keep answers concise.
@@ -117,7 +119,7 @@ Rules:
       const made = steps.some((step) => step.toolCalls.some((call) => call.toolName === "readEachDocument"));
       if (read && !made && stepNumber <= MAX_READ_ATTEMPTS) {
         return {
-          ...only("readEachDocument", dataTools),
+          ...only("readEachDocument"),
           messages: [...messages, { role: "user", content: read }],
         };
       }
@@ -125,17 +127,19 @@ Rules:
       // finding its columns computes nothing: once the documents read or the
       // columns found include a data table and no number has been computed
       // from one, the agent is reminded once that it can be.
-      if (data && !reminded && stepNumber < AGENT_MAX_STEPS - 2) {
+      const inTime = !budget.spent && Date.now() - startedAt < ASK_ANSWER_BY_MS;
+      if (data && !reminded && inTime && stepNumber < AGENT_MAX_STEPS - 2) {
         // Calls that ran: one the step did not offer is refused, and computes nothing.
-        const calls = steps.flatMap((step) => step.toolResults.map((result) => result.toolName as string));
-        const tables = dataTablesNamed(data, steps.flatMap((step) => step.toolResults.map((result) => result.output)));
+        const results = steps.flatMap((step) => step.toolResults.map((result) => ({ toolName: String(result.toolName), output: result.output })));
+        const calls = results.map((result) => result.toolName);
+        const tables = dataTablesNamed(data, results, dataScope);
         if (tables.length > 0 && !calls.includes("queryDataTable")) {
           reminded = true;
           return { model: writer, messages: [...messages, { role: "user", content: dataTableReminder(tables) }] };
         }
       }
       const lastStep = stepNumber >= AGENT_MAX_STEPS - 1;
-      if (!lastStep && !budget.spent && Date.now() - startedAt < ASK_ANSWER_BY_MS) {
+      if (!lastStep && inTime) {
         return { model: writer };
       }
       return { model: writer, toolChoice: "none", messages: [...messages, { role: "user", content: ANSWER_NOW }] };
@@ -145,9 +149,9 @@ Rules:
 
 
 /**
- * A step that must call one tool is offered only that tool - and, in a graph
- * with data tables, the tools that compute from them - and required to call
- * one. An engine may stream past a forced choice, as vLLM does for some
+ * A step that must call one tool is offered only that tool - and, on a first
+ * step in a graph with data tables, the tools that compute from them - and
+ * required to call one. An engine may stream past a forced choice, as vLLM does for some
  * models, and call a tool it was not offered, which still runs; required to
  * call that one by name, the stream would also report the step as failed, and
  * the answer lose its check.

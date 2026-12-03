@@ -35,7 +35,17 @@ function datasetRows(dataset: GraphDataset): number {
 
 /** Changes whenever a graph's files are replaced, whichever format they are in. */
 async function graphVersion(directory: string): Promise<string> {
-  const files = ["nodes.parquet", "nodes.json", "edges.parquet", "edges.json", "run_report.json"];
+  const files = [
+    "nodes.parquet",
+    "nodes.json",
+    "edges.parquet",
+    "edges.json",
+    "run_report.json",
+    // A graph's data tables can be written again on their own (a data file re-ingested).
+    "data_tables.parquet",
+    "data_columns.parquet",
+    "data_values.parquet",
+  ];
   const stamps = await Promise.all(
     files.map(async (file) => {
       const found = await stat(path.join(directory, file)).catch(() => null);

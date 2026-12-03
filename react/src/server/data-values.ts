@@ -37,7 +37,12 @@ export function parquetDataValues(file: string): DataValueSource {
           }),
         };
       }
-      const byColumn = await located.rows;
+      const current = located;
+      // A failed read is not kept: the next question locates the columns again.
+      const byColumn = await current.rows.catch((error: unknown) => {
+        if (located === current) located = null;
+        throw error;
+      });
       const wanted = [...new Set(columnIds)].flatMap((id) => byColumn.get(id) ?? []).sort((a, b) => a - b);
       const segments: DataValueSegment[] = [];
       for (const [start, end] of ranges(wanted)) {

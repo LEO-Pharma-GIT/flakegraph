@@ -1,7 +1,7 @@
 import { evidenceEntityId, evidenceRelationId } from "@/lib/evidence";
 import { communityMemberIds, filterGraph } from "../graph-filter";
 import type { GraphDataset } from "../protocol/schema";
-import { documentIdOf, edgeEnds, nodeName } from "./retrieve";
+import { documentIdOf, edgeEnds, listGraphDocuments, nodeName } from "./retrieve";
 import type { AskScope } from "./types";
 
 export function scopeDataset(dataset: GraphDataset, scope?: AskScope): GraphDataset {
@@ -55,6 +55,17 @@ export function scopeDataset(dataset: GraphDataset, scope?: AskScope): GraphData
           return members.some((id) => nodeIds.has(id));
         }),
   };
+}
+
+/**
+ * The documents an asker's scope leaves a question, by id: undefined when it
+ * leaves every document, and otherwise those the scoped graph still holds -
+ * none when it holds none. Rows kept beside the graph (its data tables) are
+ * narrowed by these.
+ */
+export function scopedDocumentIds(dataset: GraphDataset, scope?: AskScope): string[] | undefined {
+  if (!isScoped(scope)) return undefined;
+  return listGraphDocuments(scopeDataset(dataset, scope)).map((document) => document.id);
 }
 
 export function isScoped(scope?: AskScope): boolean {
