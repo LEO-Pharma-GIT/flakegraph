@@ -30,7 +30,21 @@ const SECURITY_HEADERS = [
 
 const nextConfig: NextConfig = {
   output: "standalone",
-  serverExternalPackages: ["snowflake-sdk", "@kubernetes/client-node", "hyparquet", "postgres"],
+  // Kept out of the bundle: native modules (DuckDB, the Snowflake driver) and
+  // packages that load files at run time.
+  serverExternalPackages: [
+    "snowflake-sdk",
+    "@kubernetes/client-node",
+    "hyparquet",
+    "postgres",
+    "@duckdb/node-api",
+    "@duckdb/node-bindings",
+  ],
+  // DuckDB's binding loads a shared library beside it that file tracing does
+  // not follow: the platform's binding package is copied whole.
+  outputFileTracingIncludes: {
+    "/**": ["./node_modules/@duckdb/node-bindings-*/**"],
+  },
   async headers() {
     return [{ source: "/(.*)", headers: SECURITY_HEADERS }];
   },

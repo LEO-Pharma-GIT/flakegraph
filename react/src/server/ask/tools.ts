@@ -27,6 +27,7 @@ import {
   queryDataTable,
   renderDataResult,
 } from "./data-tables";
+import { runDataSql } from "./data-sql";
 import { askEmbeddingFor, prepareDense } from "./dense";
 import { resolveAskEmbeddings } from "./embedding-model";
 import { formatGraphSearch, hasGraphHit } from "./format";
@@ -104,6 +105,7 @@ export const ASK_TOOL_NAMES = [
   "listDocuments",
   "findDataColumns",
   "queryDataTable",
+  "sqlDataTables",
   "readDocumentEvidence",
   "getEntityEvidence",
   "getRelationEvidence",
@@ -773,6 +775,49 @@ Name the table and columns exactly as findDataColumns returned them; give values
           }
           if (error instanceof DataValuesMissingError) {
             return structuredObservation("DATA_VALUES_UNAVAILABLE", { tool: "queryDataTable", reason: error.message });
+          }
+          throw error;
+        }
+      },
+    }),
+    sqlDataTables: tool({
+      description: `Run one read-only SQL SELECT (DuckDB dialect) over the graph's data tables, for what queryDataTable cannot express: a ratio or difference of columns, a cross-tabulation of three or more columns, a derived variable, a join of two tables, a top ten.
+
+Name each table by the SQL name findDataColumns gives it, and its columns exactly as findDataColumns lists them, in double quotes when they hold spaces or symbols ("S08_oral_JAK"). A coded column's labels are the column "<name> (label)". Blanks are NULL. Weigh rows yourself when the table has a weight column: SUM(x * w) / SUM(w). Prefer queryDataTable for a count, share, mean or distribution: it states bases and weights for you. The result shows your SQL; say in the answer what it computed.`,
+      inputSchema: z.object({
+        sql: z.string().min(1).max(8_000).describe("One SELECT over the data tables' SQL names."),
+        documentIds: z.array(z.string().min(1)).optional(),
+      }),
+      execute: async ({ sql, documentIds }) => {
+        session.onProgress?.({ phase: "searching_evidence", message: "Computing from data tables with SQL" });
+        if (!data) {
+          return structuredObservation("GRAPH_EMPTY_RESULT", { tool: "sqlDataTables", reason: "This graph holds no data tables." });
+        }
+        const scoped = dataScope(documentIds);
+        if (scoped.mismatch) {
+          return structuredObservation("GRAPH_DOCUMENT_SCOPE_MISMATCH", scoped.mismatch);
+        }
+        const allowed = new Set(
+          data.tables
+            .filter((table) => scoped.documentIds === undefined || scoped.documentIds.includes(table.documentId))
+            .map((table) => table.id),
+        );
+        try {
+          const result = await runDataSql(data, sql, allowed);
+          const documents = [...new Set(result.tables.map((table) => table.documentId))];
+          return {
+            text: result.text,
+            documentIds: documents,
+            citations: documents.map((documentId) =>
+              named({ quote: citedDataResult(result.text), documentId, entityId: null, entityName: null }),
+            ),
+          };
+        } catch (error) {
+          if (error instanceof DataQueryError) {
+            return structuredObservation("INVALID_DATA_QUERY", { tool: "sqlDataTables", reason: error.message });
+          }
+          if (error instanceof DataValuesMissingError) {
+            return structuredObservation("DATA_VALUES_UNAVAILABLE", { tool: "sqlDataTables", reason: error.message });
           }
           throw error;
         }

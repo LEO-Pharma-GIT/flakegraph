@@ -301,6 +301,26 @@ function columnSearchText(column: DataColumn): string {
     .join(" ");
 }
 
+/** The name each data table goes by in SQL: its name made a plain identifier, unique. */
+export function sqlTableNames(tables: readonly DataTable[]): Map<string, string> {
+  const names = new Map<string, string>();
+  const used = new Set<string>();
+  for (const table of tables) {
+    const base =
+      table.name
+        .toLowerCase()
+        .normalize("NFKD")
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .replace(/^(\d)/, "t_$1") || "data_table";
+    let name = base;
+    for (let index = 2; used.has(name); index += 1) name = `${base}_${index}`;
+    used.add(name);
+    names.set(table.id, name);
+  }
+  return names;
+}
+
 // ---------------------------------------------------------------------------
 // Finding columns
 
@@ -363,8 +383,9 @@ interface HeadingOptions {
 function tableHeading(table: DataTable, data?: DataTables, options: HeadingOptions = {}): string {
   const weight = table.columns.find((column) => column.role === "weight");
   const file = table.documentName ? `in ${table.documentName}, ` : "";
+  const sqlName = data ? sqlTableNames(data.tables).get(table.id) : undefined;
   return (
-    `## Data table "${table.name}" (${file}table ${table.id}, document ${table.documentId}): ` +
+    `## Data table "${table.name}" (${file}table ${table.id}, document ${table.documentId}${sqlName ? `, SQL name ${sqlName}` : ""}): ` +
     `${table.rowCount.toLocaleString("en-US")} rows, ${table.columns.length.toLocaleString("en-US")} columns` +
     (table.codebook ? `, labels from codebook "${table.codebook}"` : ", no codebook: codes are unlabelled") +
     (weight ? `, weight column ${weight.name}` : "") +
