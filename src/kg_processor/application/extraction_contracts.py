@@ -960,7 +960,10 @@ def extraction_contract_fingerprint() -> str:
 
 
 # How much of a data table's model a reply may hold.
-_MAX_TABLE_MODEL_COLUMNS = 300
+# Descriptions go to the cryptic columns only, short: a reply that described
+# every column of a wide table would run out of output tokens.
+_MAX_TABLE_MODEL_COLUMNS = 80
+_TABLE_MODEL_COLUMN_TEXT = 200
 _MAX_TABLE_MEASURES = 12
 _TABLE_MODEL_TEXT = 600
 _TABLE_MODEL_NAME = 120
@@ -1009,7 +1012,7 @@ def data_table_model_request(
                     "type": "object",
                     "properties": {
                         "name": name,
-                        "description": text,
+                        "description": {"type": "string", "maxLength": _TABLE_MODEL_COLUMN_TEXT},
                         "unit": short,
                         "role": {"type": "string", "enum": ["", "dimension", "measure", "text"]},
                     },
@@ -1089,7 +1092,8 @@ def data_table_model_request(
         payload=payload,
         schema=schema,
         timeout_seconds=timeout_seconds,
-        max_tokens=8192,
+        # Room for a reasoning model's thinking beside the reply.
+        max_tokens=16_384,
         seed=seed,
     )
 

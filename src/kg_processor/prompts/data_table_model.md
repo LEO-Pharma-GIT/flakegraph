@@ -19,8 +19,9 @@ grain - what one row is, in a word or short phrase: "respondent", "order line",
 time_column - the column that places a row in time or in a wave or period, if
 one does; otherwise empty.
 key_columns - the columns that identify a row, if any.
-columns - only for columns whose name alone does not say what they hold: a
-short description from the column's name, label, question and values, and its
+columns - at most eighty, and only for columns whose name, label and question
+do not already say what they hold: a description of a sentence at most from
+the column's name, label, question and values, and its
 unit when the name, label or values show one (kg, EUR, %, minutes). You may
 correct a column's role between dimension (a category rows are grouped or
 filtered by) and measure (a quantity summed or averaged), or between dimension
