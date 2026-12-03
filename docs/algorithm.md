@@ -515,9 +515,13 @@ TSV file is tested for this shape, without a model:
   table of five or more;
 - few cells past the header's columns (2%), and fewer than half its columns
   free text (a comment or quote column beside records is a `text` column);
-- no total or subtotal row and no rows of one label between blocks of records,
-  which mark a report whose rows would count twice;
-- no chart on the sheet (a logo or picture does not matter).
+- no total or subtotal row and no rows of one label in the first column over
+  blocks of records, which mark a report whose rows would count twice; a chart
+  beside the records does not matter.
+
+Data files reach the built-in parser whichever OCR provider is configured
+(`adapters/ocr/data_routing.py`): an OCR service would read their pixels and
+lose their tables.
 
 Cells are read as people write them: blanks include "NA", "n/a", "-" and the
 like; numbers may carry a currency or percent sign and thousands separators, or
@@ -540,8 +544,9 @@ A codebook anywhere in the workbook explains it: a sheet with a column whose
 values are mostly the table's column names, an optional column of short
 whole-number codes, and text that either changes with the code (a value's
 label: 1 = Germany) or stays the same for the variable (its label and
-question). It gives each variable a row, or one per code - at most 60 - so a
-long table of records ("timestamp, variable, value") is never taken for one.
+question). It gives each variable a row, or one per code - at most 60, each
+code once - and its texts are no dates, so a long table of records
+("timestamp, variable, value") is never taken for one.
 A column's role comes from its name and values: a survey weight is named as
 one ("weight", "final_weight", "wgt") and averages about one, an identifier is
 named as one or is a first column of unique values, a column named with a unit

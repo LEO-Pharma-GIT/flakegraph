@@ -27,6 +27,7 @@ from kg_processor.adapters.llm.openai_compatible import OpenAICompatibleLlmProvi
 from kg_processor.adapters.llm.snowflake_cortex import SnowflakeCortexLlmProvider
 from kg_processor.adapters.llm.vllm_local import VllmLocalLlmProvider
 from kg_processor.adapters.ocr.builtin_text import BuiltinTextOcrProvider
+from kg_processor.adapters.ocr.data_routing import DataFileRoutingOcrProvider
 from kg_processor.adapters.ocr.generic_http import GenericHttpOcrProvider
 from kg_processor.adapters.ocr.mineru_api import MineruApiOcrProvider
 from kg_processor.adapters.ocr.snowflake_cortex import SnowflakeCortexOcrProvider
@@ -992,7 +993,7 @@ def test_factories_build_generic_http_ocr_provider(tmp_path: Path) -> None:
 
     assert result.ok
     assert any("Generic HTTP OCR endpoint is configured" in check for check in result.checks)
-    assert isinstance(build_ocr_provider(settings), GenericHttpOcrProvider)
+    assert isinstance(_routed(build_ocr_provider(settings)), GenericHttpOcrProvider)
 
 
 def test_preflight_fails_for_missing_tesseract_commands(
@@ -1053,7 +1054,7 @@ def test_factories_build_tesseract_internal_ocr_provider(
     assert result.ok
     assert any("Tesseract command is available" in check for check in result.checks)
     assert any("PDF renderer command is available" in check for check in result.checks)
-    provider = build_ocr_provider(settings)
+    provider = _routed(build_ocr_provider(settings))
     assert isinstance(provider, TesseractInternalOcrProvider)
     assert provider.dpi == 200
 
@@ -1482,7 +1483,7 @@ def test_factories_build_explicit_mineru_api_provider(tmp_path: Path) -> None:
         }
     )
 
-    assert isinstance(build_ocr_provider(settings), MineruApiOcrProvider)
+    assert isinstance(_routed(build_ocr_provider(settings)), MineruApiOcrProvider)
 
 
 def test_preflight_accepts_vllm_local_without_api_key(tmp_path: Path) -> None:
@@ -1739,7 +1740,7 @@ def test_factories_build_explicit_snowflake_providers(tmp_path: Path) -> None:
     )
 
     assert isinstance(build_file_source(settings), SnowflakeStageFileSource)
-    assert isinstance(build_ocr_provider(settings), SnowflakeCortexOcrProvider)
+    assert isinstance(_routed(build_ocr_provider(settings)), SnowflakeCortexOcrProvider)
     llm = build_llm_provider(settings)
     assert isinstance(llm, SnowflakeCortexLlmProvider)
     # Enrichment calls carry no timeout of their own, so the configured one
@@ -1956,3 +1957,10 @@ def test_preflight_reports_a_malformed_ontology_file_as_an_error(tmp_path: Path)
 
     assert not result.ok
     assert any("Ontology profile is invalid" in error for error in result.errors)
+
+
+def _routed(provider: object) -> object:
+    """The configured provider behind the routing that sends data files to the built-in parser."""
+
+    assert isinstance(provider, DataFileRoutingOcrProvider)
+    return provider.provider

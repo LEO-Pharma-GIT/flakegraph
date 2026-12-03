@@ -95,6 +95,8 @@ _CODEBOOK_ENOUGH = 5
 # one per code - where a long table of records has many.
 _CODEBOOK_MIN_ROWS = 2
 _CODEBOOK_ROWS_PER_VARIABLE = 60
+_CODEBOOK_DATED_SHARE = 0.5
+_CODEBOOK_UNIQUE_CODES = 0.9
 # A codebook's code column is mostly short codes.
 _CODE_CHARACTERS = 12
 _CODE_SHARE = 0.8
@@ -113,7 +115,12 @@ _GROUPED_COMMA_RE = re.compile(r"[+-]?\d{1,3}(?:\.\d{3})+(?:,\d+)?")
 _DECIMAL_COMMA_RE = re.compile(r"[+-]?\d+,(?:\d{1,2}|\d{4,})")
 # A number written with a meaningful leading zero (a postcode, "007") or more
 # digits than a float keeps (an order number) is a code, kept as its text.
-_CODE_TEXT_RE = re.compile(r"[+-]?0\d|.*\d{16}")
+_ZERO_CODE_RE = re.compile(r"0\d+")
+_LONG_INTEGER_RE = re.compile(r"[+-]?\d{16,}")
+# Codes with leading zeros are kept as text when this share of a column's
+# numbers write one and its numbers mostly have one length (a postcode, an id).
+_ZERO_CODE_SHARE = 0.05
+_CODE_LENGTH_SHARE = 0.9
 # What a blank is written as in exported data.
 _MISSING = frozenset(
     {"na", "n/a", "#n/a", "null", "none", "nan", "-", "--", ".", "nd", "n.d.", "missing", "?"}
@@ -121,7 +128,8 @@ _MISSING = frozenset(
 # A row that totals the rows above it, or names the block below it, marks a
 # report's layout: its rows are not all records.
 _TOTAL_RE = re.compile(
-    r"^(?:grand\s+|sub)?totals?\b|^sum\b|^all\b|^σ|^gesamt|^insgesamt|^summe|^i alt", re.IGNORECASE
+    r"(?:grand\s+|sub-?)?totals?|sum|all|σ|gesamt|insgesamt|summe|i alt|total général",
+    re.IGNORECASE,
 )
 _IDENTIFIER_RE = re.compile(
     r"(?:^|[_\s.-])(?:id|uid|uuid|respid|resp_id|respondent(?:_?id)?|record_?id|serial|case_?id"
@@ -133,7 +141,8 @@ _IDENTIFIER_RE = re.compile(
 # A survey weight is named as one: "weight", "wgt", "final_weight", "w_total".
 # A measured weight ("birth_weight", "sample_weight_g") is not.
 _WEIGHT_RE = re.compile(
-    r"^(?:(?:final|survey|sample|design|base|post|trim(?:med)?|strat|rake|raking|cal(?:ibrated)?)"
+    r"^(?:(?:final|survey|sample|design|base|post|trim(?:med)?|strat|rake|raking|cal(?:ibrated)?"
+    r"|pop|population|rim|nonresponse|nr|panel|cell|expansion|projection)"
     r"[_\s.-]?)*(?:weight|weights|weighting|wgt|wght|wt)"
     r"(?:[_\s.-]?(?:\d+|w\d+|wave\d*|final|total|factor|var|tot))*$",
     re.IGNORECASE,
@@ -167,13 +176,12 @@ class SheetGrid:
     """A sheet's cells as text, row by row, as its parser read them.
 
     ``rows`` keeps each row's cells under their columns (an empty string for a
-    gap); ``drawings`` says whether a chart or picture sits on the sheet.
+    gap).
     """
 
     name: str | None
     page_number: int
     rows: list[list[str]]
-    drawings: bool = False
 
 
 @dataclass
@@ -399,8 +407,6 @@ def _candidate(grid: SheetGrid) -> _Candidate | None:
     cells ("Exported: 2024") reads as a header too, but its records do not.
     """
 
-    if grid.drawings:
-        return None
     rows = [row for row in grid.rows if any(cell.strip() for cell in row)]
     best: _Candidate | None = None
     best_named = 0
@@ -414,7 +420,7 @@ def _candidate(grid: SheetGrid) -> _Candidate | None:
         if len(positions) < MIN_COLUMNS:
             continue
         census = _census(body, set(positions))
-        if not census.records() or _report_layout(body):
+        if not census.records() or _report_layout(body) or _echoed(header_row, body):
             continue
         named = sum(
             1 for index in positions if index < len(header_row) and header_row[index].strip()
@@ -430,6 +436,18 @@ def _candidate(grid: SheetGrid) -> _Candidate | None:
                 filled_cells=census.filled,
             )
     return best
+
+
+def _echoed(header: list[str], body: list[list[str]]) -> bool:
+    """Whether a row reads as a record: most of its cells recur as values below them."""
+
+    named = [(index, cell.strip()) for index, cell in enumerate(header) if cell.strip()]
+    recurring = sum(
+        1
+        for index, cell in named
+        if any(index < len(row) and row[index].strip() == cell for row in body)
+    )
+    return recurring * 2 > len(named)
 
 
 def _header_positions(header: list[str], body: list[list[str]]) -> list[int]:
@@ -467,21 +485,24 @@ def _report_layout(body: list[list[str]]) -> bool:
     as text, not kept as data.
     """
 
-    totals = sum(1 for row in body if _TOTAL_RE.search(_first_text(row)))
-    if totals > 0:
+    if any(_TOTAL_RE.fullmatch(_first_text(row).rstrip(":").strip()) for row in body):
         return True
-    width = max(len([cell for cell in row if cell.strip()]) for row in body)
+    width = max(len(row) for row in body)
     if width < _BLOCK_LABEL_MIN_COLUMNS:
         return False
-    # A row of one text cell between records labels the block below it.
-    single = [
+    # A row of one text cell in the first column, over records that leave the
+    # first column empty, labels the block below it.
+    labels = [
         index
         for index, row in enumerate(body[:-1])
-        if len([cell for cell in row if cell.strip()]) == 1
-        and _number(_first_text(row)) is None
-        and not _blank(_first_text(row))
+        if row
+        and row[0].strip()
+        and len([cell for cell in row if cell.strip()]) == 1
+        and _number(row[0]) is None
+        and not _blank(row[0].strip())
+        and not (body[index + 1] and body[index + 1][0].strip())
     ]
-    return len(single) >= _BLOCK_LABELS
+    return len(labels) >= _BLOCK_LABELS
 
 
 def _first_text(row: list[str]) -> str:
@@ -535,7 +556,7 @@ def _census(body: list[list[str]], wanted: set[int]) -> _Census:
             if index not in wanted:
                 census.stray += 1
                 continue
-            if _blank(value):
+            if _blank(value) or _CENSORED_RE.fullmatch(value):
                 continue
             if _number(value) is not None:
                 census.kinds[index]["number"] += 1
@@ -560,8 +581,10 @@ def _is_header(row: list[str]) -> bool:
     numbers = [name for name in names if _NUMBER_RE.fullmatch(name)]
     if len(numbers) == len(names) or any(not _YEAR_RE.fullmatch(name) for name in numbers):
         return False
-    # A date names no column: a row holding one is a record.
-    if _dates(names) is not None:
+    # A record holds a date or two among other cells; a header of dates heads
+    # a column per day or month.
+    dated = len(_dates(names) or {})
+    if dated and dated * 2 < len(names):
         return False
     folded = [name.casefold() for name in names]
     return len(folded) - len(set(folded)) <= max(1, _REPEATED_NAMES * len(folded))
@@ -597,7 +620,7 @@ def _column(
     raw = [(row[position].strip() if position < len(row) else "") for row in body]
     # A column of codes written as numbers ("007", an 18-digit order number)
     # keeps them as text: as floats they would merge or lose their zeros.
-    codes = any(_CODE_TEXT_RE.match(cell) and _number(cell) is not None for cell in raw)
+    codes = _codes(raw)
     values: list[DataValue] = [
         None if _blank(cell) else cell if codes else _value(cell) for cell in raw
     ]
@@ -612,6 +635,26 @@ def _column(
             value_labels=dict(codebook.value_labels.get(key, {})) if codebook else {},
         ),
     )
+
+
+def _codes(raw: list[str]) -> bool:
+    """Whether a column's numbers are codes that floats would spoil.
+
+    An integer of more than 15 digits loses its last ones as a float; a column
+    of fixed-length numbers some of which start with 0 (postcodes, ids) loses
+    the zeros. A stray "05" in a column of doses is neither.
+    """
+
+    numbers = [cell for cell in raw if cell and _NUMBER_RE.fullmatch(cell)]
+    if not numbers:
+        return False
+    if any(_LONG_INTEGER_RE.fullmatch(cell) for cell in numbers):
+        return True
+    zeros = sum(1 for cell in numbers if _ZERO_CODE_RE.fullmatch(cell))
+    if zeros < _ZERO_CODE_SHARE * len(numbers):
+        return False
+    lengths = Counter(len(cell) for cell in numbers)
+    return lengths.most_common(1)[0][1] >= _CODE_LENGTH_SHARE * len(numbers)
 
 
 def _typed_column(index: int, source: ColumnSource) -> DataColumn:
@@ -894,9 +937,39 @@ def _codebook_shaped(body: list[list[str]], variable: int) -> bool:
     if median > _CODEBOOK_ROWS_PER_VARIABLE:
         return False
     width = max(len(row) for row in body)
-    coded = _code_column(body, [column for column in range(width) if column != variable])
-    # Without codes, a codebook has a row per variable.
-    return coded is not None or median <= 1
+    others = [column for column in range(width) if column != variable]
+    # A codebook's texts are labels and questions; a column of dates or
+    # timestamps beside the variable makes the sheet a log of readings.
+    for column in others:
+        texts = [cell for row in body if (cell := _cell(row, column))]
+        if texts and len(_dates(texts) or {}) and _dated_share(texts) >= _CODEBOOK_DATED_SHARE:
+            return False
+    coded = _code_column(body, others)
+    if coded is None:
+        # Without codes, a codebook has a row per variable.
+        return median <= 1
+    # A codebook lists each of a variable's codes once; answers repeat them.
+    # Any column of numbers that changes within a variable must list each of
+    # its values once there - a column the same for the whole variable (its
+    # position, say) is no code.
+    for column in others:
+        if column != coded and _code_column(body, [column]) is None:
+            continue
+        values: dict[str, Counter[str]] = defaultdict(Counter)
+        for row in body:
+            if (key := _cell(row, variable).casefold()) and (value := _cell(row, column)):
+                values[key][value] += 1
+        varying = [counts for counts in values.values() if len(counts) > 1]
+        listed = sum(len(counts) for counts in varying)
+        rows = sum(sum(counts.values()) for counts in varying)
+        if rows and listed < _CODEBOOK_UNIQUE_CODES * rows:
+            return False
+    return True
+
+
+def _dated_share(texts: list[str]) -> float:
+    dates = _dates(texts) or {}
+    return sum(1 for text in texts if text in dates) / len(texts)
 
 
 def _codebook(sheet: str | None, body: list[list[str]], variable: int) -> _Codebook:

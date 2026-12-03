@@ -339,9 +339,7 @@ class BuiltinTextOcrProvider:
                 )
                 drawings = _xlsx_drawing_segments(package, name, index)
                 sheets.append((rows, drawings))
-                # A chart beside cells makes them a report; a logo does not.
-                charted = any(segment.kind == "chart" for segment in drawings)
-                grids.append(SheetGrid(titles.get(name), index, _grid(rows), drawings=charted))
+                grids.append(SheetGrid(titles.get(name), index, _grid(rows)))
         if not sheets:
             raise ValueError(f"XLSX file contains no worksheets: {path}")
         read = read_data_tables(grids, path.name)

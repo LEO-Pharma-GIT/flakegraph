@@ -164,12 +164,31 @@ export class DataValues {
   /** Each column's values, one per row of its table (null for a blank). */
   async load(columns: readonly DataColumn[], rowCount: number): Promise<Map<string, DataValue[]>> {
     const unique = [...new Map(columns.map((column) => [column.id, column])).values()];
-    const missing = unique.filter((column) => !this.cached.has(column.id) && !this.pending.has(column.id));
+    // Each column's values as this load holds them: what the cache holds now,
+    // or the read under way. The cache may drop a column before this load is
+    // done with it - a query can use more values than the cache keeps - so
+    // the load keeps its own hold on every one.
+    const held = new Map<string, DataValue[] | Promise<DataValue[]>>();
+    const missing: DataColumn[] = [];
+    for (const column of unique) {
+      const cached = this.cached.get(column.id);
+      if (cached) {
+        // Used again: the most recent now.
+        this.cached.delete(column.id);
+        this.cached.set(column.id, cached);
+        held.set(column.id, cached);
+      } else if (this.pending.has(column.id)) {
+        held.set(column.id, this.pending.get(column.id)!);
+      } else {
+        missing.push(column);
+      }
+    }
     if (missing.length > 0) {
       const read = this.read(missing, rowCount);
       for (const column of missing) {
         const one = read.then((values) => values.get(column.id)!);
         this.pending.set(column.id, one);
+        held.set(column.id, one);
         // Settled either way, the read is no longer pending; a failed one is not kept.
         void one.then(
           (values) => {
@@ -181,17 +200,7 @@ export class DataValues {
       }
     }
     const loaded = new Map<string, DataValue[]>();
-    for (const column of unique) {
-      const cached = this.cached.get(column.id);
-      if (cached) {
-        // Used again: the most recent now.
-        this.cached.delete(column.id);
-        this.cached.set(column.id, cached);
-        loaded.set(column.id, cached);
-      } else {
-        loaded.set(column.id, await this.pending.get(column.id)!);
-      }
-    }
+    for (const [id, values] of held) loaded.set(id, await values);
     return loaded;
   }
 
@@ -516,7 +525,7 @@ export async function queryDataTable(
       ungrouped += 1;
       continue;
     }
-    const id = keys.map((key) => String(key!.order)).join("\u0000");
+    const id = keys.map((key) => key!.id).join("\u0000");
     let entry = grouped.get(id);
     if (!entry) {
       if (grouped.size >= MAX_GROUP_VALUES) {
@@ -570,6 +579,8 @@ function checkGroupable(target: DataColumn, query: DataQuery): void {
 }
 
 interface GroupKey {
+  /** What tells the group apart: the value's code ("007" is not "7"). */
+  id: string;
   label: string;
   order: string | number;
 }
@@ -580,7 +591,7 @@ function groupKeyer(target: DataColumn, query: DataQuery): (value: DataValue) =>
     const period = query.period ?? "month";
     return (value) => {
       const key = typeof value === "string" && ISO_DATE.test(value) ? periodOf(value, period) : null;
-      return key ? { label: key, order: key } : null;
+      return key ? { id: key, label: key, order: key } : null;
     };
   }
   if (query.bins && target.type === "number" && target.profile.min !== null && target.profile.max !== null) {
@@ -593,10 +604,11 @@ function groupKeyer(target: DataColumn, query: DataQuery): (value: DataValue) =>
       const index = Math.min(Math.floor((number - low) / width), bins - 1);
       const from = low + index * width;
       const to = index === bins - 1 ? target.profile.max! : from + width;
-      return { label: `${round(from)} to ${index === bins - 1 ? "" : "under "}${round(to)}`, order: index };
+      return { id: String(index), label: `${round(from)} to ${index === bins - 1 ? "" : "under "}${round(to)}`, order: index };
     };
   }
-  return (value) => (value === null ? null : { label: labelled(target, value), order: numeric(value) ?? matchKey(value) });
+  return (value) =>
+    value === null ? null : { id: matchKey(value), label: labelled(target, value), order: numeric(value) ?? matchKey(value) };
 }
 
 /** A date's period: "2024", "2024-Q1", "2024-03", "2024-W09" or "2024-03-15". */
@@ -690,16 +702,19 @@ function measure(
     const dates = answered.map((row) => values[row]).filter((value): value is string => typeof value === "string" && ISO_DATE.test(value)).sort();
     return [{ group, column: target.name, result: (query.measure === "min" ? dates[0] : dates.at(-1)) ?? null, n: dates.length }];
   }
-  const numbers = answered.filter((row) => numeric(values[row] ?? null) !== null);
-  notes.count(`text:${target.name}`, answered.length - numbers.length, (count) => `${target.name}: ${count} values that are not numbers are left out.`);
+  const numericRows = answered.filter((row) => numeric(values[row] ?? null) !== null);
+  notes.count(`text:${target.name}`, answered.length - numericRows.length, (count) => `${target.name}: ${count} values that are not numbers are left out.`);
+  // Weighted, a row of no weight counts for nothing - not for a minimum either.
+  const numbers = weighted ? numericRows.filter((row) => rowWeight(row) > 0) : numericRows;
+  if (weighted && numbers.length === 0 && numericRows.length > 0) {
+    notes.add(`${target.name}: the rows with values have no weight, so nothing is weighted.`);
+  }
   const measuredValues = numbers.map((row) => numeric(values[row] ?? null)!);
   const weights = numbers.map(rowWeight);
   const weightTotal = sum(weights);
   let result: number | null = null;
   if (measuredValues.length > 0) {
-    if ((query.measure === "mean" || query.measure === "median" || query.measure === "sum") && weighted && weightTotal <= 0) {
-      notes.add(`${target.name}: the rows with values have no weight, so nothing is weighted.`);
-    } else if (query.measure === "mean") {
+    if (query.measure === "mean") {
       result = sum(measuredValues.map((value, index) => value * weights[index]!)) / weightTotal;
     } else if (query.measure === "sum") {
       result = sum(measuredValues.map((value, index) => value * weights[index]!));
@@ -742,7 +757,8 @@ function passes(filter: DataFilter, column: DataColumn, wanted: string[], value:
 }
 
 function between(filter: DataFilter, column: DataColumn, value: DataValue): boolean {
-  if (column.type === "date" || typeof filter.min === "string" || typeof filter.max === "string") {
+  const isoBound = (bound: number | string | undefined) => typeof bound === "string" && ISO_DATE.test(bound.trim());
+  if (column.type === "date" || (column.type !== "number" && (isoBound(filter.min) || isoBound(filter.max)))) {
     // ISO dates compare as text, each bound at its own precision: "2024-03" holds every day of March.
     if (typeof value !== "string") return false;
     const low = filter.min === undefined ? undefined : String(filter.min);
@@ -774,7 +790,10 @@ function wantedCodes(column: DataColumn, values: readonly (string | number)[]): 
   const labels = Object.entries(column.valueLabels);
   return values.map((value) => {
     const given = matchKey(value);
-    if (labels.length === 0 || column.valueLabels[code(value)] !== undefined) return given;
+    // A code is taken as given, labelled or not: a "don't know" code a
+    // codebook leaves out is still a value rows can hold.
+    if (labels.length === 0 || numeric(typeof value === "number" ? value : String(value)) !== null) return given;
+    if (labels.some(([key]) => matchKey(key) === given)) return given;
     const exact = labels.filter(([, label]) => sameText(label, String(value)));
     if (exact.length === 1) return matchKey(exact[0]![0]);
     const partial = labels.filter(([, label]) => label.toLowerCase().includes(String(value).toLowerCase().trim()));
@@ -788,9 +807,9 @@ function wantedCodes(column: DataColumn, values: readonly (string | number)[]): 
 
 function labelled(column: DataColumn, value: DataValue | string): string {
   if (value === null) return "";
-  const key = code(value);
-  const label = column.valueLabels[key];
-  return label ? `${label} (${key})` : key;
+  const given = matchKey(value);
+  const key = Object.keys(column.valueLabels).find((candidate) => matchKey(candidate) === given);
+  return key !== undefined ? `${column.valueLabels[key]} (${key})` : code(value);
 }
 
 function definition(

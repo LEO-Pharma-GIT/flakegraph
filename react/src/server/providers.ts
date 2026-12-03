@@ -165,6 +165,9 @@ export const SUPPORTED_SUFFIXES = new Set([
   ".pptm",
   ".ppt",
   ".xlsx",
+  // Data files, read for their tables (the Python package's adapters/files/common.py).
+  ".csv",
+  ".tsv",
 ]);
 
 /**

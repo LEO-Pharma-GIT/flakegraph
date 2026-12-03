@@ -25,6 +25,7 @@ from kg_processor.adapters.snowflake import validate_stage_location
 from kg_processor.application.ontology import load_ontology
 from kg_processor.config.settings import Settings, require_location_page_for_folder_entity
 from kg_processor.ports.ocr import (
+    BUILTIN_DATA_SUFFIXES,
     OCR_SUPPORTED_SUFFIXES,
     PAGE_RANGE_GRAMMARS,
     PageWindow,
@@ -509,7 +510,7 @@ def _provider_supports_suffix(provider: str, suffix: str) -> bool:
     """Treat remote schema-mapped providers as dynamic and declared adapters strictly."""
 
     supported = OCR_SUPPORTED_SUFFIXES.get(provider)
-    return supported is None or suffix in supported
+    return supported is None or suffix in supported or suffix in BUILTIN_DATA_SUFFIXES
 
 
 def _effective_ocr_providers(settings: Settings) -> tuple[str, ...]:

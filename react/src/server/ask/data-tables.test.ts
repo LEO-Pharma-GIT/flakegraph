@@ -388,3 +388,60 @@ describe("review cases", () => {
     await expect(queryDataTable(data, { table: "t1", measure: "sum", columns: ["visits"] })).rejects.toThrow(DataValuesMissingError);
   });
 });
+
+describe("verification cases", () => {
+  it("answers a query whose columns outgrow the cache", async () => {
+    const rows = 1_500_000;
+    const ids = ["a", "b", "c"];
+    const values = Object.fromEntries(ids.map((id) => [id, Array.from({ length: rows }, (_, row) => row % 10)]));
+    const data = dataTablesFromRows(
+      [{ id: "t1", file_id: "f1", document_id: "f1", name: "Big", row_count: rows }],
+      ids.map((id, position) => ({ id, table_id: "t1", position, name: id, type: "number", role: "measure", profile_json: '{"answered": 1}' })),
+      memorySource(values),
+    )!;
+
+    const result = await queryDataTable(data, { table: "t1", measure: "mean", columns: ids });
+
+    expect(result.rows.map((row) => row.result)).toEqual([4.5, 4.5, 4.5]);
+  });
+
+  it("reads number bounds given as text on a number column", async () => {
+    const result = await queryDataTable(survey(), { table: "t1", measure: "count", filters: [{ column: "visits", op: "between", min: "20", max: "40" }] });
+
+    expect(result.rows[0]!.result).toBe(3);
+  });
+
+  it("takes a code the codebook leaves out, and letter codes in either case", async () => {
+    const data = tables(4, [
+      { id: "s", name: "sat", role: "dimension", values: [1, 2, 9, 9], labels: { "1": "Low", "2": "High" } },
+      { id: "g", name: "grade", role: "dimension", values: ["A", "B", "A", "A"], labels: { A: "Top", B: "Second" } },
+    ]);
+
+    const unknown = await queryDataTable(data, { table: "t1", measure: "share", columns: ["sat"], values: [9] });
+    expect(unknown.rows[0]).toMatchObject({ count: 2, n: 4 });
+    const lower = await queryDataTable(data, { table: "t1", measure: "share", columns: ["grade"], values: ["a"] });
+    expect(lower.rows[0]).toMatchObject({ count: 3, value: "Top (A)" });
+  });
+
+  it("keeps codes with and without a leading zero apart when grouping", async () => {
+    const data = tables(3, [{ id: "z", name: "postcode", role: "dimension", values: ["01000", "1000", "01000"] }]);
+
+    const result = await queryDataTable(data, { table: "t1", measure: "count", groupBy: ["postcode"] });
+
+    expect(result.rows.map((row) => [row.group.postcode, row.result]).sort()).toEqual([
+      ["01000", 2],
+      ["1000", 1],
+    ]);
+  });
+
+  it("leaves rows of no weight out of a weighted minimum", async () => {
+    const data = tables(3, [
+      { id: "x", name: "x", role: "measure", values: [30, 40, 50] },
+      { id: "w", name: "weight", role: "weight", values: [0, 0, 1] },
+    ]);
+
+    const result = await queryDataTable(data, { table: "t1", measure: "min", columns: ["x"] });
+
+    expect(result.rows[0]).toMatchObject({ result: 50, n: 1 });
+  });
+});

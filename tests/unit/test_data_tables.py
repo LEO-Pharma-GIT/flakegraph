@@ -120,19 +120,18 @@ def test_a_large_numeric_table_reads_as_its_description() -> None:
     assert read.pages[2].startswith("Codebook of the data table")
 
 
-def test_free_text_beside_records_is_a_text_column_and_prose_or_pictures_are_not_tables() -> None:
+def test_free_text_beside_records_is_a_text_column_and_prose_is_not_a_table() -> None:
     quote = "I would recommend it to every colleague because it worked for my patients."
     quotes = [["Respondent", "Country", "Quote"]]
     quotes += [[f"R{index}", "North", quote] for index in range(40)]
     notes = [["Topic", "Note"]] + [[f"T{index}", quote] for index in range(40)]
-    picture = SheetGrid("Chart", 3, _survey(40), drawings=True)
 
     read = read_data_tables(
-        [SheetGrid("Quotes", 1, quotes), SheetGrid("Notes", 2, notes), picture], "mixed.xlsx"
+        [SheetGrid("Quotes", 1, quotes), SheetGrid("Notes", 2, notes)], "mixed.xlsx"
     )
 
     # Quotes are records - one per respondent - with a free-text column; a
-    # sheet that is half prose is notes, and a sheet with a chart is a layout.
+    # sheet that is half prose is notes.
     [table] = read.tables
     assert table.name == "Quotes"
     assert [column.role for column in table.columns][2] == "text"
@@ -542,7 +541,7 @@ def test_a_report_with_totals_or_block_labels_is_not_a_data_table() -> None:
     blocks = [["product", "month", "sales"]]
     for block in ("Alpha", "Beta", "Gamma"):
         blocks.append([block, "", ""])
-        blocks += [[block.lower(), f"2024-{month:02d}", str(month * 7)] for month in range(1, 10)]
+        blocks += [["", f"2024-{month:02d}", str(month * 7)] for month in range(1, 10)]
 
     read = read_data_tables(
         [SheetGrid("Totals", 1, totals), SheetGrid("Blocks", 2, blocks)], "report.xlsx"
@@ -643,3 +642,57 @@ def test_a_manifest_published_before_data_tables_reads_them_as_empty() -> None:
     assert manifest.table("data_values").row_count == 0
     with pytest.raises(ValueError, match="missing table 'nodes'"):
         manifest.table("nodes")
+
+
+def test_verification_cases_for_codes_headers_and_layouts() -> None:
+    thirds = [["sample", "ratio", "dose"]] + [
+        [f"S{row}", str(1 / 3 + row), "05" if row == 3 else str(row * 5)] for row in range(30)
+    ]
+    blank_lead = [["", "country", "role"]] + [
+        [f"R{row}", ["Denmark", "Norway"][row % 2], ["Nurse", "Doctor"][row % 2]]
+        for row in range(30)
+    ]
+    hips = [["procedure", "count", "cost"]] + [
+        ["Total hip replacement" if row == 0 else f"Procedure {row}", str(row), str(row * 9)]
+        for row in range(30)
+    ]
+    by_date = [["site", "2024-01-31", "2024-02-29", "2024-03-31"]] + [
+        [f"Site {row}", str(row), str(row + 1), str(row + 2)] for row in range(30)
+    ]
+    censored = [["sample", "analyte", "result"]] + [
+        [f"S{row}", "Lead", "<0.05" if row % 14 == 0 else f"{row / 10:.2f}"] for row in range(100)
+    ]
+
+    read = read_data_tables(
+        [
+            SheetGrid("Thirds", 1, thirds),
+            SheetGrid("Blank", 2, blank_lead),
+            SheetGrid("Hips", 3, hips),
+            SheetGrid("Dates", 4, by_date),
+            SheetGrid("Lab", 5, censored),
+        ],
+        "cases.xlsx",
+    )
+
+    tables = {table.name: table for table in read.tables}
+    assert [column.type for column in tables["Thirds"].columns] == ["text", "number", "number"]
+    assert [column.name for column in tables["Blank"].columns] == ["column 1", "country", "role"]
+    assert tables["Hips"].row_count == 30
+    assert [column.name for column in tables["Dates"].columns][1] == "2024-01-31"
+    assert [column.name for column in tables["Lab"].columns] == ["sample", "analyte", "result"]
+    assert tables["Lab"].row_count == 100
+
+
+def test_a_long_log_of_whole_number_readings_is_no_codebook() -> None:
+    wide = [["timestamp", "steps", "calls"]]
+    long = [["timestamp", "variable", "value"]]
+    for row in range(40):
+        stamp = f"2024-04-{row % 28 + 1:02d}"
+        steps, calls = str(3000 + row * 7), str(row % 5 + 1)
+        wide.append([stamp, steps, calls])
+        long += [[stamp, "steps", steps], [stamp, "calls", calls]]
+
+    read = read_data_tables([SheetGrid("Wide", 1, wide), SheetGrid("Long", 2, long)], "log.xlsx")
+
+    assert [table.name for table in read.tables] == ["Wide", "Long"]
+    assert read.tables[0].codebook is None
