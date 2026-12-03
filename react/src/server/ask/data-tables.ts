@@ -17,7 +17,7 @@
 import { documentNameIndex } from "@/lib/evidence";
 import type { GraphDataset } from "../protocol/schema";
 import { dataTableRows, type DataValueSource } from "../graph-retrieval";
-import { dataTableLinks, type DataTableLinks } from "./data-links";
+import { dataTableLinks, documentsRead, type DataTableLinks } from "./data-links";
 import { Bm25Index } from "./bm25";
 
 export type DataValue = number | string | null;
@@ -325,7 +325,7 @@ export function findDataColumns(data: DataTables, search: ColumnSearch): { text:
   const tables = [...new Set(columns.map((column) => column.tableId))].map((id) => data.byId.get(id)!);
   const sections = tables.map((table) => {
     const lines = columns.filter((column) => column.tableId === table.id).map((column) => `- ${describeColumn(column, table.rowCount)}`);
-    return [tableHeading(table, data), ...lines].join("\n");
+    return [tableHeading(table, data, { scope: search.documentIds, names: true }), ...lines].join("\n");
   });
   return { text: sections.join("\n\n"), tables };
 }
@@ -336,7 +336,7 @@ export function dataTableOverview(data: DataTables, documentIds?: readonly strin
   return data.tables
     .filter((table) => allowed.has(table.id))
     .slice(0, 30)
-    .map((table) => `- ${tableHeading(table, data).replace(/^## /, "")}`)
+    .map((table) => `- ${tableHeading(table, data, { scope: documentIds }).replace(/^## /, "")}`)
     .join("\n");
 }
 
@@ -353,7 +353,14 @@ function allowedTables(data: DataTables, documentIds?: readonly string[], tableI
   );
 }
 
-function tableHeading(table: DataTable, data?: DataTables): string {
+interface HeadingOptions {
+  /** The documents the asker's scope leaves: links to others are not named. */
+  scope?: readonly string[];
+  /** Whether linked documents and entities are named, or only counted. */
+  names?: boolean;
+}
+
+function tableHeading(table: DataTable, data?: DataTables, options: HeadingOptions = {}): string {
   const weight = table.columns.find((column) => column.role === "weight");
   const file = table.documentName ? `in ${table.documentName}, ` : "";
   return (
@@ -365,7 +372,7 @@ function tableHeading(table: DataTable, data?: DataTables): string {
     (table.measures.length
       ? `\nMeasures proposed from its columns (pass as use; check what each counts): ${table.measures.map((item) => `"${item.name}" - ${item.description}`).join("; ")}`
       : "") +
-    (data ? linkLines(table, data) : "")
+    (data ? linkLines(table, data, options) : "")
   );
 }
 
@@ -390,9 +397,20 @@ function modelLine(table: DataTable): string {
 const LISTED_LINKS = 6;
 
 /** The documents of the table's study or subject, and the graph entities its values name. */
-function linkLines(table: DataTable, data: DataTables): string {
-  const documents = (data.links.documents.get(table.id) ?? []).map((id) => data.documentNames.get(id) ?? id);
-  const entities = data.links.entities.get(table.id) ?? [];
+function linkLines(table: DataTable, data: DataTables, options: HeadingOptions): string {
+  const scope = options.scope ? new Set(options.scope) : null;
+  const linked = (data.links.documents.get(table.id) ?? []).filter((id) => !scope || scope.has(id));
+  // Entities come from the whole graph; a scoped question names none of them.
+  const entities = scope ? [] : (data.links.entities.get(table.id) ?? []);
+  if (!linked.length && !entities.length) return "";
+  if (!options.names) {
+    const counts = [
+      linked.length ? `${linked.length} documents of the same study or subject` : null,
+      entities.length ? `${entities.length} graph entities its values name` : null,
+    ].filter(Boolean);
+    return `\nLinked to ${counts.join(" and ")} (findDataColumns names them).`;
+  }
+  const documents = linked.map((id) => data.documentNames.get(id) ?? id);
   const lines: string[] = [];
   if (documents.length) {
     lines.push(
@@ -404,7 +422,7 @@ function linkLines(table: DataTable, data: DataTables): string {
       `Graph entities its values or columns name: ${entities.slice(0, LISTED_LINKS).map((entity) => `${entity.name} (${entity.type})`).join("; ")}${entities.length > LISTED_LINKS ? "; ..." : ""}.`,
     );
   }
-  return lines.length ? `\n${lines.join("\n")}` : "";
+  return `\n${lines.join("\n")}`;
 }
 
 function describeColumn(column: DataColumn, rowCount: number): string {
@@ -444,23 +462,24 @@ export function dataTablesNamed(
   data: DataTables,
   results: readonly { toolName: string; output: unknown }[],
   documentIds?: readonly string[],
+  options: { quantitative?: boolean } = {},
 ): DataTable[] {
-  const seen = results
-    .filter((result) => READING_TOOLS.has(result.toolName))
-    .map((result) => JSON.stringify(result.output ?? ""))
-    .join("\n");
+  const read = new Set<string>();
+  for (const result of results) if (READING_TOOLS.has(result.toolName)) documentsRead(result.output, read);
   const allowed = allowedTables(data, documentIds);
-  // A table is named by its own file, or by a document of its study or subject.
+  // A table is named when its own file was read, or - for a question about
+  // numbers - a document of its study or subject was.
   return data.tables.filter(
     (table) =>
       allowed.has(table.id) &&
-      [table.documentId, ...(data.links.documents.get(table.id) ?? [])].some((id) => seen.includes(id)),
+      (read.has(table.documentId) ||
+        (options.quantitative === true && (data.links.documents.get(table.id) ?? []).some((id) => read.has(id)))),
   );
 }
 
 /** What the agent is reminded of when the documents it read hold data tables. */
-export function dataTableReminder(tables: readonly DataTable[], data?: DataTables): string {
-  const listed = tables.map((table) => `- ${tableHeading(table, data).replace(/^## /, "")}`).join("\n");
+export function dataTableReminder(tables: readonly DataTable[], data?: DataTables, documentIds?: readonly string[]): string {
+  const listed = tables.map((table) => `- ${tableHeading(table, data, { scope: documentIds }).replace(/^## /, "")}`).join("\n");
   return `The documents read are, or belong with, data tables - raw data of the same study or subject - whose values a reading does not show:
 ${listed}
 When a document read states a figure such a table holds (a sample size, a share, an average), compute it from the table too and give both, each with its source.
