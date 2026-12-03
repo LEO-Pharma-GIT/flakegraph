@@ -14,7 +14,10 @@ import pandas as pd
 import pytest
 
 from kg_processor.adapters.distributed.local_blob import LocalBlobStore
+from kg_processor.adapters.files.local import LocalFileSource
+from kg_processor.adapters.ocr.builtin_text import BuiltinTextOcrProvider
 from kg_processor.adapters.writers.local_artifacts import LocalArtifactsWriter
+from kg_processor.application.document_normalization import build_document_artifacts
 from kg_processor.application.graph_dataset import GraphDatasetReader
 from kg_processor.application.rejected_records import (
     rejected_record_metrics,
@@ -41,6 +44,7 @@ from kg_processor.domain.ontology import (
     RelationTypeDefinition,
 )
 from kg_processor.domain.stages import ExtractedDocumentShard, PreparedDocumentShard
+from kg_processor.ports.ocr import OcrOptions
 
 SparkSession = pytest.importorskip("pyspark.sql").SparkSession
 
@@ -792,6 +796,9 @@ def test_spark_finalizer_publishes_schema_correct_empty_graph(tmp_path: Path) ->
         "pages",
         "blocks",
         "assets",
+        "data_tables",
+        "data_columns",
+        "data_values",
         "chunks",
         "nodes",
         "edges",
@@ -964,3 +971,64 @@ def test_two_runs_finalize_in_one_worker_process(tmp_path: Path) -> None:
     assert sessions[0] is sessions[1]
     assert sessions[1] is not None
     assert not _is_stopped(sessions[1])
+
+
+def test_spark_publishes_a_data_file_tables_as_the_local_writer_does(tmp_path: Path) -> None:
+    """A data file's tables, columns and value segments reach the published graph whole."""
+
+    source = tmp_path / "visits.csv"
+    source.write_text(
+        "\n".join(
+            ["id,region,visits"]
+            + [f"{row},{['North', 'South'][row % 2]},{row}" for row in range(30)]
+        )
+        + "\n"
+    )
+    file = LocalFileSource(source).list_files()[0]
+    parsed = BuiltinTextOcrProvider().parse(file, OcrOptions())
+    artifacts = build_document_artifacts("data-graph", file, parsed, "ocr", False)
+    root = tmp_path / "artifacts"
+    store = LocalBlobStore(root.as_uri())
+    store.initialize()
+    prepared = PreparedDocumentShard(
+        file_ids=[file.id],
+        files_seen=1,
+        documents_processed=1,
+        document_rows=[artifacts.document],
+        data_table_rows=artifacts.data_tables,
+        data_column_rows=artifacts.data_columns,
+        data_value_rows=artifacts.data_values,
+        chunks=[_chunk("chunk-data", file.id, "id region visits")],
+    )
+    extracted = ExtractedDocumentShard(
+        prepared=prepared,
+        observations=ExtractionObservations(chunk_count=1, window_count=1),
+    )
+    store.put(
+        "data-run/prepared_document/prepared.json",
+        prepared.model_dump_json().encode(),
+        "application/json",
+    )
+    store.put(
+        "data-run/extracted_document/extracted.json",
+        extracted.model_dump_json().encode(),
+        "application/json",
+    )
+
+    manifest = SparkGraphFinalizer(_settings(tmp_path, root, "data-graph")).finalize(
+        SparkFinalizationRequest(
+            run_id="data-run",
+            graph_id="data-graph",
+            attempt=1,
+            artifact_ids=LINKED,
+            prepared_run_ids=frozenset({"data-run"}),
+            extracted_run_ids=frozenset({"data-run"}),
+        )
+    )
+    batch = GraphDatasetReader(store).read(manifest)
+
+    assert [row["id"] for row in batch.data_tables] == [row["id"] for row in artifacts.data_tables]
+    assert sorted(row["name"] for row in batch.data_columns) == ["id", "region", "visits"]
+    by_column = {row["column_id"]: row for row in batch.data_values}
+    for row in artifacts.data_values:
+        assert by_column[row["column_id"]]["values_json"] == row["values_json"]
