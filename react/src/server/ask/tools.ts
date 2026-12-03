@@ -724,7 +724,7 @@ Each column comes with its table id, role (dimension, flag, measure, weight, ide
     queryDataTable: tool({
       description: `Compute a number from a data table's values: a count of rows, the share of rows with a value, a mean, median, sum, minimum or maximum (the earliest or latest of a date column), or a column's distribution - over rows that pass filters, and per group when grouped.
 
-Name the table and columns exactly as findDataColumns returned them; give values as codes or their labels. When the table lists named measures, pass one as use to run it, adding filters or groups as the question needs. A share counts the values you give among the rows that answered the column; a ticked option recorded only as 1 or blank (no 0s) is a share of every row, a blank being an option not ticked. The result says which base it used and how many rows had no value - say so when you report it. Rows are weighted by the table's weight column when it has one. Group a date column by period (year, quarter, month, week, day) and a numeric measure by bins; filter dates with between and ISO dates ("2024-03"). Report the result with its base (n) and what was counted, as the tool states it; several columns at once compare the options of one question.`,
+Name the table and columns exactly as findDataColumns returned them; give values as codes or their labels. When the table lists named measures, pass one as use to run it, adding filters or groups as the question needs. A share counts the values you give among the rows that answered the column; a ticked option recorded only as 1 or blank (no 0s) is a share of those asked its question - the rows that ticked any of its options (base asked) - or, an option alone, of every row. Leave base out unless the question names one. The result says which base it used and how many rows had no value - say so when you report it. Rows are weighted by the table's weight column when it has one. Group a date column by period (year, quarter, month, week, day) and a numeric measure by bins; filter dates with between and ISO dates ("2024-03"). Report the result with its base (n) and what was counted, as the tool states it; several columns at once compare the options of one question.`,
       inputSchema: z.object({
         table: z.string().min(1).describe("The table's id or name."),
         use: z.string().optional().describe("A named measure the table lists, run with any filters and groups you add."),
@@ -747,7 +747,7 @@ Name the table and columns exactly as findDataColumns returned them; give values
         period: z.enum(PERIODS).optional().describe("How a date column in groupBy groups rows; month when omitted."),
         bins: z.number().int().min(2).max(50).optional().describe("Cut a numeric measure column in groupBy into this many equal ranges."),
         weighted: z.boolean().optional(),
-        base: z.enum(["answered", "all"]).optional(),
+        base: z.enum(["answered", "asked", "all"]).optional(),
         documentIds: z.array(z.string().min(1)).optional(),
       }),
       execute: async ({ documentIds, ...query }) => {
