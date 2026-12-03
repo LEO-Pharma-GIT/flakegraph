@@ -138,15 +138,43 @@ export function dataTableLinks(dataset: GraphDataset, tables: readonly DataTable
     for (const word of words) {
       for (const document of holders.get(word) ?? []) scores.set(document.id, (scores.get(document.id) ?? 0) + rarity(word));
     }
-    const linked = documents
-      .filter((document) => document !== own && !document.dataset)
+    const others = documents.filter((document) => document !== own && !document.dataset);
+    let linked = others
       .map((document) => ({ id: document.id, score: scores.get(document.id) ?? 0, neighbour: neighbours.has(document.id) }))
       .filter((document) => document.neighbour || document.score >= LINK_SCORE)
       .sort((a, b) => Number(b.neighbour) - Number(a.neighbour) || b.score - a.score || a.id.localeCompare(b.id))
-      .slice(0, MAX_LINKED_DOCUMENTS);
-    linkedDocuments.set(table.id, linked.map((document) => document.id));
+      .slice(0, MAX_LINKED_DOCUMENTS)
+      .map((document) => document.id);
+    if (!linked.some((id) => !neighbours.has(id))) {
+      linked = [...linked, ...fewFoldersWord(own?.words ?? new Set(), others, folders, total, rarity).filter((id) => !linked.includes(id))];
+    }
+    linkedDocuments.set(table.id, linked);
   }
   return { documents: linkedDocuments, entities: entityLinks(dataset, tables) };
+}
+
+/**
+ * In a graph of few folders no shared word is rare enough to link by - a
+ * product the graph is mostly about is in most of them - though the table
+ * belongs with the documents that name it. A table linked to nothing else is
+ * linked by its subject: the rarest word of letters its file and folder are
+ * named with (a product, not a study code or a study type; a sheet's name
+ * says nothing) - when other documents hold it, some folder lacks it, and
+ * few enough documents hold it to be one subject.
+ */
+function fewFoldersWord(
+  words: ReadonlySet<string>,
+  others: readonly Candidate[],
+  folders: ReadonlyMap<string, ReadonlySet<string>>,
+  total: number,
+  rarity: (word: string) => number,
+): string[] {
+  const subject = [...words]
+    .filter((word) => /\p{L}/u.test(word))
+    .sort((a, b) => rarity(b) - rarity(a) || a.localeCompare(b))[0];
+  if (!subject || (folders.get(subject)?.size ?? 0) >= total) return [];
+  const ids = others.filter((document) => document.words.has(subject)).map((document) => document.id);
+  return ids.length <= MAX_LINKED_DOCUMENTS ? ids.sort() : [];
 }
 
 function entityLinks(dataset: GraphDataset, tables: readonly DataTable[]): Map<string, LinkedEntity[]> {
