@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from kg_processor.adapters.files.common import SUPPORTED_SUFFIXES
 from kg_processor.adapters.files.local import LocalFileSource
 from kg_processor.adapters.ocr.data_routing import DataFileRoutingOcrProvider
 from kg_processor.domain.documents import InputFile, ParsedDocument
@@ -46,9 +47,7 @@ def test_a_data_file_is_read_by_the_builtin_parser_and_others_by_the_provider(
 
 
 def test_the_console_lists_the_suffixes_the_pipeline_reads() -> None:
-    from kg_processor.adapters.files.common import SUPPORTED_SUFFIXES
-
     source = (Path(__file__).resolve().parents[2] / "react/src/server/providers.ts").read_text()
     listed = source.split("export const SUPPORTED_SUFFIXES = new Set([", 1)[1].split("]);", 1)[0]
     console = {line.strip().strip(",").strip('"') for line in listed.splitlines()}
-    assert SUPPORTED_SUFFIXES <= console
+    assert console >= SUPPORTED_SUFFIXES
