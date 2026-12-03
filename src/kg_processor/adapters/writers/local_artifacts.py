@@ -97,6 +97,17 @@ _DATA_COLUMN_COLUMNS = [
     "type",
     "role",
     "value_labels_json",
+    "profile_json",
+]
+_DATA_VALUE_COLUMNS = [
+    "id",
+    "graph_id",
+    "file_id",
+    "table_id",
+    "column_id",
+    "segment",
+    "row_start",
+    "row_count",
     "values_json",
 ]
 _CHUNK_COLUMNS = list(Chunk.model_fields)
@@ -122,6 +133,7 @@ _TABLES: tuple[tuple[str, list[str], type[BaseModel] | None], ...] = (
     ("assets", _ASSET_COLUMNS, None),
     ("data_tables", _DATA_TABLE_COLUMNS, None),
     ("data_columns", _DATA_COLUMN_COLUMNS, None),
+    ("data_values", _DATA_VALUE_COLUMNS, None),
     ("chunks", _CHUNK_COLUMNS, Chunk),
     ("nodes", _NODE_COLUMNS, GraphNode),
     ("edges", _EDGE_COLUMNS, GraphEdge),
@@ -137,6 +149,9 @@ _TABLES: tuple[tuple[str, list[str], type[BaseModel] | None], ...] = (
 # Rows per batch when a published dataset is written table by table: enough to
 # keep Parquet row groups useful, few enough that embeddings stay small.
 _DATASET_BATCH_ROWS = 2_000
+# A data value row holds a segment of one column's values. Small row groups let
+# a reader fetch the few columns a query uses without decoding the others.
+_ROW_GROUP_ROWS = {"data_values": 16}
 
 
 class LocalArtifactsWriter:
@@ -277,6 +292,7 @@ def _write_snapshot(output_path: Path, batch: GraphWriteBatch) -> None:
             output_path / f"{name}.parquet",
             _dump_models(rows) if model else rows,
             columns=columns,
+            row_group_rows=_ROW_GROUP_ROWS.get(name),
         )
     _write_reports(output_path, batch.run_report, batch.graph_metrics, batch.extraction_trace)
 
@@ -289,7 +305,9 @@ def _write_dataset_snapshot(
     """Materialize a published dataset's tables and reports, one batch at a time."""
 
     for name, columns, model in _TABLES:
-        batches = reader.table_batches(manifest, name, _DATASET_BATCH_ROWS)
+        batches = reader.table_batches(
+            manifest, name, _ROW_GROUP_ROWS.get(name, _DATASET_BATCH_ROWS)
+        )
         _write_parquet_batches(
             output_path / f"{name}.parquet",
             (
@@ -360,12 +378,16 @@ def _write_parquet(
     path: Path,
     rows: list[dict[str, Any]],
     columns: list[str] | None = None,
+    row_group_rows: int | None = None,
 ) -> None:
     normalized_rows = [
         {key: _normalize_parquet_value(value) for key, value in row.items()} for row in rows
     ]
     frame = pd.DataFrame(normalized_rows, columns=columns)
-    frame.to_parquet(path, index=False)
+    if row_group_rows is None:
+        frame.to_parquet(path, index=False)
+    else:
+        frame.to_parquet(path, index=False, row_group_size=row_group_rows)
 
 
 def _write_parquet_batches(

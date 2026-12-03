@@ -508,10 +508,13 @@ first ten rows, at least 20 records and two columns, each column holding one
 kind of value (numbers or text) in 95% of its cells and nine columns in ten
 doing so, few cells past the header's columns, little prose (long cells under
 a tenth of the filled ones), and no chart or picture on the sheet. A sheet
-that passes is kept as a **data table** (`data_tables`, `data_columns`;
-`KG_DATA_TABLE`, `KG_DATA_COLUMN`): each column with its values, as JSON, and
-its role - `identifier`, `weight`, `flag` (a ticked option), `dimension` (a
-category or code), `measure`, or `text`.
+that passes is kept as a **data table** (`data_tables`, `data_columns`,
+`data_values`; `KG_DATA_TABLE`, `KG_DATA_COLUMN`, `KG_DATA_VALUE`): each column
+with its role - `identifier`, `weight`, `flag` (a ticked option), `dimension` (a
+category or code), `measure`, or `text` - and its profile (how many rows
+answered, its range, its commonest values), and apart from it the column's
+values as JSON, in segments of 50,000 rows, so no stored value grows with the
+table and a question reads only the columns it uses.
 
 A codebook anywhere in the workbook explains it: a sheet with a column whose
 values are mostly the table's column names, an optional column of short
@@ -529,8 +532,11 @@ tools (`react/src/server/ask/data-tables.ts`): `findDataColumns` finds the
 columns a question is about, and `queryDataTable` evaluates a structured query -
 a count, share, mean, median, sum, minimum, maximum or distribution, over rows
 that pass filters, per group, weighted by the table's weight column when it has
-one - over the values in memory, the same way in every runtime. Its answer
-states its definition and base (n); nothing a model writes runs as SQL.
+one. The query reads the values of just the columns it uses - from the graph's
+`data_values.parquet`, a row group at a time, or from `KG_DATA_VALUE` - and is
+evaluated over them in memory, the same way in every runtime; a loaded graph
+keeps the columns it read for the next question. Its answer states its
+definition and base (n); nothing a model writes runs as SQL.
 
 A worksheet is read row by row with each cell under its own column, an empty
 cell kept as an empty field. A row copied across the sheet - its cells repeated

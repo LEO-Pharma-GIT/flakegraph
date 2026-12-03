@@ -40,6 +40,7 @@ class PreparedDocumentShard(BaseModel):
     asset_rows: list[dict[str, Any]] = Field(default_factory=list)
     data_table_rows: list[dict[str, Any]] = Field(default_factory=list)
     data_column_rows: list[dict[str, Any]] = Field(default_factory=list)
+    data_value_rows: list[dict[str, Any]] = Field(default_factory=list)
     chunks: list[Chunk] = Field(default_factory=list)
     document_context_entities: list[EntityMention] = Field(default_factory=list)
     ocr_cache_hits: int = Field(default=0, ge=0)

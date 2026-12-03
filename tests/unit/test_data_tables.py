@@ -6,19 +6,28 @@ from __future__ import annotations
 import json
 import random
 from pathlib import Path
+from typing import Any, cast
 from zipfile import ZipFile
+
+import pyarrow.parquet as pq
+import pytest
 
 from kg_processor.adapters.files.local import LocalFileSource
 from kg_processor.adapters.ocr.builtin_text import BuiltinTextOcrProvider
+from kg_processor.adapters.writers.local_artifacts import _write_snapshot
 from kg_processor.adapters.writers.snowflake_direct import (
     _FILE_BATCH_DELETE_ORDER,
     build_snowflake_rows,
 )
-from kg_processor.application.data_tables import SheetGrid, read_data_tables
+from kg_processor.application import document_normalization
+from kg_processor.application.data_tables import SheetGrid, column_profile, read_data_tables
 from kg_processor.application.document_normalization import (
     data_column_rows,
     data_table_rows,
+    data_value_rows,
 )
+from kg_processor.domain.data_tables import DataColumn, DataTable, DataValue
+from kg_processor.domain.documents import InputFile, ParsedDocument
 from kg_processor.domain.graph import GraphWriteBatch
 from kg_processor.ports.ocr import OcrOptions
 
@@ -181,7 +190,7 @@ def test_a_workbook_keeps_its_sheet_names_and_reads_the_codebook(tmp_path: Path)
     assert parsed.pages[1].markdown.startswith("Codebook of the data table")
 
 
-def test_rows_carry_each_column_and_its_values_as_json(tmp_path: Path) -> None:
+def test_rows_carry_each_column_with_its_profile_and_values_apart(tmp_path: Path) -> None:
     path = tmp_path / "visits.csv"
     path.write_text("\n".join(",".join(row) for row in _survey(30)) + "\n")
     file = LocalFileSource(path).list_files()[0]
@@ -189,12 +198,19 @@ def test_rows_carry_each_column_and_its_values_as_json(tmp_path: Path) -> None:
 
     [table_row] = data_table_rows("g1", file, parsed)
     columns = data_column_rows("g1", file, parsed)
+    values = data_value_rows("g1", file, parsed)
 
     assert table_row["document_id"] == file.id
     assert (table_row["row_count"], table_row["column_count"]) == (30, 7)
     assert {row["table_id"] for row in columns} == {table_row["id"]}
     region = next(row for row in columns if row["name"] == "region")
-    assert len(json.loads(region["values_json"])) == 30
+    profile = json.loads(region["profile_json"])
+    assert profile["answered"] == 30 and profile["distinct"] <= 3
+    assert {code for code, _ in profile["top"]} <= set(_REGIONS)
+    # One segment per column for a table this short, holding every row.
+    [region_values] = [row for row in values if row["column_id"] == region["id"]]
+    assert (region_values["row_start"], region_values["row_count"]) == (0, 30)
+    assert len(json.loads(region_values["values_json"])) == 30
     batch = GraphWriteBatch(
         graph_id="g1",
         documents=[],
@@ -209,11 +225,96 @@ def test_rows_carry_each_column_and_its_values_as_json(tmp_path: Path) -> None:
         run_report={},
         data_tables=[table_row],
         data_columns=columns,
+        data_values=values,
     )
     rows = build_snowflake_rows(batch)
     assert rows["KG_DATA_TABLE"][0]["ID"] == table_row["id"]
     assert len(rows["KG_DATA_COLUMN"]) == 7
-    assert ("KG_DATA_COLUMN", "FILE_ID") in _FILE_BATCH_DELETE_ORDER
+    assert len(rows["KG_DATA_VALUE"]) == 7
+    assert ("KG_DATA_VALUE", "FILE_ID") in _FILE_BATCH_DELETE_ORDER
+
+
+def test_a_long_column_is_stored_in_segments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(document_normalization, "DATA_VALUE_SEGMENT_ROWS", 25)
+    file = InputFile(
+        id="f1",
+        path=Path("long.csv"),
+        source_uri="file:///long.csv",
+        checksum="c",
+        mime_type="text/csv",
+        size_bytes=1,
+    )
+    values: list[DataValue] = [float(row) if row % 7 else None for row in range(60)]
+    column = DataColumn(position=0, name="visits", type="number", role="measure", values=values)
+    parsed = ParsedDocument(
+        file_id="f1",
+        checksum="c",
+        source_uri="file:///long.csv",
+        mime_type="text/csv",
+        pages=[],
+        data_tables=[DataTable(name="t", page_number=1, row_count=60, columns=[column])],
+    )
+
+    segments = data_value_rows("g1", file, parsed)
+
+    assert [(row["segment"], row["row_start"], row["row_count"]) for row in segments] == [
+        (0, 0, 25),
+        (1, 25, 25),
+        (2, 50, 10),
+    ]
+    stitched = [value for row in segments for value in json.loads(row["values_json"])]
+    assert stitched == values
+    assert len({row["id"] for row in segments}) == 3
+
+
+def test_a_profile_says_what_a_column_holds() -> None:
+    profile = column_profile([1.0, 0.0, None, 1.0, "n/a", 4.0])
+
+    assert profile == {
+        "answered": 5,
+        "numbers": 4,
+        "distinct": 4,
+        "zeros": True,
+        "min": 0.0,
+        "max": 4.0,
+        "mean": 1.5,
+        "top": [["1", 2], ["0", 1], ["n/a", 1], ["4", 1]],
+    }
+    assert column_profile([None, None])["answered"] == 0
+
+
+def test_local_artifacts_keep_values_in_small_row_groups(tmp_path: Path) -> None:
+    path = tmp_path / "visits.csv"
+    path.write_text("\n".join(",".join(row) for row in _survey(30, extra_columns=40)) + "\n")
+    file = LocalFileSource(path).list_files()[0]
+    parsed = BuiltinTextOcrProvider().parse(file, OcrOptions())
+    values = data_value_rows("g1", file, parsed)
+    output = tmp_path / "graph"
+    output.mkdir()
+
+    _write_snapshot(
+        output,
+        GraphWriteBatch(
+            graph_id="g1",
+            documents=[],
+            pages=[],
+            chunks=[],
+            nodes=[],
+            edges=[],
+            evidence=[],
+            entity_sources=[],
+            communities=[],
+            community_findings=[],
+            run_report={},
+            data_tables=data_table_rows("g1", file, parsed),
+            data_columns=data_column_rows("g1", file, parsed),
+            data_values=values,
+        ),
+    )
+
+    stored = cast(Any, pq).ParquetFile(output / "data_values.parquet")
+    assert stored.metadata.num_rows == len(values) == 47
+    assert stored.metadata.num_row_groups == 3
 
 
 _WORKSHEET = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"

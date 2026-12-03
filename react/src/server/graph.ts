@@ -2,6 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { evidenceDocumentId, evidenceEntityId, evidenceRelationId } from "@/lib/evidence";
+import { parquetDataValues } from "./data-values";
 import { GraphCache } from "./graph-cache";
 import {
   attachDataTableRows,
@@ -180,6 +181,7 @@ async function readLocalGraph(directory: string, options: GraphLoadOptions): Pro
     attachDataTableRows(dataset, {
       tables: await readOptionalTable(directory, "data_tables"),
       columns: await readOptionalTable(directory, "data_columns"),
+      values: parquetDataValues(path.join(directory, "data_values.parquet")),
     });
   }
   return dataset;

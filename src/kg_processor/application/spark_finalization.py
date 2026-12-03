@@ -135,6 +135,7 @@ _TABLE_NAMES = (
     "assets",
     "data_tables",
     "data_columns",
+    "data_values",
     "chunks",
     "nodes",
     "edges",
@@ -193,8 +194,9 @@ _TARGET_OUTPUT_ROWS_PER_FILE = {
     "blocks": 250_000,
     "assets": 100_000,
     "data_tables": 100_000,
-    # A column row carries every value of its column.
-    "data_columns": 2_000,
+    "data_columns": 100_000,
+    # A value row carries up to DATA_VALUE_SEGMENT_ROWS values of one column.
+    "data_values": 200,
     "chunks": 25_000,
     "nodes": 25_000,
     "edges": 100_000,
@@ -235,7 +237,11 @@ _EMPTY_SCHEMAS = {
     "data_columns": (
         "id string, graph_id string, file_id string, table_id string, position int, "
         "name string, label string, question string, group_name string, type string, "
-        "role string, value_labels_json string, values_json string"
+        "role string, value_labels_json string, profile_json string"
+    ),
+    "data_values": (
+        "id string, graph_id string, file_id string, table_id string, column_id string, "
+        "segment int, row_start long, row_count long, values_json string"
     ),
     "chunks": (
         "id string, graph_id string, file_id string, document_id string, page_number int, "
@@ -323,6 +329,7 @@ _PREPARED_STAGE_SCHEMA = (
     f"asset_rows array<struct<{_EMPTY_SCHEMAS['assets']}>>, "
     f"data_table_rows array<struct<{_EMPTY_SCHEMAS['data_tables']}>>, "
     f"data_column_rows array<struct<{_EMPTY_SCHEMAS['data_columns']}>>, "
+    f"data_value_rows array<struct<{_EMPTY_SCHEMAS['data_values']}>>, "
     f"chunks array<struct<{_EMPTY_SCHEMAS['chunks']}>>, "
     f"document_context_entities array<struct<{_EMPTY_SCHEMAS['entities']}>>"
 )
@@ -935,6 +942,9 @@ class SparkGraphFinalizer:
         data_columns = _explode_struct(
             prepared, "data_column_rows", _EMPTY_SCHEMAS["data_columns"]
         ).dropDuplicates(["id"])
+        data_values = _explode_struct(
+            prepared, "data_value_rows", _EMPTY_SCHEMAS["data_values"]
+        ).dropDuplicates(["id"])
 
         chunks = _explode_struct(
             prepared,
@@ -1036,6 +1046,7 @@ class SparkGraphFinalizer:
                 "assets": assets,
                 "data_tables": data_tables,
                 "data_columns": data_columns,
+                "data_values": data_values,
                 "chunks": chunks,
                 "discarded_windows": discarded_windows,
                 "rejected_records": rejected_records,
@@ -1803,6 +1814,7 @@ class SparkGraphFinalizer:
             "assets": assets,
             "data_tables": data_tables,
             "data_columns": data_columns,
+            "data_values": data_values,
             "chunks": chunks,
             "nodes": nodes,
             "edges": edges,

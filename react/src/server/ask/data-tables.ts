@@ -7,18 +7,35 @@
  * rows as text cannot do. Ingestion keeps such a sheet whole: each column with
  * its values and what a codebook says it means (the Python package's
  * `application/data_tables.py`). Here a question finds the columns it is
- * about, and a structured query - a measure, its filters and groups - is
- * evaluated over the values in memory, the same way in every runtime. Nothing
- * a model writes is ever run as SQL.
+ * about from what they mean and their profiles, and a structured query - a
+ * measure, its filters and groups - reads the values of just the columns it
+ * uses from where the runtime stores them and is evaluated over them in
+ * memory, the same way in every runtime. Nothing a model writes is ever run
+ * as SQL.
  */
 
 import { documentNameIndex } from "@/lib/evidence";
 import type { GraphDataset } from "../protocol/schema";
-import { dataTableRows } from "../graph-retrieval";
+import { dataTableRows, type DataValueSource } from "../graph-retrieval";
 import { Bm25Index } from "./bm25";
 
 export type DataValue = number | string | null;
 export type ColumnRole = "identifier" | "weight" | "flag" | "dimension" | "measure" | "text";
+
+/** What a column's values look like, stored with it so it can be described unread. */
+export interface ColumnProfile {
+  /** Rows with a value, and how many of those are numbers. */
+  answered: number;
+  numbers: number;
+  distinct: number;
+  /** Whether a 0 occurs: a ticked option that records 0s marks who was asked. */
+  zeros: boolean;
+  min: number | null;
+  max: number | null;
+  mean: number | null;
+  /** The commonest values as codes, with how many rows have each. */
+  top: [string, number][];
+}
 
 export interface DataColumn {
   id: string;
@@ -32,7 +49,7 @@ export interface DataColumn {
   role: ColumnRole;
   /** What each coded value stands for, keyed by the code as text ("1"). */
   valueLabels: Record<string, string>;
-  values: DataValue[];
+  profile: ColumnProfile;
 }
 
 export interface DataTable {
@@ -54,6 +71,8 @@ export interface DataTables {
   /** One searchable text per column, in `columns` order. */
   columns: DataColumn[];
   index: Bm25Index;
+  /** Where the columns' values are read when a query needs them. */
+  values: DataValues;
 }
 
 const parsed = new WeakMap<GraphDataset, DataTables | null>();
@@ -62,15 +81,18 @@ const parsed = new WeakMap<GraphDataset, DataTables | null>();
 export function graphDataTables(dataset: GraphDataset): DataTables | null {
   if (parsed.has(dataset)) return parsed.get(dataset) ?? null;
   const rows = dataTableRows(dataset);
-  const tables = rows ? dataTablesFromRows(rows.tables, rows.columns, documentNameIndex(dataset.documents)) : null;
+  const tables = rows
+    ? dataTablesFromRows(rows.tables, rows.columns, rows.values, documentNameIndex(dataset.documents))
+    : null;
   parsed.set(dataset, tables);
   return tables;
 }
 
-/** Data tables from their stored rows (`data_tables` and `data_columns`). */
+/** Data tables from their stored rows (`data_tables` and `data_columns`) and where their values are. */
 export function dataTablesFromRows(
   tableRows: readonly Record<string, unknown>[],
   columnRows: readonly Record<string, unknown>[],
+  source: DataValueSource,
   documentNames: ReadonlyMap<string, string> = new Map(),
 ): DataTables | null {
   const byId = new Map<string, DataTable>();
@@ -104,7 +126,7 @@ export function dataTablesFromRows(
       type: (text(row.type) || "empty") as DataColumn["type"],
       role: (text(row.role) || "measure") as ColumnRole,
       valueLabels: jsonObject(row.value_labels_json),
-      values: jsonArray(row.values_json),
+      profile: columnProfile(row.profile_json),
     });
   }
   const tables = [...byId.values()].filter((table) => table.columns.length > 0);
@@ -112,7 +134,70 @@ export function dataTablesFromRows(
   for (const table of tables) table.columns.sort((a, b) => a.position - b.position);
   const columns = tables.flatMap((table) => table.columns);
   const index = new Bm25Index(columns.map(columnSearchText));
-  return { tables, byId: new Map(tables.map((table) => [table.id, table])), columns, index };
+  return {
+    tables,
+    byId: new Map(tables.map((table) => [table.id, table])),
+    columns,
+    index,
+    values: new DataValues(source),
+  };
+}
+
+// The values a loaded graph keeps decoded between questions, at most.
+const CACHED_VALUES = 4_000_000;
+
+/**
+ * A graph's column values, read from their source the first time a query
+ * uses them and kept for the next, the least recently used going first.
+ */
+export class DataValues {
+  private readonly cached = new Map<string, DataValue[]>();
+  private size = 0;
+
+  constructor(private readonly source: DataValueSource) {}
+
+  /** Each column's values, one per row of its table (null for a blank). */
+  async load(columns: readonly DataColumn[], rowCount: number): Promise<Map<string, DataValue[]>> {
+    const loaded = new Map<string, DataValue[]>();
+    const missing: DataColumn[] = [];
+    for (const column of columns) {
+      const values = this.cached.get(column.id);
+      if (values) {
+        // Used again: the most recent now.
+        this.cached.delete(column.id);
+        this.cached.set(column.id, values);
+        loaded.set(column.id, values);
+      } else if (!loaded.has(column.id)) {
+        missing.push(column);
+      }
+    }
+    if (missing.length > 0) {
+      const assembled = new Map(missing.map((column) => [column.id, new Array<DataValue>(rowCount).fill(null)]));
+      for (const segment of await this.source.segments(missing.map((column) => column.id))) {
+        const values = assembled.get(segment.columnId);
+        if (!values) continue;
+        jsonArray(segment.valuesJson).forEach((value, offset) => {
+          const row = segment.rowStart + offset;
+          if (row < values.length) values[row] = value;
+        });
+      }
+      for (const [id, values] of assembled) {
+        loaded.set(id, values);
+        this.remember(id, values);
+      }
+    }
+    return loaded;
+  }
+
+  private remember(id: string, values: DataValue[]): void {
+    this.cached.set(id, values);
+    this.size += values.length;
+    for (const [oldest, dropped] of this.cached) {
+      if (this.size <= CACHED_VALUES || oldest === id) break;
+      this.cached.delete(oldest);
+      this.size -= dropped.length;
+    }
+  }
 }
 
 function columnSearchText(column: DataColumn): string {
@@ -150,7 +235,7 @@ export function findDataColumns(data: DataTables, search: ColumnSearch): { text:
   }
   const tables = [...new Set(columns.map((column) => column.tableId))].map((id) => data.byId.get(id)!);
   const sections = tables.map((table) => {
-    const lines = columns.filter((column) => column.tableId === table.id).map((column) => `- ${describeColumn(column)}`);
+    const lines = columns.filter((column) => column.tableId === table.id).map((column) => `- ${describeColumn(column, table.rowCount)}`);
     return [tableHeading(table), ...lines].join("\n");
   });
   return { text: sections.join("\n\n"), tables };
@@ -186,26 +271,25 @@ function tableHeading(table: DataTable): string {
   );
 }
 
-function describeColumn(column: DataColumn): string {
+function describeColumn(column: DataColumn, rowCount: number): string {
   const parts = [`${column.name} [${column.role}]`];
   if (column.label) parts.push(column.label);
   if (column.question && column.question !== column.label) parts.push(`question: ${clip(column.question, 220)}`);
-  const present = column.values.filter((value) => value !== null);
-  parts.push(`answered by ${present.length} of ${column.values.length} rows`);
+  const { profile } = column;
+  parts.push(`answered by ${profile.answered} of ${rowCount} rows`);
   const labels = Object.entries(column.valueLabels);
   if (labels.length > 0) {
     parts.push(`codes: ${labels.slice(0, 12).map(([code, label]) => `${code} = ${clip(label, 60)}`).join("; ")}${labels.length > 12 ? "; ..." : ""}`);
-  } else if (column.type === "number" && present.length > 0) {
-    const numbers = present as number[];
-    const distinct = new Set(numbers);
-    if (distinct.size <= 12) {
-      parts.push(`values: ${[...distinct].sort((a, b) => a - b).map(code).join(", ")}`);
+  } else if (column.type === "number" && profile.numbers > 0) {
+    if (profile.distinct <= profile.top.length) {
+      const codes = profile.top.map(([value]) => value).sort((a, b) => Number(a) - Number(b));
+      parts.push(`values: ${codes.join(", ")}`);
     } else {
-      parts.push(`min ${round(Math.min(...numbers))}, max ${round(Math.max(...numbers))}, mean ${round(mean(numbers))}`);
+      parts.push(`min ${round(profile.min ?? 0)}, max ${round(profile.max ?? 0)}, mean ${round(profile.mean ?? 0)}`);
     }
-  } else if (column.type === "text" && present.length > 0) {
-    const top = topValues(present.map(String), 8);
-    parts.push(`values: ${top.map(([value, count]) => `${clip(value, 40)} (${count})`).join("; ")}`);
+  } else if (column.type === "text" && profile.answered > 0) {
+    const top = profile.top.slice(0, 8).map(([value, count]) => `${clip(value, 40)} (${count})`);
+    parts.push(`values: ${top.join("; ")}${profile.distinct > top.length ? `; ... ${profile.distinct} different` : ""}`);
   }
   return parts.join(" | ");
 }
@@ -283,8 +367,12 @@ export class DataQueryError extends Error {}
 const MAX_RESULT_ROWS = 120;
 const MAX_GROUP_BY = 2;
 
-/** Evaluate a structured query over a data table's values. */
-export function queryDataTable(data: DataTables, query: DataQuery, documentIds?: readonly string[]): DataQueryResult {
+/** Evaluate a structured query over the values of the data table columns it uses. */
+export async function queryDataTable(
+  data: DataTables,
+  query: DataQuery,
+  documentIds?: readonly string[],
+): Promise<DataQueryResult> {
   const allowed = allowedTables(data, documentIds);
   const table = data.tables.find(
     (candidate) => allowed.has(candidate.id) && (candidate.id === query.table || sameText(candidate.name, query.table)),
@@ -301,21 +389,28 @@ export function queryDataTable(data: DataTables, query: DataQuery, documentIds?:
   const groups = (query.groupBy ?? []).slice(0, MAX_GROUP_BY).map(column);
   const weight = query.weighted === false ? undefined : table.columns.find((candidate) => candidate.role === "weight");
   const filters = (query.filters ?? []).map((filter) => ({ filter, column: column(filter.column) }));
+  if (query.measure === "share" && !query.values?.length) {
+    const unflagged = measured.find((target) => target.role !== "flag");
+    if (unflagged) throw new DataQueryError(`A share of ${unflagged.name} needs the values that count (codes or labels).`);
+  }
+  const used = [...measured, ...groups, ...filters.map(({ column: target }) => target), ...(weight ? [weight] : [])];
+  const loaded = await data.values.load(used, table.rowCount);
+  const valuesOf = (target: DataColumn) => loaded.get(target.id)!;
   const rowWeight = (row: number) => {
     if (!weight) return 1;
-    const value = weight.values[row];
+    const value = valuesOf(weight)[row];
     return typeof value === "number" && Number.isFinite(value) ? value : 0;
   };
   // The rows every filter keeps.
   const kept: number[] = [];
   for (let row = 0; row < table.rowCount; row += 1) {
-    if (filters.every(({ filter, column: target }) => passes(filter, target, target.values[row] ?? null))) kept.push(row);
+    if (filters.every(({ filter, column: target }) => passes(filter, target, valuesOf(target)[row] ?? null))) kept.push(row);
   }
   // Rows by group, a row without a value for a group column in none.
   const grouped = new Map<string, { group: Record<string, string>; rows: number[] }>();
   let ungrouped = 0;
   for (const row of kept) {
-    const values = groups.map((target) => target.values[row] ?? null);
+    const values = groups.map((target) => valuesOf(target)[row] ?? null);
     if (values.some((value) => value === null)) {
       ungrouped += 1;
       continue;
@@ -336,13 +431,13 @@ export function queryDataTable(data: DataTables, query: DataQuery, documentIds?:
         results.push({ group, result: sum(rows.map(rowWeight)), n: rows.length, ...(weight ? { weightedN: sum(rows.map(rowWeight)) } : {}) });
       }
       for (const target of measured) {
-        const answered = rows.filter((row) => target.values[row] !== null);
+        const answered = rows.filter((row) => valuesOf(target)[row] !== null);
         results.push({ group, column: target.name, result: sum(answered.map(rowWeight)), n: answered.length, ...(weight ? { weightedN: sum(answered.map(rowWeight)) } : {}) });
       }
       continue;
     }
     for (const target of measured) {
-      results.push(...measure(query, target, rows, group, rowWeight, weight !== undefined, notes));
+      results.push(...measure(query, target, valuesOf(target), rows, group, rowWeight, weight !== undefined, notes));
     }
   }
   results.sort((a, b) => groupOrder(a.group).localeCompare(groupOrder(b.group)) || 0);
@@ -356,18 +451,19 @@ export function queryDataTable(data: DataTables, query: DataQuery, documentIds?:
 function measure(
   query: DataQuery,
   target: DataColumn,
+  values: readonly DataValue[],
   rows: number[],
   group: Record<string, string>,
   rowWeight: (row: number) => number,
   weighted: boolean,
   notes: string[],
 ): DataResultRow[] {
-  const answered = rows.filter((row) => target.values[row] !== null);
+  const answered = rows.filter((row) => values[row] !== null);
   const withWeights = (subset: number[]) => (weighted ? { weightedN: round(sum(subset.map(rowWeight))) } : {});
   if (query.measure === "distribution") {
     const totals = new Map<string, { value: DataValue; weight: number; count: number }>();
     for (const row of answered) {
-      const value = target.values[row]!;
+      const value = values[row]!;
       const key = code(value);
       const entry = totals.get(key) ?? { value, weight: 0, count: 0 };
       entry.weight += rowWeight(row);
@@ -395,12 +491,9 @@ function measure(
       notes.push(`${target.name}: ${rows.length - answered.length} of ${rows.length} rows have no value (not asked or skipped) and are outside the base.`);
     }
     const wanted = query.values?.length ? query.values.map((value) => wantedCode(target, value)) : null;
-    if (!wanted && target.role !== "flag") {
-      throw new DataQueryError(`A share of ${target.name} needs the values that count (codes or labels).`);
-    }
     const hit = (value: DataValue) =>
       value !== null && (wanted ? wanted.includes(code(value)) : value !== 0 && value !== "0");
-    const yes = over.filter((row) => hit(target.values[row] ?? null));
+    const yes = over.filter((row) => hit(values[row] ?? null));
     const denominator = sum(over.map(rowWeight));
     if (base === "all" && target.role !== "flag" && answered.length < rows.length) {
       notes.push(`${target.name}: rows that did not answer count in the base.`);
@@ -418,19 +511,19 @@ function measure(
       },
     ];
   }
-  const numbers = answered.filter((row) => typeof target.values[row] === "number");
+  const numbers = answered.filter((row) => typeof values[row] === "number");
   if (numbers.length < answered.length) notes.push(`${target.name}: ${answered.length - numbers.length} values that are not numbers are left out.`);
-  const values = numbers.map((row) => target.values[row] as number);
+  const measured = numbers.map((row) => values[row] as number);
   const weights = numbers.map(rowWeight);
   let result: number | null = null;
-  if (values.length > 0) {
-    if (query.measure === "mean") result = sum(values.map((value, index) => value * weights[index]!)) / Math.max(sum(weights), Number.EPSILON);
-    if (query.measure === "sum") result = sum(values.map((value, index) => value * weights[index]!));
-    if (query.measure === "min") result = Math.min(...values);
-    if (query.measure === "max") result = Math.max(...values);
-    if (query.measure === "median") result = weightedMedian(values, weights);
+  if (measured.length > 0) {
+    if (query.measure === "mean") result = sum(measured.map((value, index) => value * weights[index]!)) / Math.max(sum(weights), Number.EPSILON);
+    if (query.measure === "sum") result = sum(measured.map((value, index) => value * weights[index]!));
+    if (query.measure === "min") result = measured.reduce((low, value) => Math.min(low, value), Infinity);
+    if (query.measure === "max") result = measured.reduce((high, value) => Math.max(high, value), -Infinity);
+    if (query.measure === "median") result = weightedMedian(measured, weights);
   }
-  return [{ group, column: target.name, result, n: values.length, ...withWeights(numbers) }];
+  return [{ group, column: target.name, result, n: measured.length, ...withWeights(numbers) }];
 }
 
 /**
@@ -440,7 +533,7 @@ function measure(
  * were not asked, and like any other answer it is a share of those who answered.
  */
 function defaultBase(column: DataColumn): "all" | "answered" {
-  return column.role === "flag" && !column.values.some((value) => value === 0) ? "all" : "answered";
+  return column.role === "flag" && !column.profile.zeros ? "all" : "answered";
 }
 
 function passes(filter: DataFilter, column: DataColumn, value: DataValue): boolean {
@@ -574,20 +667,10 @@ function groupOrder(group: Record<string, string>): string {
   return Object.values(group).join("\u0000");
 }
 
-function topValues(values: string[], limit: number): [string, number][] {
-  const counts = new Map<string, number>();
-  for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
-  return [...counts].sort((a, b) => b[1] - a[1]).slice(0, limit);
-}
-
 function sum(values: number[]): number {
   let total = 0;
   for (const value of values) total += value;
   return total;
-}
-
-function mean(values: number[]): number {
-  return values.length ? sum(values) / values.length : 0;
 }
 
 function round(value: number): number {
@@ -617,6 +700,28 @@ function jsonObject(value: unknown): Record<string, string> {
   return parsed && typeof parsed === "object" && !Array.isArray(parsed)
     ? Object.fromEntries(Object.entries(parsed as Record<string, unknown>).map(([key, item]) => [key, String(item)]))
     : {};
+}
+
+function columnProfile(value: unknown): ColumnProfile {
+  const parsed = parseJson(value);
+  const profile = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  const count = (key: string) => (typeof profile[key] === "number" ? (profile[key] as number) : 0);
+  const number = (key: string) => (typeof profile[key] === "number" ? (profile[key] as number) : null);
+  const top = Array.isArray(profile.top)
+    ? profile.top
+        .filter((item): item is unknown[] => Array.isArray(item) && item.length === 2)
+        .map((item) => [String(item[0]), Number(item[1]) || 0] as [string, number])
+    : [];
+  return {
+    answered: count("answered"),
+    numbers: count("numbers"),
+    distinct: count("distinct"),
+    zeros: profile.zeros === true,
+    min: number("min"),
+    max: number("max"),
+    mean: number("mean"),
+    top,
+  };
 }
 
 function jsonArray(value: unknown): DataValue[] {

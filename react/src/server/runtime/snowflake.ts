@@ -54,7 +54,13 @@ import { ControlPlaneError, forbidden, fromCause, invalid, notFound, notSupporte
 import type { GraphAccessPlane, GraphLoadOptions, ModelChoices, SnowflakePublishing, StageChoice, StageFolder } from "../protocol/runtime";
 import { cortexModelChoices, documentStageChoices, readableStageFolders } from "../snowflake/choices";
 import { cortexSearch } from "../snowflake/cortex-search";
-import { attachDataTableRows, attachExternalSearch, type DataTableRows } from "../graph-retrieval";
+import {
+  attachDataTableRows,
+  attachExternalSearch,
+  type DataTableRows,
+  type DataValueSegment,
+  type DataValueSource,
+} from "../graph-retrieval";
 import { embeddingDimension } from "../providers";
 import {
   listLocalObjects,
@@ -84,6 +90,7 @@ import {
   REVIEW_TABLE_LIMITS,
   DATA_COLUMN_QUERY,
   DATA_TABLE_QUERY,
+  dataValueQuery,
   RETRIEVAL_CHUNK_QUERY,
   RETRIEVAL_NODE_QUERY,
   RUN_REPORT_QUERY,
@@ -212,6 +219,9 @@ const discoveryCaches = new WeakMap<SnowflakeSql, Map<string, Cached>>();
  * note of who created it, until its run puts it in a stage; and the people the
  * console has seen, offered when sharing. A restart loses both together.
  */
+/** Column ids bound in one query for a data table's values. */
+const DATA_VALUE_COLUMNS_PER_QUERY = 200;
+
 export class SnowflakeRuntime implements GraphAccessPlane {
   readonly runtime = "snowflake" as const;
   // Questions are offered once a Cortex model is named for them (see docs/ask-on-snowflake.md).
@@ -555,11 +565,12 @@ export class SnowflakeRuntime implements GraphAccessPlane {
           `This graph still has ${active.length === 1 ? "a run" : `${active.length} runs`} under way; cancel ${active.length === 1 ? "it" : "them"} before deleting the graph. Active runs: ${active.map((run) => text(run.id)).join(", ")}.`,
         );
       }
-      const removed = await this.graphRowCounts(target);
+      const tables = await this.graphTables();
+      const removed = await this.graphRowCounts(target, tables);
       // Before the rows go: the uploads and job service of each run are addressed
       // from what those rows record, and nothing else remembers them.
       await this.releaseGraphStorage(runs);
-      for (const table of GRAPH_DATA_TABLES) {
+      for (const table of tables) {
         await this.sql.query(`DELETE FROM ${table} WHERE GRAPH_ID = ?`, [target]);
       }
       const runIds = runs.map((run) => text(run.id));
@@ -1892,16 +1903,38 @@ export class SnowflakeRuntime implements GraphAccessPlane {
    * tables existed has neither table, and its graphs have none to read.
    */
   private async dataTableRows(graphId: string): Promise<DataTableRows> {
+    const values = this.dataValues(graphId);
     try {
       const tables = await this.sql.query(DATA_TABLE_QUERY, [graphId]);
-      if (tables.length === 0) return { tables: [], columns: [] };
-      return { tables, columns: await this.sql.query(DATA_COLUMN_QUERY, [graphId]) };
+      if (tables.length === 0) return { tables: [], columns: [], values };
+      return { tables, columns: await this.sql.query(DATA_COLUMN_QUERY, [graphId]), values };
     } catch (error) {
       if (error instanceof Error && /does not exist|not authorized/i.test(error.message)) {
-        return { tables: [], columns: [] };
+        return { tables: [], columns: [], values };
       }
       throw error;
     }
+  }
+
+  /** A graph's stored data values, read a few columns at a time as questions need them. */
+  private dataValues(graphId: string): DataValueSource {
+    return {
+      segments: async (columnIds) => {
+        const segments: DataValueSegment[] = [];
+        const unique = [...new Set(columnIds)];
+        for (let start = 0; start < unique.length; start += DATA_VALUE_COLUMNS_PER_QUERY) {
+          const batch = unique.slice(start, start + DATA_VALUE_COLUMNS_PER_QUERY);
+          for (const row of await this.sql.query(dataValueQuery(batch.length), [graphId, ...batch])) {
+            segments.push({
+              columnId: text(row.column_id),
+              rowStart: Number(row.row_start ?? 0),
+              valuesJson: text(row.values_json) || "[]",
+            });
+          }
+        }
+        return segments;
+      },
+    };
   }
 
   /** Put what each relation's observations state on the edge a review reads it from, as a stored graph's are. */
@@ -1933,11 +1966,22 @@ export class SnowflakeRuntime implements GraphAccessPlane {
     }
   }
 
+  /**
+   * The tables that hold a graph's rows in this schema. One a newer release
+   * adds is created by the first run that writes it, so a schema can lack it
+   * until then, and so can no graph's rows.
+   */
+  private async graphTables(): Promise<string[]> {
+    const present = new Set((await this.sql.query("SHOW TABLES")).map((row) => text(row.name).toUpperCase()));
+    return GRAPH_DATA_TABLES.filter((table) => present.has(table));
+  }
+
   /** How many rows each table holds for one graph, so a deletion can say what went. */
-  private async graphRowCounts(graphId: string): Promise<Record<string, number>> {
+  private async graphRowCounts(graphId: string, tables: readonly string[]): Promise<Record<string, number>> {
+    if (tables.length === 0) return {};
     const rows = await this.sql.query(
-      graphCountQuery(GRAPH_DATA_TABLES),
-      GRAPH_DATA_TABLES.map(() => graphId),
+      graphCountQuery(tables),
+      tables.map(() => graphId),
     );
     const counts: Record<string, number> = {};
     for (const row of rows) {

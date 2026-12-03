@@ -746,7 +746,7 @@ Name the table and columns exactly as findDataColumns returned them; give values
           return structuredObservation("GRAPH_DOCUMENT_SCOPE_MISMATCH", scoped.mismatch);
         }
         try {
-          const result = queryDataTable(data, query, scoped.documentIds);
+          const result = await queryDataTable(data, query, scoped.documentIds);
           const text = renderDataResult(result);
           return {
             text,

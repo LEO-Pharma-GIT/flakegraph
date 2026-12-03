@@ -77,14 +77,31 @@ export function externalSearch(dataset: GraphDataset): ExternalSearch | undefine
 }
 
 /**
+ * A stored segment of one data column's values: the column, the row it starts
+ * at, and its values as a JSON array (`null` for a blank).
+ */
+export interface DataValueSegment {
+  columnId: string;
+  rowStart: number;
+  valuesJson: string;
+}
+
+/** Where a runtime reads the stored values of a graph's data columns. */
+export interface DataValueSource {
+  /** Every stored segment of the named columns, in any order. */
+  segments(columnIds: readonly string[]): Promise<DataValueSegment[]>;
+}
+
+/**
  * The rows of a graph's data tables and their columns (`data_tables` and
- * `data_columns`), as a runtime read them, for questions answered by
- * aggregating them (ask/data-tables.ts). Kept beside the dataset for the same
- * reason as a retrieval source: a column row carries every value of its column.
+ * `data_columns`), as a runtime read them, and where their values are read
+ * from, for questions answered by aggregating them (ask/data-tables.ts). The
+ * values stay where they are stored until a question needs their columns.
  */
 export interface DataTableRows {
   tables: readonly Record<string, unknown>[];
   columns: readonly Record<string, unknown>[];
+  values: DataValueSource;
 }
 
 const dataTables = new WeakMap<GraphDataset, DataTableRows>();

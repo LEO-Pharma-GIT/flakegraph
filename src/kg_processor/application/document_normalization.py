@@ -15,6 +15,7 @@ from kg_processor.application.content_kinds import (
     content_kind,
     location_text,
 )
+from kg_processor.application.data_tables import DATA_VALUE_SEGMENT_ROWS, column_profile
 from kg_processor.domain.documents import InputFile, ParsedAsset, ParsedDocument, ParsedPage
 from kg_processor.domain.ids import stable_id
 
@@ -30,6 +31,7 @@ class DocumentArtifacts:
     trace_event: dict[str, Any]
     data_tables: list[dict[str, Any]] = field(default_factory=list)
     data_columns: list[dict[str, Any]] = field(default_factory=list)
+    data_values: list[dict[str, Any]] = field(default_factory=list)
 
 
 def build_document_artifacts(
@@ -50,6 +52,7 @@ def build_document_artifacts(
         trace_event=ocr_trace_event(file, parsed, ocr_cache_id, cache_hit),
         data_tables=data_table_rows(graph_id, file, parsed),
         data_columns=data_column_rows(graph_id, file, parsed),
+        data_values=data_value_rows(graph_id, file, parsed),
     )
 
 
@@ -247,10 +250,13 @@ def data_table_rows(graph_id: str, file: InputFile, parsed: ParsedDocument) -> l
 def data_column_rows(
     graph_id: str, file: InputFile, parsed: ParsedDocument
 ) -> list[dict[str, Any]]:
-    """One row for each column of the file's data tables, its values as JSON.
+    """One row for each column of the file's data tables: what it means and holds.
 
-    Values and codes travel as JSON text, so a column of numbers, text and
-    blanks keeps its exact values through Parquet and Snowflake alike.
+    A column's values are stored apart, in ``data_value_rows``; its row keeps
+    their profile - how many rows answered, the range, the commonest values -
+    so a question can be matched to columns without reading any values.
+    Codes and the profile travel as JSON text, exact through Parquet and
+    Snowflake alike.
     """
 
     rows: list[dict[str, Any]] = []
@@ -259,7 +265,7 @@ def data_column_rows(
         for column in table.columns:
             rows.append(
                 {
-                    "id": stable_id("data_column", table_id, column.position),
+                    "id": data_column_id(table_id, column.position),
                     "graph_id": graph_id,
                     "file_id": file.id,
                     "table_id": table_id,
@@ -271,10 +277,49 @@ def data_column_rows(
                     "type": column.type,
                     "role": column.role,
                     "value_labels_json": json.dumps(column.value_labels, ensure_ascii=False),
-                    "values_json": json.dumps(column.values, ensure_ascii=False),
+                    "profile_json": json.dumps(column_profile(column.values), ensure_ascii=False),
                 }
             )
     return rows
+
+
+def data_value_rows(graph_id: str, file: InputFile, parsed: ParsedDocument) -> list[dict[str, Any]]:
+    """A column's values in segments of ``DATA_VALUE_SEGMENT_ROWS`` rows, as JSON.
+
+    Segments bound every stored value however long the table is, and let a
+    query read only the columns it uses. A segment lists one value per row,
+    ``null`` for a blank, from ``row_start``.
+    """
+
+    rows: list[dict[str, Any]] = []
+    for table in parsed.data_tables:
+        table_id = data_table_id(graph_id, file.id, table.page_number)
+        for column in table.columns:
+            column_id = data_column_id(table_id, column.position)
+            for segment, start in enumerate(
+                range(0, max(len(column.values), 1), DATA_VALUE_SEGMENT_ROWS)
+            ):
+                values = column.values[start : start + DATA_VALUE_SEGMENT_ROWS]
+                rows.append(
+                    {
+                        "id": stable_id("data_values", column_id, segment),
+                        "graph_id": graph_id,
+                        "file_id": file.id,
+                        "table_id": table_id,
+                        "column_id": column_id,
+                        "segment": segment,
+                        "row_start": start,
+                        "row_count": len(values),
+                        "values_json": json.dumps(values, ensure_ascii=False),
+                    }
+                )
+    return rows
+
+
+def data_column_id(table_id: str, position: int) -> str:
+    """A data column's id: one per column position of one data table."""
+
+    return stable_id("data_column", table_id, position)
 
 
 def data_table_id(graph_id: str, file_id: str, page_number: int) -> str:

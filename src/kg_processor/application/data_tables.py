@@ -167,6 +167,38 @@ def read_data_tables(sheets: Sequence[SheetGrid], file_name: str) -> DataTableRe
     return DataTableRead(tables=tables, pages=pages)
 
 
+# A column's values are stored in segments of this many rows, bounding every
+# stored value however long a table is.
+DATA_VALUE_SEGMENT_ROWS = 50_000
+# A column's profile lists at most this many of its commonest values.
+_PROFILE_TOP_VALUES = 12
+
+
+def column_profile(values: Sequence[DataValue]) -> dict[str, object]:
+    """What a column's values look like, for matching a question to it unread.
+
+    ``answered`` counts rows with a value and ``numbers`` those that are
+    numbers; ``distinct`` counts different values; ``zeros`` says whether a 0
+    occurs (a ticked option that records 0 marks who was asked). ``min``,
+    ``max`` and ``mean`` are over the numbers; ``top`` lists the commonest
+    values as codes with their counts, commonest first.
+    """
+
+    present = [value for value in values if value is not None]
+    numbers = [value for value in present if isinstance(value, float)]
+    counts = Counter(_code(value) for value in present)
+    return {
+        "answered": len(present),
+        "numbers": len(numbers),
+        "distinct": len(counts),
+        "zeros": any(value == 0 for value in numbers),
+        "min": min(numbers) if numbers else None,
+        "max": max(numbers) if numbers else None,
+        "mean": math.fsum(numbers) / len(numbers) if numbers else None,
+        "top": [[value, count] for value, count in counts.most_common(_PROFILE_TOP_VALUES)],
+    }
+
+
 def describe_data_table(table: DataTable, file_name: str) -> str:
     """The text a described table's page reads as: its size, columns and codes."""
 

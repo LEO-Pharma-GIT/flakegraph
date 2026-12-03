@@ -46,6 +46,7 @@ _ARTIFACT_TABLES: dict[str, str] = {
     "assets": "KG_ASSET",
     "data_tables": "KG_DATA_TABLE",
     "data_columns": "KG_DATA_COLUMN",
+    "data_values": "KG_DATA_VALUE",
     "chunks": "KG_CHUNK",
     "nodes": "KG_NODE",
     "edges": "KG_EDGE",

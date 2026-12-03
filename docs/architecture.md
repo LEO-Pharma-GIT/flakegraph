@@ -353,8 +353,9 @@ errors and diagnostics.
 Local output and distributed exports share a table-oriented graph contract:
 documents, chunks, nodes, edges, evidence, entity sources, communities,
 community findings, discarded windows, traces, quality results, metrics, and a
-run report, and the data files' tables (`data_tables`, `data_columns`: each
-column of a sheet of records with its values and codes). A document row says
+run report, and the data files' tables (`data_tables`, `data_columns`,
+`data_values`: each column of a sheet of records with its codes and profile,
+and its values in segments). A document row says
 what the file is (`kind`: document, dataset, or
 image), where it sits (`folder`, relative to the source root), a dataset's
 `summary`, its `related_file_ids`, and its `provenance` - `extracted`, or for a

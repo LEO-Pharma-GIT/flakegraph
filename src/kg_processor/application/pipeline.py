@@ -360,6 +360,7 @@ class KgProcessorPipeline:
         asset_rows = prepared.asset_rows
         data_table_rows = prepared.data_table_rows
         data_column_rows = prepared.data_column_rows
+        data_value_rows = prepared.data_value_rows
         ocr_cache_hits = prepared.ocr_cache_hits
         trace.extend(prepared.trace)
         trace.append(
@@ -422,6 +423,7 @@ class KgProcessorPipeline:
             asset_rows=asset_rows,
             data_table_rows=data_table_rows,
             data_column_rows=data_column_rows,
+            data_value_rows=data_value_rows,
             ocr_cache_hits=ocr_cache_hits,
             extraction_cache_hit=extraction_cache_hit,
             write=True,
@@ -480,6 +482,7 @@ class KgProcessorPipeline:
             asset_rows=prepared.asset_rows,
             data_table_rows=prepared.data_table_rows,
             data_column_rows=prepared.data_column_rows,
+            data_value_rows=prepared.data_value_rows,
             chunks=prepared.chunks,
             ocr_cache_hits=prepared.ocr_cache_hits,
             trace=trace,
@@ -716,6 +719,7 @@ class KgProcessorPipeline:
             asset_rows=[row for shard in prepared for row in shard.asset_rows],
             data_table_rows=[row for shard in prepared for row in shard.data_table_rows],
             data_column_rows=[row for shard in prepared for row in shard.data_column_rows],
+            data_value_rows=[row for shard in prepared for row in shard.data_value_rows],
             ocr_cache_hits=sum(shard.ocr_cache_hits for shard in prepared),
             extraction_cache_hit=False,
             write=write,
@@ -739,6 +743,7 @@ class KgProcessorPipeline:
         write: bool,
         data_table_rows: list[dict[str, Any]] | None = None,
         data_column_rows: list[dict[str, Any]] | None = None,
+        data_value_rows: list[dict[str, Any]] | None = None,
     ) -> GraphWriteBatch:
         """Turn a resolved extraction into a published graph, the same way for every entry.
 
@@ -782,6 +787,7 @@ class KgProcessorPipeline:
             asset_rows=asset_rows,
             data_table_rows=data_table_rows,
             data_column_rows=data_column_rows,
+            data_value_rows=data_value_rows,
             chunks=chunks,
             extraction=extraction,
             entities=filtered.entities,
@@ -1017,6 +1023,7 @@ class KgProcessorPipeline:
         asset_rows: list[dict[str, Any]] = []
         data_table_rows: list[dict[str, Any]] = []
         data_column_rows: list[dict[str, Any]] = []
+        data_value_rows: list[dict[str, Any]] = []
         trace: list[dict[str, Any]] = []
         ocr_cache_hits = 0
 
@@ -1102,6 +1109,7 @@ class KgProcessorPipeline:
             asset_rows.extend(artifacts.assets)
             data_table_rows.extend(artifacts.data_tables)
             data_column_rows.extend(artifacts.data_columns)
+            data_value_rows.extend(artifacts.data_values)
             chunks.extend(
                 chunk_document(
                     parsed,
@@ -1136,6 +1144,7 @@ class KgProcessorPipeline:
             asset_rows=asset_rows,
             data_table_rows=data_table_rows,
             data_column_rows=data_column_rows,
+            data_value_rows=data_value_rows,
             ocr_cache_hits=ocr_cache_hits,
             trace=trace,
         )
@@ -1441,6 +1450,7 @@ class KgProcessorPipeline:
         extraction_cache_hit: bool,
         data_table_rows: list[dict[str, Any]] | None = None,
         data_column_rows: list[dict[str, Any]] | None = None,
+        data_value_rows: list[dict[str, Any]] | None = None,
     ) -> tuple[GraphWriteBatch, GraphQualityResult]:
         """Evaluate final quality and assemble all persistence and report artifacts.
 
@@ -1576,6 +1586,7 @@ class KgProcessorPipeline:
                 assets=asset_rows,
                 data_tables=data_table_rows or [],
                 data_columns=data_column_rows or [],
+                data_values=data_value_rows or [],
                 chunks=chunks,
                 nodes=assembly.nodes,
                 edges=assembly.edges,
@@ -2223,6 +2234,7 @@ class _PreparedFiles:
     asset_rows: list[dict[str, Any]]
     data_table_rows: list[dict[str, Any]]
     data_column_rows: list[dict[str, Any]]
+    data_value_rows: list[dict[str, Any]]
     ocr_cache_hits: int
     trace: list[dict[str, Any]]
 
