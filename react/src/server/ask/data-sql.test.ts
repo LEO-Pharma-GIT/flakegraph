@@ -57,7 +57,9 @@ const outcome = (promise: Promise<{ text: string }>) =>
     (error: unknown) => (error instanceof DataQueryError ? `refused: ${error.message}` : `other: ${String(error)}`),
   );
 
-describe("data SQL", () => {
+// Each case starts a DuckDB sandbox process, which under a full parallel run
+// can take longer than the default five seconds to come up.
+describe("data SQL", { timeout: 30_000 }, () => {
   it("names tables as plain identifiers", () => {
     expect([...sqlTableNames(data().tables).values()]).toEqual(["visits_2024", "regions"]);
   });
