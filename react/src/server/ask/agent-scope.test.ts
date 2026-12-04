@@ -126,6 +126,20 @@ describe("a question that spans documents", () => {
     expect(read).toContain("Read 1 document");
   });
 
+  it("reads the documents a model names in a list it sent as JSON text", async () => {
+    calls.length = 0;
+    classification = JSON.stringify({ scope: "collection", assumptions: [], counts: false });
+    forcedInput = { question: "What did study A find?", documentIds: '["doc_a"]' };
+    const result = await createAskAgent({ dataset }).stream({ prompt: "Which studies surveyed growers?" });
+    const errors = [];
+    for await (const part of result.fullStream) if (part.type === "error" || part.type === "tool-error") errors.push(part);
+    const steps = await result.steps;
+    forcedInput = { question: "q" };
+
+    expect(errors).toEqual([]);
+    expect(JSON.stringify(steps[0]?.toolResults)).toContain("Read 1 document");
+  });
+
   it("starts a question about one document from its passages, not its card", async () => {
     calls.length = 0;
     classification = JSON.stringify({ scope: "one_document", assumptions: [], counts: false });

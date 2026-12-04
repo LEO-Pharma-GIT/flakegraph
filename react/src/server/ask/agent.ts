@@ -7,6 +7,7 @@ import { AskModelMissingError } from "./errors";
 import { budgetedTools, EvidenceBudget } from "./evidence-budget";
 import { answerModel, refusesForcedTool, resolveAskModel } from "./model";
 import { classifyQuestion, scopeNote, spansDocuments } from "./question-scope";
+import { repairToolInput } from "./repair-tool-input";
 import { scopedDocumentIds } from "./scope";
 import { createAskTools, type AskQuestionContext, type AskToolSession } from "./tools";
 
@@ -87,6 +88,7 @@ Rules:
 - A relation marked claimed is one its source claims or proposes, not an established finding; say so when your answer uses it.
 - ${preferred}`,
     tools,
+    repairToolCall: repairToolInput,
     maxOutputTokens: ASK_ANSWER_MAX_OUTPUT_TOKENS,
     stopWhen: isStepCount(AGENT_MAX_STEPS),
     // A question that runs out of steps, evidence or time still gets an answer
