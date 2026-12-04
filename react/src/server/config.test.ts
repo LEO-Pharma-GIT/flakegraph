@@ -308,3 +308,51 @@ describe("hosted OCR configuration", () => {
     } finally { delete process.env.KG_SYNTHETIC_OCR_KEY; }
   });
 });
+
+describe("reading documents inside Snowflake", () => {
+  const cortex = (model: string) => ({ provider: "snowflake_cortex", model, endpoint: null, apiKeyEnvironmentVariable: null, dimension: null, options: {} });
+  const snowflakeRequest = (overrides: Partial<IngestionRequest> = {}) =>
+    request({
+      runtime: "snowflake",
+      llm: cortex("claude-sonnet-5-5"),
+      embedding: { ...cortex("snowflake-arctic-embed-l-v2.0"), dimension: 1024 },
+      ...overrides,
+    });
+
+  it("reads each document in the worker, hands scans to Parse Document, and lets Claude read the pictures", async () => {
+    const config = await buildRunConfig(snowflakeRequest());
+
+    expect(config.ocr).toMatchObject({
+      provider: "fallback",
+      fallback_primary_provider: "builtin_text",
+      fallback_secondary_provider: "snowflake_cortex",
+      snowflake_parse_mode: "LAYOUT",
+      read_figures: true,
+    });
+  });
+
+  it("extracts as a fleet's profile does", async () => {
+    const config = await buildRunConfig(snowflakeRequest());
+
+    expect(config.graph).toMatchObject({
+      relation_relabel: true,
+      relation_type_resolution: true,
+      llm_grounding_fallback: true,
+      entity_grounding_fallback: true,
+      community_algorithm: "leiden",
+    });
+  });
+
+  it("reads no pictures with a model that takes no images", async () => {
+    const config = await buildRunConfig(snowflakeRequest({ llm: cortex("llama3.1-70b") }));
+
+    expect((config.ocr as Record<string, unknown>).read_figures).toBeUndefined();
+  });
+
+  it("leaves Parse Document alone when it is the parser chosen", async () => {
+    const config = await buildRunConfig(snowflakeRequest({ ocr: cortex("") }));
+
+    expect(config.ocr).toMatchObject({ provider: "snowflake_cortex" });
+    expect((config.ocr as Record<string, unknown>).fallback_secondary_provider).toBeUndefined();
+  });
+});

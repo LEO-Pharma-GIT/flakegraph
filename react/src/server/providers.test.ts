@@ -3,8 +3,8 @@ import { defaultProvider, embeddingDimension, providerOptions, providerSelection
 
 describe("provider defaults by runtime", () => {
   it("starts a Snowflake run on Cortex throughout, as the Snowflake profile does", () => {
-    expect(defaultProvider("ocr", "snowflake").provider).toBe("snowflake_cortex");
-    expect(defaultProvider("llm", "snowflake")).toMatchObject({ provider: "snowflake_cortex", model: "mistral-large2" });
+    expect(defaultProvider("ocr", "snowflake").provider).toBe("fallback");
+    expect(defaultProvider("llm", "snowflake")).toMatchObject({ provider: "snowflake_cortex", model: "claude-sonnet-5-5" });
     // Without an answer from the account, the width this deployment's tables use.
     expect(defaultProvider("embedding", "snowflake")).toMatchObject({
       provider: "snowflake_cortex",
@@ -21,10 +21,12 @@ describe("provider defaults by runtime", () => {
   });
 
   it("offers only Cortex inside Snowflake, where nothing else is reachable", () => {
-    for (const kind of ["ocr", "llm", "embedding"] as const) {
+    for (const kind of ["llm", "embedding"] as const) {
       expect(providerOptions(kind, "snowflake").map((option) => option.name)).toEqual(["snowflake_cortex"]);
       expect(providerOptions(kind, "local").length).toBeGreaterThan(1);
     }
+    // Documents are read in the worker first, or by Parse Document alone.
+    expect(providerOptions("ocr", "snowflake").map((option) => option.name)).toEqual(["fallback", "snowflake_cortex"]);
     expect(providerSelection("llm", "vllm_local", "snowflake").provider).toBe("snowflake_cortex");
   });
 

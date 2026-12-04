@@ -8,12 +8,15 @@ from kg_processor.adapters.llm.openai_common import ChatResponseError
 from kg_processor.adapters.llm.snowflake_cortex import (
     SnowflakeCortexLlmProvider,
     _completion_from_events,
+    _completion_from_message_events,
     _snowflake_json_schema,
 )
 from kg_processor.adapters.snowflake_cortex_rest import CortexRestError
 from kg_processor.ports.llm import (
     CommunitySummaryRequest,
     DescriptionMergeRequest,
+    ImageInput,
+    RefusedChatResponseError,
     StructuredCompletionRequest,
     TruncatedChatResponseError,
 )
@@ -423,3 +426,140 @@ def _provider(server: FakeCortexServer) -> SnowflakeCortexLlmProvider:
     """Build an adapter bound to a deterministic fake Cortex endpoint."""
 
     return SnowflakeCortexLlmProvider(CONFIG, "llama3.3-70b", client=server.client())
+
+
+def _message_reply(text: str, *, stop_reason: str = "end_turn") -> httpx.Response:
+    """A Messages API reply streamed the way Cortex streams it."""
+
+    middle = len(text) // 2
+    return sse_reply(
+        {
+            "type": "message_start",
+            "message": {
+                "model": "claude-sonnet-5-5",
+                "content": [],
+                "usage": {"input_tokens": 11, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": text[:middle]},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": text[middle:]},
+        },
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason},
+            "usage": {"output_tokens": 7},
+        },
+        {"type": "message_stop"},
+    )
+
+
+def test_snowflake_cortex_sends_a_claude_request_to_the_messages_api() -> None:
+    """Claude goes to the Messages API with its system prompt, pictures and schema."""
+
+    server = FakeCortexServer(_message_reply('{"records": ["Alice"]}'))
+    provider = SnowflakeCortexLlmProvider(CONFIG, "claude-sonnet-5-5", client=server.client())
+
+    result = provider.complete_structured(
+        _extraction_request(
+            model="claude-sonnet-5-5",
+            images=[ImageInput(media_type="image/png", data_base64="aGVsbG8=")],
+        )
+    )
+
+    assert str(server.requests[0].url) == (
+        "https://example-account.snowflakecomputing.com/api/v2/cortex/v1/messages"
+    )
+    body = server.bodies[0]
+    assert body["model"] == "claude-sonnet-5-5"
+    assert body["system"] == "Extract grounded entities."
+    assert body["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="},
+                },
+                {"type": "text", "text": "Document text"},
+            ],
+        }
+    ]
+    assert body["stream"] is True
+    # The request's budget plus room to think, under the Messages API ceiling.
+    assert body["max_tokens"] == 4096 + 16384
+    schema = body["output_config"]["format"]["schema"]
+    assert body["output_config"]["format"]["type"] == "json_schema"
+    assert schema["additionalProperties"] is False
+    assert "maxItems" not in schema["properties"]["records"]
+    assert "response_format" not in body
+    assert "temperature" not in body
+    assert result.payload == {"records": ["Alice"]}
+    assert result.usage.prompt_tokens == 11
+    assert result.usage.completion_tokens == 7
+    assert result.provider_metadata["model"] == "claude-sonnet-5-5"
+    assert provider.capabilities().supports_images
+
+
+def test_snowflake_cortex_refuses_pictures_for_a_model_outside_claude() -> None:
+    server = FakeCortexServer(completion_reply({"records": []}))
+
+    with pytest.raises(ValueError, match="only with a Claude model"):
+        _provider(server).complete_structured(
+            _extraction_request(images=[ImageInput(media_type="image/png", data_base64="aA==")])
+        )
+    assert server.requests == []
+
+
+def test_snowflake_cortex_names_a_claude_refusal_as_declined() -> None:
+    server = FakeCortexServer(_message_reply("", stop_reason="refusal"))
+    provider = SnowflakeCortexLlmProvider(CONFIG, "claude-sonnet-5-5", client=server.client())
+
+    with pytest.raises(RefusedChatResponseError):
+        provider.complete_structured(_extraction_request(model="claude-sonnet-5-5"))
+
+
+def test_snowflake_cortex_reads_a_whole_claude_message() -> None:
+    completion, metadata = _completion_from_message_events(
+        [
+            {
+                "type": "message",
+                "model": "claude-haiku-5-5",
+                "content": [
+                    {"type": "thinking", "thinking": "count"},
+                    {"type": "text", "text": '{"ok": true}'},
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 3},
+            }
+        ]
+    )
+
+    assert completion.content == '{"ok": true}'
+    assert completion.finish_reason == "end_turn"
+    assert completion.usage.total_tokens == 8
+    assert metadata["model"] == "claude-haiku-5-5"
+
+
+def test_snowflake_cortex_sends_claude_enrichment_with_its_system_prompt() -> None:
+    server = FakeCortexServer(_message_reply('{"description": "A merged description."}'))
+    provider = SnowflakeCortexLlmProvider(CONFIG, "claude-sonnet-5-5", client=server.client())
+
+    result = provider.merge_entity_description(
+        DescriptionMergeRequest(
+            entity_name="Alice", entity_type="PERSON", descriptions=["One.", "Two."], evidence=[]
+        )
+    )
+
+    body = server.bodies[0]
+    assert body["system"]
+    assert isinstance(body["messages"][0]["content"], str)
+    assert body["output_config"]["format"]["schema"]["required"] == ["description"]
+    assert result.description == "A merged description."

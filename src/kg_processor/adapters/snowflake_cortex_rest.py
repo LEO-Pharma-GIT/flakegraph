@@ -41,6 +41,9 @@ from kg_processor.adapters.snowflake import (
 )
 
 COMPLETE_PATH = "/api/v2/cortex/inference:complete"
+# Anthropic's Messages API, which serves Claude models only. ``inference:complete``
+# and the chat endpoint answer "unknown model" for Claude 5.x.
+MESSAGES_PATH = "/api/v2/cortex/v1/messages"
 EMBED_PATH = "/api/v2/cortex/inference:embed"
 
 # Snowflake answers a request made with an expired session token with this code,

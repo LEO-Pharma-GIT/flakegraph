@@ -143,6 +143,13 @@ export function dataValueQuery(columns: number): string {
     ")"
   );
 }
+/**
+ * A graph's table, chart and figure blocks, for the tools that return a table's
+ * rows rather than its rendering; their text is already in the chunks.
+ */
+export const RETRIEVAL_BLOCK_QUERY =
+  "SELECT ID, FILE_ID, PAGE_NUMBER, KIND, METADATA FROM KG_BLOCK " +
+  "WHERE GRAPH_ID = ? AND KIND IN ('table', 'chart', 'figure') ORDER BY FILE_ID, PAGE_NUMBER, ID";
 
 /** Every entity of a graph as question answering reads it, without its vector. */
 export const RETRIEVAL_NODE_QUERY = "SELECT * EXCLUDE EMBEDDING FROM KG_NODE WHERE GRAPH_ID = ? ORDER BY DEGREE DESC NULLS LAST, ID";

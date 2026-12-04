@@ -1152,7 +1152,7 @@ export function IngestionForm({
             {fleetProfile
               ? `Set by the fleet: its workers run one parser, one model and one embedding model (profile ${fleetProfile.configMap}) and claim only runs built for them. Change the fleet's values to change these.`
               : runtime === "snowflake"
-                ? "Inside Snowflake every model call goes to Cortex: Parse Document reads the files, mistral-large2 extracts the graph, and the Arctic embedding model is the one whose width fits the graph tables."
+                ? "Inside Snowflake every model call goes to Cortex. The worker reads each document's text, tables and charts and hands scans to Parse Document; a Claude model extracts the graph and reads the pictures; the Arctic embedding model is the one whose width fits the graph tables."
                 : "The parser, the language model, and the embedding model this run uses. Adaptive layout reads native document text first and sends scans, figures, and sparse pages to MinerU."}
           </CardDescription>
         </CardHeader>

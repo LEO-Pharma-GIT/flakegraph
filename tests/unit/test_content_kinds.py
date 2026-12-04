@@ -14,8 +14,10 @@ from kg_processor.application.content_kinds import (
     location_text,
     related_file_ids,
     relative_location,
+    source_roots,
     window_filter,
 )
+from kg_processor.config.settings import Settings
 
 
 def test_files_are_classified_by_type() -> None:
@@ -106,6 +108,23 @@ def test_a_location_is_the_path_below_its_source_root() -> None:
     assert relative_location(uri, ["/data/uploads/run1"]) == "Lab A/Trial 3/Pictures/IMG_0392.jpg"
     assert relative_location("s3://bucket/corpus/a/b.pdf", ["s3://bucket/corpus"]) == "a/b.pdf"
     assert relative_location("file:///x/y/z/w/v/file.pdf", ["/other"]) == "z/w/v/file.pdf"
+
+
+def test_a_staged_files_location_is_its_path_below_the_stage_prefix() -> None:
+    """The stage is not a folder; a prefix ending inside a name counts from its folder."""
+
+    name = "127 - Study (r)_Agency/20-Study.pptx"
+    assert relative_location(f"@DB.SCHEMA.KG_DOCS/mr-poc/{name}", ["mr-poc"]) == name
+    assert relative_location(f"@kg_docs/mr-poc/{name}", ["mr-poc/127", "mr-poc"]) == name
+    assert relative_location("@kg_docs/a/b/c/d/e/f.pdf", ["other"]) == "c/d/e/f.pdf"
+
+
+def test_a_stage_prefix_and_its_folder_are_both_roots() -> None:
+    settings = Settings.model_validate(
+        {"files": {"source": "snowflake_stage", "stage_prefix": "mr-poc/127"}}
+    )
+
+    assert {"mr-poc/127", "mr-poc"} <= set(source_roots(settings))
 
 
 def test_an_image_in_its_own_subfolder_is_related_to_the_documents_above_it() -> None:

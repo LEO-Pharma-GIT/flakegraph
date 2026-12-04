@@ -100,7 +100,10 @@ def source_roots(settings: Settings) -> list[str]:
     """Every root a source file's location may be relative to."""
 
     files = settings.files
-    roots = [str(files.input_path), files.stage_prefix or ""]
+    # A stage prefix selects files by the start of their path, which may end
+    # inside a name ("uploads/127"): the folder it is in is then the root.
+    prefix = (files.stage_prefix or "").strip("/")
+    roots = [str(files.input_path), prefix, prefix.rpartition("/")[0] if prefix else ""]
     if files.manifest_root is not None:
         roots.append(str(files.manifest_root))
     if files.manifest_path is not None:
@@ -450,5 +453,9 @@ def _identifier_tokens(row: dict[str, Any]) -> set[str]:
 
 
 def _path(source_uri: str) -> str:
+    """A source URI's path: a staged file's path inside its stage, without the stage."""
+
+    if source_uri.startswith("@"):
+        return source_uri.partition("/")[2]
     parsed = urlparse(source_uri)
     return unquote(parsed.path) if parsed.scheme else source_uri

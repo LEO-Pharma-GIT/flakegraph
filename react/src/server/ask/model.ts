@@ -1,6 +1,7 @@
 import "server-only";
 
 import { readFile } from "node:fs/promises";
+import { createAnthropic } from "@ai-sdk/anthropic";
 import { createAzure } from "@ai-sdk/azure";
 import { createOpenAI } from "@ai-sdk/openai";
 import type { SharedV4ProviderOptions as ProviderOptions } from "@ai-sdk/provider";
@@ -28,6 +29,12 @@ import {
 export interface AskModel {
   languageModel: LanguageModel;
   provider: "azure" | "openai" | "ollama" | "snowflake";
+  /**
+   * The wire the model is called over. Claude on Cortex speaks Anthropic's
+   * Messages API, which takes thinking and the output room other models get;
+   * everything else is OpenAI-compatible.
+   */
+  api?: "anthropic" | "openai";
   modelId: string;
   billed: boolean;
   /**
@@ -60,8 +67,9 @@ export function answerModel(model: AskModel): LanguageModel {
   }
   // Asked to think, a model weighing many documents may think past the room
   // every call has for it - 23,600 tokens before one answer - and the answer
-  // it then writes is cut off. Cortex refuses the larger limit.
-  const room = model.provider === "snowflake" ? 0 : REASONING_MAX_OUTPUT_TOKENS;
+  // it then writes is cut off. Cortex's OpenAI-compatible endpoint refuses the
+  // larger limit; its Messages API takes it.
+  const room = refusesThinkingRoom(model) ? 0 : REASONING_MAX_OUTPUT_TOKENS;
   return wrapLanguageModel({
     model: model.languageModel,
     middleware: {
@@ -70,10 +78,41 @@ export function answerModel(model: AskModel): LanguageModel {
         // A model that thinks takes no temperature.
         temperature: undefined,
         maxOutputTokens: params.maxOutputTokens === undefined ? undefined : params.maxOutputTokens + room,
-        providerOptions: { ...params.providerOptions, openai: { ...params.providerOptions?.openai, reasoningEffort: effort } },
+        providerOptions: { ...params.providerOptions, ...reasoningOptions(model, effort, params.providerOptions) },
       }),
     },
   });
+}
+
+/**
+ * Whether the model's endpoint refuses a step that must call a tool. Cortex's
+ * Messages API rejects tool_choice "any" and "tool" for Claude, and Anthropic's
+ * own rejects them whenever the model thinks: such a step offers its one tool
+ * and lets the model choose, which it does from the instruction.
+ */
+export function refusesForcedTool(model: AskModel): boolean {
+  return model.api === "anthropic";
+}
+
+/** Whether the model's endpoint refuses output beyond its model's own small limit. */
+function refusesThinkingRoom(model: AskModel): boolean {
+  return model.provider === "snowflake" && model.api !== "anthropic";
+}
+
+/**
+ * The provider options asking a model to think at an effort: Anthropic's
+ * adaptive thinking for Claude on the Messages API, `reasoningEffort` for an
+ * OpenAI-compatible model.
+ */
+function reasoningOptions(
+  model: AskModel,
+  effort: string,
+  current: ProviderOptions | undefined,
+): ProviderOptions {
+  if (model.api === "anthropic") {
+    return { anthropic: { ...current?.anthropic, thinking: { type: "adaptive" }, effort } };
+  }
+  return { openai: { ...current?.openai, reasoningEffort: effort } };
 }
 
 // Some models think before they answer whatever is asked of them, and what they
@@ -85,8 +124,9 @@ const THINKING_MAX_OUTPUT_TOKENS = 16_384;
 
 /** The model with room to think before whatever a call asks it to write. */
 export function withThinkingRoom(model: AskModel | null): AskModel | null {
-  // Cortex refuses more output than its model allows, as low as 8,192 tokens.
-  if (!model || model.provider === "snowflake" || typeof model.languageModel === "string") {
+  // Cortex's OpenAI-compatible endpoint refuses more output than its model
+  // allows, as low as 8,192 tokens.
+  if (!model || refusesThinkingRoom(model) || typeof model.languageModel === "string") {
     return model;
   }
   const languageModel = wrapLanguageModel({
@@ -206,10 +246,12 @@ function hostedModel(
 }
 
 /**
- * A Cortex model, inside Snowflake: Cortex Chat Completions is OpenAI-compatible
- * and takes tools, and the service authenticates with its own OAuth token, read
- * afresh for every call since the platform rotates it. Null outside Snowflake
- * (no SNOWFLAKE_HOST) or when no model is named.
+ * A Cortex model, inside Snowflake. Claude goes to Cortex's Messages API, the
+ * only endpoint that serves Claude 5.x ("unknown model" on Chat Completions);
+ * other models go to Cortex Chat Completions, which is OpenAI-compatible. Both
+ * take tools and JSON Schema output, and the service authenticates with its own
+ * OAuth token, read afresh for every call since the platform rotates it. Null
+ * outside Snowflake (no SNOWFLAKE_HOST) or when no model is named.
  */
 export function snowflakeCortexModel(
   env: Record<string, string | undefined>,
@@ -221,19 +263,49 @@ export function snowflakeCortexModel(
     return null;
   }
   const tokenPath = env.FLAKEGRAPH_SNOWFLAKE_TOKEN_PATH?.trim() || "/snowflake/session/token";
-  const cortex = createOpenAI({
+  const settings = {
     baseURL: `https://${host}/api/v2/cortex/v1`,
     // Replaced below by the service's token; the client only needs one to be set.
     apiKey: "snowflake-session",
-    fetch: async (input, init) => {
+    fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const token = (await readFile(tokenPath, "utf8")).trim();
       const headers = new Headers(init?.headers);
+      headers.delete("x-api-key");
       headers.set("Authorization", `Bearer ${token}`);
       headers.set("X-Snowflake-Authorization-Token-Type", "OAUTH");
       return fetch(input, { ...init, headers });
     },
-  });
-  return { languageModel: cortex.chat(model), provider: "snowflake", modelId: model, billed: true, structuredOptions: structured };
+  };
+  if (model.startsWith("claude-")) {
+    return {
+      languageModel: createAnthropic(settings)(model),
+      provider: "snowflake",
+      api: "anthropic",
+      modelId: model,
+      billed: true,
+      structuredOptions: anthropicStructured(structured),
+    };
+  }
+  return {
+    languageModel: createOpenAI(settings).chat(model),
+    provider: "snowflake",
+    api: "openai",
+    modelId: model,
+    billed: true,
+    structuredOptions: structured,
+  };
+}
+
+/**
+ * Structured-call options for Claude: no thinking is Claude's default, so
+ * "none" sends nothing, and any other effort asks for adaptive thinking at it.
+ */
+function anthropicStructured(structured: AskModel["structuredOptions"]): AskModel["structuredOptions"] {
+  const effort = structured.providerOptions?.openai?.reasoningEffort;
+  if (typeof effort !== "string" || effort === "none" || effort === "minimal") {
+    return {};
+  }
+  return { providerOptions: { anthropic: { thinking: { type: "adaptive" }, effort } } };
 }
 
 let cachedReader: AskModel | null | undefined;

@@ -191,12 +191,56 @@ export async function buildRunConfig(
   }
   applyFolderExclusions(config, request.revision?.folderExclusions ?? null);
   sanitizeProviderSections(config, request);
+  if (request.runtime === "snowflake") {
+    snowflakeDocumentReading(config, request);
+    snowflakeExtraction(config);
+  }
   if (fleet) {
     composeAgainstFleet(config, fleet);
   }
   assertProviderCredentialDestinations(config, await operatorProviderProfiles(fleet));
   rejectLiteralSecrets(config);
   return config;
+}
+
+/**
+ * How a Snowflake worker reads documents. Read in the worker first, a deck
+ * keeps its tables, charts and notes as a fleet's does, and a scan or sparse
+ * page goes to Cortex Parse Document. Its pictures are read by the run's model
+ * when that is a Claude model, the Cortex models that take images.
+ */
+function snowflakeDocumentReading(config: Record<string, unknown>, request: IngestionRequest): void {
+  if (request.ocr.provider !== "fallback") {
+    return;
+  }
+  const ocr = asRecord(config.ocr);
+  ocr.fallback_primary_provider = "builtin_text";
+  ocr.fallback_secondary_provider = "snowflake_cortex";
+  ocr.snowflake_parse_mode = "LAYOUT";
+  ocr.snowflake_page_split = true;
+  if (request.llm.provider === "snowflake_cortex" && (request.llm.model ?? "").startsWith("claude-")) {
+    ocr.read_figures = true;
+  }
+  config.ocr = ocr;
+}
+
+/**
+ * The extraction a fleet's profile sets, for a Snowflake run, which has no
+ * fleet profile to compose against: wrong relation types relabelled and
+ * resolved across documents, grounding recovered where an exact quote is
+ * missed, and Leiden communities. A setting the base configuration names is
+ * kept.
+ */
+const SNOWFLAKE_GRAPH_DEFAULTS: Record<string, unknown> = {
+  relation_relabel: true,
+  relation_type_resolution: true,
+  llm_grounding_fallback: true,
+  entity_grounding_fallback: true,
+  community_algorithm: "leiden",
+};
+
+function snowflakeExtraction(config: Record<string, unknown>): void {
+  config.graph = { ...SNOWFLAKE_GRAPH_DEFAULTS, ...asRecord(config.graph) };
 }
 
 /**
