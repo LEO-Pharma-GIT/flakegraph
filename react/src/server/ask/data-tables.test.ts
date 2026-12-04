@@ -419,7 +419,8 @@ describe("review cases", () => {
   });
 });
 
-describe("verification cases", () => {
+// Some cases run SQL in a DuckDB sandbox process, slow to start under a full parallel run.
+describe("verification cases", { timeout: 30_000 }, () => {
   it("answers a query whose columns outgrow the cache", async () => {
     const rows = 1_500_000;
     const ids = ["a", "b", "c"];
