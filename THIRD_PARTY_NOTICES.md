@@ -81,6 +81,7 @@ Direct dependencies declared in `pyproject.toml`, as resolved by `uv.lock`.
 | `pyarrow` | Apache-2.0 | Parquet artifacts |
 | `pydantic` (with `pydantic-core`) | MIT | Settings and domain models |
 | `pypdf` | BSD-3-Clause | Built-in PDF text extraction |
+| `pyreadstat` | Apache-2.0; bundles ReadStat (MIT) | SPSS, Stata and SAS data files read as data tables |
 | `pypdfium2` | BSD-3-Clause and Apache-2.0; bundles Google PDFium (BSD-3-Clause) with its third-party notices | Built-in PDF text and rendering fallback; preserve the `PDFIUM_THIRD_PARTY` notices when redistributing |
 | `python-multipart` | Apache-2.0 | Multipart uploads to the OCR shim |
 | `pyyaml` | MIT | Configuration profiles |
@@ -88,6 +89,7 @@ Direct dependencies declared in `pyproject.toml`, as resolved by `uv.lock`.
 | `snowflake-connector-python` | Apache-2.0 | Snowflake connectivity; Cortex and Snowpark Container Services usage is governed by the target account's terms |
 | `typer` (with `click`, `shellingham`) | MIT / BSD-3-Clause / ISC | Command-line interface |
 | `uvicorn` | BSD-3-Clause | ASGI server for the sidecar and shim |
+| `xlrd` | BSD-3-Clause | Legacy Excel (`.xls`) workbooks read as data tables |
 
 Transitive packages in the locked core environment and their licences:
 `annotated-doc` (MIT), `annotated-types` (MIT), `asn1crypto` (MIT),

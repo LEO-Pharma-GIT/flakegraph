@@ -30,7 +30,26 @@ DatasetKind = Literal["catalogue", "measurements", "other"]
 DATASET_KINDS: tuple[DatasetKind, ...] = ("catalogue", "measurements", "other")
 DATASET_PROFILE_STAGE = "dataset_profile"
 
-_DATASET_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xls", ".ods", ".csv", ".tsv"})
+_DATASET_SUFFIXES = frozenset(
+    {
+        ".xlsx",
+        ".xlsm",
+        ".xls",
+        ".ods",
+        ".csv",
+        ".tsv",
+        # Statistical, columnar and record files (adapters/ocr/data_files.py).
+        ".sav",
+        ".zsav",
+        ".por",
+        ".dta",
+        ".sas7bdat",
+        ".xpt",
+        ".parquet",
+        ".feather",
+        ".arrow",
+    }
+)
 _IMAGE_SUFFIXES = frozenset(
     {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp", ".heic"}
 )

@@ -57,12 +57,14 @@ dependencies = [
   "pydantic>=2.10",
   "pypdf>=6.16.1",
   "pypdfium2>=5.10.1",
+  "pyreadstat>=1.3.8",
   "python-multipart>=0.0.20",
   "pyyaml>=6.0",
   "rich>=15.0",
   "snowflake-connector-python>=4.7.1",
   "typer>=0.15",
   "uvicorn>=0.38",
+  "xlrd>=2.0.2",
 ]
 
 [project.urls]

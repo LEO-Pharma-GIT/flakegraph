@@ -161,7 +161,9 @@ def document_row(
         "ocr_provider": parsed.provider_metadata.get("provider"),
         # What the file is; a dataset's summary and the files beside it are
         # filled in once extraction has profiled it (content_kinds).
-        "kind": content_kind(file.mime_type, file.source_uri),
+        # A file read as data is a dataset whatever its suffix (a JSON list of
+        # records); JSON that is no table reads as a document.
+        "kind": "dataset" if parsed.data_tables else content_kind(file.mime_type, file.source_uri),
         "summary": None,
         "card": None,
         "related_file_ids": [],

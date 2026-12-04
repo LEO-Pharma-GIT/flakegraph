@@ -475,7 +475,8 @@ configuration that turns the page off is refused when it loads.
 ## Documents, Datasets, And Images
 
 Each source file is a document, a dataset, or an image, by its type. A dataset -
-a spreadsheet or delimited table (`.xlsx`, `.csv`, `.tsv`) - is profiled from
+a spreadsheet, delimited table or data file (`.xlsx`, `.xls`, `.ods`, `.csv`,
+`.tsv`, SPSS, Stata, SAS, Parquet, Feather/Arrow, JSON records) - is profiled from
 its name and opening rows:
 
 | Profile | Entity pass | Relation pass |
@@ -502,8 +503,30 @@ trace records both the kept `columns` and the `rejected_columns`.
 
 A sheet of records - one row per respondent, sample or sale, one column per
 variable - answers questions by counting, averaging and comparing its values,
-which no reading of its rows as text can do. Every worksheet and every CSV or
-TSV file is tested for this shape, without a model:
+which no reading of its rows as text can do.
+
+A statistical, columnar or record file is a table by construction and is kept
+as one (`adapters/ocr/data_files.py`): SPSS (`.sav`, `.zsav`, `.por`), Stata
+(`.dta`) and SAS (`.sas7bdat`, `.xpt`) files bring their own codebook - each
+variable's label (a question when it asks one), value labels and measurement
+level, which settles whether a numeric column is a category or a quantity -
+and Parquet, Feather/Arrow and JSON records (`.jsonl`, `.ndjson`, or a `.json`
+list of objects, nested objects flattened into dotted columns) their types and
+any field descriptions. A JSON document that is not a list of records reads as
+text, as does JSON that does not parse; the fields beside a document's list of
+records read as a page of their own; records too sparse to be a table (a log
+whose lines each have keys of their own) read as text. A missing value a
+statistical file declares (an SPSS user-missing code, a Stata `.a`-`.z`) is a
+blank, so no mean counts it, and a column "<name> (missing)" beside it says
+which missing value each such row holds. A list column reads as JSON text, a
+cell as at most 10,000 characters. Every reader spends a budget before it
+unpacks anything - 20 million cells, 50 million characters, 512 MB of decoded
+values, 50 MB of text or sheet XML - and a file past it is refused rather than
+read in part. Its page reads as its rows, codes by
+their labels, or as its description when large, as a sheet's does.
+
+Every worksheet - of an `.xlsx`, legacy `.xls` or OpenDocument `.ods` workbook -
+and every CSV or TSV file is tested for the shape of a table, without a model:
 
 - a header row among its first ten rows - the one whose records pass with the
   most named columns, so title rows above it are passed over. A header names
