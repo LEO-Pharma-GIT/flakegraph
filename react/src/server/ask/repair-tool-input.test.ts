@@ -52,6 +52,14 @@ describe("a tool call refused for its form", () => {
     expect(repaired).toEqual({ input: { table: "data_table_1", groupBy: ["wave", "country"], measure: "count" }, valid: true });
   });
 
+  it("takes the text a model sends as a search tool's query for the one field the tool requires", async () => {
+    const repaired = await repair("sqlDataTables", { query: "SELECT wave, COUNT(*) FROM t GROUP BY 1" });
+
+    expect(repaired).toEqual({ input: { sql: "SELECT wave, COUNT(*) FROM t GROUP BY 1" }, valid: true });
+    // Two fields it does not know: which one was meant is not guessed.
+    expect(await repair("sqlDataTables", { query: "SELECT 1", text: "SELECT 2" })).toBeNull();
+  });
+
   it("parses filters, numbers and flags sent as JSON text, inside lists too", async () => {
     const repaired = await repair("queryDataTable", {
       table: "t",

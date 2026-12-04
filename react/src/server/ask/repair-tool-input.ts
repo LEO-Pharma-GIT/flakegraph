@@ -8,7 +8,10 @@ import { InvalidToolInputError, type ToolCallRepairFunction, type ToolSet } from
  *   (`"groupBy": "[\"Wave\"]"`), parsed back;
  * - a field named with or without an `Id` suffix the schema does not use
  *   (`tableId` for `table`), as one tool names a table and another its id,
- *   renamed when the input does not also give the schema's own name.
+ *   renamed when the input does not also give the schema's own name;
+ * - the one field the schema does not know, when it lacks just one field it
+ *   requires (`query` for `sql`, as the search tools call their text),
+ *   renamed to that field.
  *
  * The mended input is validated again; a call it does not mend fails as before,
  * with the schema's message for the model.
@@ -34,6 +37,7 @@ export const repairToolInput: ToolCallRepairFunction<ToolSet> = async ({ toolCal
 interface Schema {
   type?: string | string[];
   properties?: Record<string, Schema>;
+  required?: string[];
   items?: Schema | Schema[];
   anyOf?: Schema[];
   oneOf?: Schema[];
@@ -43,10 +47,15 @@ type Kind = "array" | "object" | "number" | "boolean" | "string" | "null";
 
 function mendObject(input: Record<string, unknown>, schema: Schema): Record<string, unknown> | null {
   const properties = schema.properties ?? {};
+  const unknown = Object.keys(input).filter((key) => !(key in properties));
+  const missing = (schema.required ?? []).filter((key) => !(key in input));
   let changed = false;
   const mended: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(input)) {
-    const name = key in properties ? key : (renamed(key, properties, input) ?? key);
+    const name =
+      key in properties
+        ? key
+        : (renamed(key, properties, input) ?? (unknown.length === 1 && missing.length === 1 ? missing[0]! : key));
     const fixed = mendValue(value, properties[name]);
     changed ||= name !== key || fixed !== value;
     mended[name] = fixed;
