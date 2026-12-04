@@ -93,9 +93,11 @@ _PROVIDER_OCR_CACHE_FIELDS = {
 #   builtin_text 6: a label grouped with its icon, or overhanging its cell, is
 #     the cell's text; what a picture heading a table stands for is too.
 #   builtin_text 7: labels set in a band above a slide table head its columns.
+#   builtin_text 8: a sheet of records is kept as a data table, and one too
+#     large to read row by row is described on its page; CSV and TSV are read.
 #   MinerU 2: HTML table blocks rendered as markdown tables with structure.
 OCR_PARSER_REVISIONS: dict[str, int] = {
-    "builtin_text": 7,
+    "builtin_text": 8,
     "mineru_internal": 2,
     "mineru_api": 2,
 }

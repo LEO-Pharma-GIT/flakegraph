@@ -62,8 +62,14 @@ _NUMBER_COLUMNS = {
     "EVIDENCE_COUNT",
     "LEVEL",
     "STEP_INDEX",
+    "ROW_COUNT",
+    "COLUMN_COUNT",
+    "POSITION",
+    "SEGMENT",
+    "ROW_START",
 }
 _FLOAT_COLUMNS = {"RANK", "WEIGHT", "RATING", "CONFIDENCE"}
+_BOOLEAN_COLUMNS = {"DESCRIBED"}
 DEFAULT_TARGET_FILE_SIZE_BYTES = 128 * 1024 * 1024
 _PUT_STATUS_INDEX = 6
 
@@ -523,11 +529,16 @@ def _stage_select_expression(column: ColumnSpec, embedding_dimension: int) -> st
         return f"PARSE_JSON({name})::ARRAY"
     if column.kind == "variant":
         return f"PARSE_JSON({name})"
-    if name in _NUMBER_COLUMNS:
-        return f"{name}::NUMBER"
-    if name in _FLOAT_COLUMNS:
-        return f"{name}::FLOAT"
-    return f"{name}::STRING"
+    cast_to = (
+        "NUMBER"
+        if name in _NUMBER_COLUMNS
+        else "FLOAT"
+        if name in _FLOAT_COLUMNS
+        else "BOOLEAN"
+        if name in _BOOLEAN_COLUMNS
+        else "STRING"
+    )
+    return f"{name}::{cast_to}"
 
 
 def _safe_path_segment(value: str) -> str:

@@ -11,7 +11,9 @@ listed as assets whose bytes ``read_image_bytes`` returns on request.
 from __future__ import annotations
 
 import codecs
+import csv
 import importlib
+import io
 import math
 import multiprocessing
 import re
@@ -22,8 +24,9 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import datetime, time, timedelta
 from html.parser import HTMLParser
-from itertools import pairwise
+from itertools import islice, pairwise
 from multiprocessing.connection import Connection
 from pathlib import Path, PurePosixPath
 from time import monotonic
@@ -50,6 +53,8 @@ from kg_processor.adapters.ocr.table_structure import (
     build_rows,
     table_from_rows,
 )
+from kg_processor.application.data_tables import SheetGrid, read_data_tables
+from kg_processor.domain.data_tables import DataTable
 from kg_processor.domain.documents import (
     InputFile,
     ParsedAsset,
@@ -92,6 +97,8 @@ _UTF16_NONZERO_LANE_RATIO = 0.2
 # A superscript written as a number: an exponent, or a footnote's mark.
 _RAISED_NUMBER_RE = re.compile(r"[+\-−]?\d+(?:[.,]\d+)*\s*")
 _CONTENT_CHARSET_RE = re.compile(r"\bcharset\s*=\s*([A-Za-z0-9._:-]+)", re.IGNORECASE)
+# Delimited text files: their rows are records under a header, as a sheet's are.
+DELIMITED_SUFFIXES = frozenset({".csv", ".tsv"})
 _TEXT_BOMS = (
     (codecs.BOM_UTF32_LE, "utf-32"),
     (codecs.BOM_UTF32_BE, "utf-32"),
@@ -141,6 +148,8 @@ class BuiltinTextOcrProvider:
             pages = self._parse_pptx(converted_pptx(file.path), file, parts)
         elif suffix == ".xlsx":
             pages = self._parse_xlsx(file.path, file, parts)
+        elif suffix in DELIMITED_SUFFIXES:
+            pages = self._parse_delimited(file.path, file, parts)
         else:
             raise ValueError(f"builtin_text OCR does not support {suffix}")
         pages = _select_pages(pages, options.page_range)
@@ -162,6 +171,7 @@ class BuiltinTextOcrProvider:
             mime_type=file.mime_type,
             pages=pages,
             assets=[asset for asset in parts.assets if asset.page_number in kept_pages],
+            data_tables=[table for table in parts.data_tables if table.page_number in kept_pages],
             provider_metadata={
                 "provider": "builtin_text",
                 "language": options.language,
@@ -303,12 +313,17 @@ class BuiltinTextOcrProvider:
 
         The cell text is exactly what ``_xlsx_sheet_text`` writes; charts and
         pictures the sheet's drawing holds follow it as blocks of their own.
+        A sheet of records is also kept as a data table, and one too large to
+        read row by row reads as its description instead of its cells (see
+        ``kg_processor.application.data_tables``).
         """
 
-        pages: list[ParsedPage] = []
+        sheets: list[tuple[list[dict[int, str]], list[_Segment]]] = []
+        grids: list[SheetGrid] = []
         with zipfile.ZipFile(path) as archive:
             sheet_names, shared_string_names, control_names = _xlsx_member_names(path, archive)
-            readable = [*control_names, *shared_string_names, *sheet_names]
+            styles = [_XLSX_STYLES] if _XLSX_STYLES in archive.namelist() else []
+            readable = [*control_names, *shared_string_names, *styles, *sheet_names]
             _validate_office_archive(path, archive, readable)
             package = _OfficePackage(path, archive, parts, counted=readable)
             shared_strings = _xlsx_shared_strings(
@@ -316,13 +331,51 @@ class BuiltinTextOcrProvider:
                 archive,
                 shared_string_names[0] if shared_string_names else None,
             )
+            titles = _xlsx_sheet_titles(path, archive, sheet_names)
+            dates = _xlsx_dates(path, archive, bool(styles))
             for index, name in enumerate(sheet_names, start=1):
-                text = _xlsx_sheet_text(_read_zip_member(path, archive, name), shared_strings)
-                segments = [_Segment("lines", text), *_xlsx_drawing_segments(package, name, index)]
-                pages.append(_page_from_segments(file, index, segments))
-        if not pages:
+                rows = _xlsx_sheet_rows(
+                    _read_zip_member(path, archive, name), shared_strings, dates
+                )
+                drawings = _xlsx_drawing_segments(package, name, index)
+                sheets.append((rows, drawings))
+                grids.append(SheetGrid(titles.get(name), index, _grid(rows)))
+        if not sheets:
             raise ValueError(f"XLSX file contains no worksheets: {path}")
+        read = read_data_tables(grids, path.name)
+        parts.data_tables.extend(read.tables)
+        pages: list[ParsedPage] = []
+        for index, (rows, drawings) in enumerate(sheets, start=1):
+            text = read.pages.get(index)
+            if text is None:
+                pages.append(
+                    _page_from_segments(
+                        file, index, [_Segment("lines", _rows_text(rows)), *drawings]
+                    )
+                )
+            else:
+                pages.append(_page_from_segments(file, index, [_Segment("lines", text)]))
         return pages
+
+    def _parse_delimited(
+        self, path: Path, file: InputFile, parts: _DocumentParts
+    ) -> list[ParsedPage]:
+        """Read a CSV or TSV file as one page of tab-separated rows.
+
+        A file of records is kept as a data table too, and one too large to
+        read row by row reads as its description, as a worksheet does.
+        """
+
+        text = _read_text_document(path)
+        rows = _delimited_rows(text, path.suffix.lower())
+        read = read_data_tables([SheetGrid(path.stem, 1, rows)], path.name)
+        parts.data_tables.extend(read.tables)
+        page_text = read.pages.get(1)
+        if page_text is None:
+            page_text = "\n".join(
+                "\t".join(cell.strip() for cell in row) for row in rows if any(row)
+            )
+        return [_page_from_segments(file, 1, [_Segment("lines", page_text)])]
 
 
 def _text_run_collector(runs: list[tuple[float, float]]) -> Callable[..., None]:
@@ -655,6 +708,7 @@ class _DocumentParts:
 
         self.file = file
         self.assets: list[ParsedAsset] = []
+        self.data_tables: list[DataTable] = []
         self.charts = 0
         self.charts_unreadable = 0
         self.charts_empty = 0
@@ -2681,6 +2735,18 @@ def _xlsx_sheet_text(xml_payload: bytes, shared_strings: list[str]) -> str:
     table that only repeats what the row already says (_beyond_the_table).
     """
 
+    return _rows_text(_xlsx_sheet_rows(xml_payload, shared_strings))
+
+
+def _xlsx_sheet_rows(
+    xml_payload: bytes, shared_strings: list[str], dates: _XlsxDates | None = None
+) -> list[dict[int, str]]:
+    """A sheet's non-empty rows, each cell under its column (see _xlsx_sheet_text).
+
+    A number in a cell formatted as a date reads as the ISO date it stands
+    for (``dates``), not as its serial day number.
+    """
+
     root = ElementTree.fromstring(xml_payload)
     rows: list[dict[int, str]] = []
     for row in root.iter():
@@ -2696,18 +2762,164 @@ def _xlsx_sheet_text(xml_payload: bytes, shared_strings: list[str]) -> str:
                 column = next_column
             next_column = column + 1
             value = _xlsx_cell_text(cell, shared_strings)
+            if value and dates is not None and not cell.attrib.get("t"):
+                value = dates.text(cell.attrib.get("s"), value)
             if value:
                 cells[column] = value
         if cells:
             rows.append(cells)
+    return _beyond_the_table(rows) if rows else rows
+
+
+_XLSX_STYLES = "xl/styles.xml"
+# Built-in number formats that show a date (14-17, 22 and the East Asian
+# 27-36 and 50-58); those that show only a time are left as numbers.
+_XLSX_DATE_FORMATS = frozenset({14, 15, 16, 17, 22, *range(27, 37), *range(50, 59)})
+_XLSX_QUOTED_RE = re.compile(r'"[^"]*"|\[[^\]]*\]|\\.')
+_XLSX_DAY_ZERO = datetime(1899, 12, 30)
+_XLSX_1904_DAYS = 1462
+
+
+@dataclass(frozen=True)
+class _XlsxDates:
+    """Which cell styles show a date, and the day a workbook counts from."""
+
+    styles: frozenset[int]
+    date1904: bool = False
+
+    def text(self, style: str | None, value: str) -> str:
+        if style is None or not style.isdigit() or int(style) not in self.styles:
+            return value
+        try:
+            serial = float(value)
+            moment = _XLSX_DAY_ZERO + timedelta(
+                days=serial + (_XLSX_1904_DAYS if self.date1904 else 0)
+            )
+        except (ValueError, OverflowError):
+            return value
+        moment = moment.replace(microsecond=0)
+        return moment.date().isoformat() if moment.time() == time(0) else moment.isoformat()
+
+
+def _xlsx_dates(path: Path, archive: zipfile.ZipFile, has_styles: bool) -> _XlsxDates:
+    """The styles of a workbook whose number format shows a date."""
+
+    if not has_styles:
+        return _XlsxDates(frozenset())
+    root = ElementTree.fromstring(_read_zip_member(path, archive, _XLSX_STYLES))
+    custom: dict[int, str] = {}
+    formats: list[int] = []
+    for node in root.iter():
+        name = _local_name(node.tag)
+        if name == "numFmt" and node.attrib.get("numFmtId", "").isdigit():
+            custom[int(node.attrib["numFmtId"])] = node.attrib.get("formatCode", "")
+        elif name == "cellXfs":
+            formats = [
+                int(xf.attrib.get("numFmtId", "0") or 0)
+                for xf in node
+                if _local_name(xf.tag) == "xf"
+            ]
+    styles = frozenset(
+        index
+        for index, number_format in enumerate(formats)
+        if number_format in _XLSX_DATE_FORMATS
+        or (number_format in custom and _shows_date(custom[number_format]))
+    )
+    date1904 = False
+    if "xl/workbook.xml" in archive.namelist():
+        workbook = ElementTree.fromstring(_read_zip_member(path, archive, "xl/workbook.xml"))
+        date1904 = any(
+            _local_name(node.tag) == "workbookPr"
+            and node.attrib.get("date1904", "").lower() in {"1", "true"}
+            for node in workbook.iter()
+        )
+    return _XlsxDates(styles, date1904)
+
+
+def _shows_date(format_code: str) -> bool:
+    """Whether a custom number format shows a day or a year (an "m" alone may be minutes)."""
+
+    bare = _XLSX_QUOTED_RE.sub("", format_code).lower()
+    return "y" in bare or "d" in bare
+
+
+def _rows_text(rows: list[dict[int, str]]) -> str:
     if not rows:
         return ""
-    rows = _beyond_the_table(rows)
     first = min(min(cells) for cells in rows)
     return "\n".join(
         "\t".join(cells.get(column, "") for column in range(first, max(cells) + 1))
         for cells in rows
     )
+
+
+def _grid(rows: list[dict[int, str]]) -> list[list[str]]:
+    """Rows as lists of cells from the sheet's first used column."""
+
+    if not rows:
+        return []
+    first = min(min(cells) for cells in rows)
+    return [[cells.get(column, "") for column in range(first, max(cells) + 1)] for cells in rows]
+
+
+def _delimited_rows(text: str, suffix: str) -> list[list[str]]:
+    """A CSV or TSV file's rows; a CSV may use commas, semicolons, tabs or pipes.
+
+    The delimiter is the one that splits the file's first records into the
+    same number of fields most often - a semicolon file of decimal commas has
+    more commas than semicolons, but only its semicolons split it evenly -
+    and quoted fields keep the line breaks inside them.
+    """
+
+    delimiter = "\t" if suffix == ".tsv" else _delimiter(text)
+    return list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
+
+
+_DELIMITERS = (",", ";", "\t", "|")
+_DELIMITER_SAMPLE_RECORDS = 50
+_MIN_DELIMITED_FIELDS = 2
+
+
+def _delimiter(text: str) -> str:
+    sample = text[:200_000]
+    best: tuple[float, int, str] | None = None
+    for mark in _DELIMITERS:
+        reader = csv.reader(io.StringIO(sample, newline=""), delimiter=mark)
+        try:
+            widths = [len(row) for row in islice(reader, _DELIMITER_SAMPLE_RECORDS) if row]
+        except csv.Error:
+            continue
+        if not widths:
+            continue
+        width, count = Counter(widths).most_common(1)[0]
+        if width < _MIN_DELIMITED_FIELDS:
+            continue
+        # How evenly the mark splits the records, then into how many fields.
+        score = (count / len(widths), width, mark)
+        if best is None or score[:2] > best[:2]:
+            best = score
+    return best[2] if best else ","
+
+
+def _xlsx_sheet_titles(path: Path, archive: zipfile.ZipFile, members: list[str]) -> dict[str, str]:
+    """The name each worksheet part has in the workbook, as its tab shows it."""
+
+    names = set(archive.namelist())
+    workbook_name = "xl/workbook.xml"
+    relationships_name = "xl/_rels/workbook.xml.rels"
+    if workbook_name not in names or relationships_name not in names:
+        return {}
+    relationships = _office_relationships(path, archive, workbook_name, relationships_name)
+    root = ElementTree.fromstring(_read_zip_member(path, archive, workbook_name))
+    titles: dict[str, str] = {}
+    for node in root.iter():
+        if _local_name(node.tag) != "sheet":
+            continue
+        target = relationships.get(_office_document_relationship_id(node) or "")
+        title = node.attrib.get("name")
+        if target and title and target[0] in members:
+            titles[target[0]] = title
+    return titles
 
 
 # The rows that must use a column for it to be part of the table, and how often

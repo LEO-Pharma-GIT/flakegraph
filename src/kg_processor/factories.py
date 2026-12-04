@@ -316,7 +316,21 @@ def build_file_source(settings: Settings, *, content_hash: bool | None = None) -
 
 
 def build_ocr_provider(settings: Settings) -> OcrProvider:
-    """Build the configured OCR provider adapter."""
+    """Build the configured OCR provider adapter.
+
+    Any provider but the built-in parser is wrapped so data files reach the
+    built-in parser, the only one that keeps their tables.
+    """
+
+    if settings.ocr.provider == "builtin_text":
+        return _build_configured_ocr_provider(settings)
+    from kg_processor.adapters.ocr.data_routing import DataFileRoutingOcrProvider
+
+    return DataFileRoutingOcrProvider(_build_configured_ocr_provider(settings))
+
+
+def _build_configured_ocr_provider(settings: Settings) -> OcrProvider:
+    """Build the OCR provider the settings name, without data-file routing."""
 
     from kg_processor.adapters.ocr.fallback import FallbackOcrProvider
 

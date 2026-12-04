@@ -30,6 +30,11 @@ class NoTextReadError(RuntimeError):
     """
 
 
+# Files read for their tables, which only the built-in parser keeps: every
+# provider hands them to it (adapters/ocr/data_routing.py), so each provider
+# supports them.
+BUILTIN_DATA_SUFFIXES = frozenset({".csv", ".tsv"})
+
 OCR_SUPPORTED_SUFFIXES: dict[str, frozenset[str]] = {
     "builtin_text": frozenset(
         {
@@ -44,6 +49,8 @@ OCR_SUPPORTED_SUFFIXES: dict[str, frozenset[str]] = {
             ".pptm",
             ".ppt",
             ".xlsx",
+            ".csv",
+            ".tsv",
         }
     ),
     "tesseract_internal": frozenset(

@@ -43,6 +43,8 @@ SUPPORTED_SUFFIXES = {
     ".pptm",
     ".ppt",
     ".xlsx",
+    ".csv",
+    ".tsv",
 }
 # Object listings and downloads are independent per object, so the pool only
 # bounds how many transfers a single source may run at once.

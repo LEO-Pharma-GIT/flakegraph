@@ -475,7 +475,8 @@ configuration that turns the page off is refused when it loads.
 ## Documents, Datasets, And Images
 
 Each source file is a document, a dataset, or an image, by its type. A dataset -
-a spreadsheet or delimited table - is profiled from its name and opening rows:
+a spreadsheet or delimited table (`.xlsx`, `.csv`, `.tsv`) - is profiled from
+its name and opening rows:
 
 | Profile | Entity pass | Relation pass |
 | --- | --- | --- |
@@ -496,6 +497,77 @@ subject is the relation's source or its target - and a column the ontology
 cannot hold is turned away with its reason (`unknown_relation`,
 `relation_type_rules`, `no_subject`, ...). The profile event in the extraction
 trace records both the kept `columns` and the `rejected_columns`.
+
+### Data tables
+
+A sheet of records - one row per respondent, sample or sale, one column per
+variable - answers questions by counting, averaging and comparing its values,
+which no reading of its rows as text can do. Every worksheet and every CSV or
+TSV file is tested for this shape, without a model:
+
+- a header row among its first ten rows - the one whose records pass with the
+  most named columns, so title rows above it are passed over. A header names
+  at least two columns, repeats at most a fifth of its names (repeats are
+  numbered), and has no number for a name but a year; a column it leaves
+  blank that the body fills is kept as "column N";
+- at least 20 records, each column holding one kind of value (numbers, or
+  text) in 95% of its filled cells - all columns doing so but one in ten, in a
+  table of five or more;
+- few cells past the header's columns (2%), and fewer than half its columns
+  free text (a comment or quote column beside records is a `text` column);
+- no total or subtotal row and no rows of one label in the first column over
+  blocks of records, which mark a report whose rows would count twice; a chart
+  beside the records does not matter.
+
+Data files reach the built-in parser whichever OCR provider is configured
+(`adapters/ocr/data_routing.py`): an OCR service would read their pixels and
+lose their tables.
+
+Cells are read as people write them: blanks include "NA", "n/a", "-" and the
+like; numbers may carry a currency or percent sign and thousands separators, or
+use a decimal comma; a censored measurement ("<0.05") is no value in a numeric
+column; a number with a meaningful leading zero or more than 15 digits (a
+postcode, an order number) keeps its text; dates - ISO, day first with points,
+with slashes either way round once a column settles which, and Excel cells
+formatted as dates - become ISO dates in a `date` column. A delimited file's
+delimiter is the one that splits its first records into the same number of
+fields most often, and quoted fields keep their line breaks. A sheet that
+passes is kept as a **data table** (`data_tables`, `data_columns`,
+`data_values`; `KG_DATA_TABLE`, `KG_DATA_COLUMN`, `KG_DATA_VALUE`): each column
+with its role - `identifier`, `weight`, `flag` (a ticked option), `dimension` (a
+category or code), `measure`, or `text` - and its profile (how many rows
+answered, its range, its commonest values), and apart from it the column's
+values as JSON, in segments of 50,000 rows, so no stored value grows with the
+table and a question reads only the columns it uses.
+
+A codebook anywhere in the workbook explains it: a sheet with a column whose
+values are mostly the table's column names, an optional column of short
+whole-number codes, and text that either changes with the code (a value's
+label: 1 = Germany) or stays the same for the variable (its label and
+question). It gives each variable a row, or one per code - at most 60, each
+code once - and its texts are no dates, so a long table of records
+("timestamp, variable, value") is never taken for one.
+A column's role comes from its name and values: a survey weight is named as
+one ("weight", "final_weight", "wgt") and averages about one, an identifier is
+named as one or is a first column of unique values, a column named with a unit
+("dose_mg") is a measure, and a whole-number column of few values a code. Columns
+answering one question, or sharing a name's shortest common stem, form a group.
+
+A data table with at least 10,000 filled cells, half of them numbers - or with
+200,000 cells of any kind - is too large to read row by row: its page reads
+as a description of the table (its size, columns, labels, questions and codes)
+instead of its cells, and its codebook's page says it is one. Every other data
+table keeps its page as it was, so a small table's rows are still read for what
+they state, and is kept as data besides. Ask answers from a data table with two
+tools (`react/src/server/ask/data-tables.ts`): `findDataColumns` finds the
+columns a question is about, and `queryDataTable` evaluates a structured query -
+a count, share, mean, median, sum, minimum, maximum or distribution, over rows
+that pass filters, per group, weighted by the table's weight column when it has
+one. The query reads the values of just the columns it uses - from the graph's
+`data_values.parquet`, a row group at a time, or from `KG_DATA_VALUE` - and is
+evaluated over them in memory, the same way in every runtime; a loaded graph
+keeps the columns it read for the next question. Its answer states its
+definition and base (n); nothing a model writes runs as SQL.
 
 A worksheet is read row by row with each cell under its own column, an empty
 cell kept as an empty field. A row copied across the sheet - its cells repeated

@@ -2,8 +2,14 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { evidenceDocumentId, evidenceEntityId, evidenceRelationId } from "@/lib/evidence";
+import { parquetDataValues } from "./data-values";
 import { GraphCache } from "./graph-cache";
-import { attachRetrievalSource, isStructuredBlockKind, STRUCTURED_BLOCK_COLUMNS } from "./graph-retrieval";
+import {
+  attachDataTableRows,
+  attachRetrievalSource,
+  isStructuredBlockKind,
+  STRUCTURED_BLOCK_COLUMNS,
+} from "./graph-retrieval";
 import { capGraph } from "./graph-filter";
 import { GRAPH_REVIEW_ROW_LIMITS, type GraphDataset } from "./protocol/schema";
 import type { GraphLoadOptions } from "./protocol/runtime";
@@ -29,7 +35,17 @@ function datasetRows(dataset: GraphDataset): number {
 
 /** Changes whenever a graph's files are replaced, whichever format they are in. */
 async function graphVersion(directory: string): Promise<string> {
-  const files = ["nodes.parquet", "nodes.json", "edges.parquet", "edges.json", "run_report.json"];
+  const files = [
+    "nodes.parquet",
+    "nodes.json",
+    "edges.parquet",
+    "edges.json",
+    "run_report.json",
+    // A graph's data tables can be written again on their own (a data file re-ingested).
+    "data_tables.parquet",
+    "data_columns.parquet",
+    "data_values.parquet",
+  ];
   const stamps = await Promise.all(
     files.map(async (file) => {
       const found = await stat(path.join(directory, file)).catch(() => null);
@@ -170,6 +186,12 @@ async function readLocalGraph(directory: string, options: GraphLoadOptions): Pro
     attachRetrievalSource(dataset, {
       directory,
       blocks: blocks.filter((block) => isStructuredBlockKind(block.kind)),
+    });
+    // The data files' tables, for questions answered by aggregating them.
+    attachDataTableRows(dataset, {
+      tables: await readOptionalTable(directory, "data_tables"),
+      columns: await readOptionalTable(directory, "data_columns"),
+      values: parquetDataValues(path.join(directory, "data_values.parquet")),
     });
   }
   return dataset;

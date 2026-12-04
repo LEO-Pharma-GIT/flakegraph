@@ -154,11 +154,16 @@ class FallbackOcrProvider:
             and unspaced_page_ratio <= self.max_unspaced_page_ratio
             and interleaved_column_page_ratio <= self.max_interleaved_column_page_ratio
         )
-        if density_sufficient and text_coherent:
+        # A file the primary read as data is a data file: its tables, kept only
+        # by that parser, outweigh how sparse an empty sheet beside them makes
+        # its text look.
+        if primary.data_tables or (density_sufficient and text_coherent):
             return self._with_selection(
                 primary,
                 selected=self.primary_name,
-                reason="primary_text_sufficient",
+                reason=(
+                    "primary_read_data_tables" if primary.data_tables else "primary_text_sufficient"
+                ),
                 primary_character_count=character_count,
                 required_character_count=required,
                 sparse_page_count=sparse_page_count,

@@ -34,6 +34,11 @@ class DatasetTableManifest(BaseModel):
         return value
 
 
+# Tables a graph dataset gained after manifests were first published: an older
+# manifest lacks them, and reads them as empty.
+LATER_TABLES = frozenset({"data_tables", "data_columns", "data_values"})
+
+
 class GraphDatasetManifest(BaseModel):
     """Publish one complete immutable graph version as partitioned table metadata.
 
@@ -62,9 +67,15 @@ class GraphDatasetManifest(BaseModel):
         return value
 
     def table(self, name: str) -> DatasetTableManifest:
-        """Return a required logical table with a focused missing-table error."""
+        """Return a required logical table with a focused missing-table error.
+
+        A table added after a manifest was published (``LATER_TABLES``) reads
+        as empty in it: the run that published it had no such rows.
+        """
 
         try:
             return self.tables[name]
         except KeyError as exc:
+            if name in LATER_TABLES:
+                return DatasetTableManifest(name=name, row_count=0)
             raise ValueError(f"graph dataset manifest is missing table {name!r}") from exc

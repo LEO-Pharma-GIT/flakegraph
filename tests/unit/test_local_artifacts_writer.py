@@ -100,10 +100,11 @@ def test_local_artifacts_writer_keeps_previous_snapshot_on_failure(
         path: Path,
         rows: list[dict[str, object]],
         columns: list[str] | None = None,
+        row_group_rows: int | None = None,
     ) -> None:
         if path.name == "chunks.parquet":
             raise RuntimeError("simulated chunk write failure")
-        original_write_parquet(path, rows, columns)
+        original_write_parquet(path, rows, columns, row_group_rows)
 
     monkeypatch.setattr(local_artifacts, "_write_parquet", fail_on_chunks)
 

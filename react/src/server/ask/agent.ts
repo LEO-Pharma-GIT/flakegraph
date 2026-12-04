@@ -2,10 +2,12 @@ import "server-only";
 
 import { isStepCount, ToolLoopAgent } from "ai";
 import { AGENT_MAX_STEPS, ASK_ANSWER_BY_MS, ASK_ANSWER_MAX_OUTPUT_TOKENS } from "./constants";
+import { dataTableOverview, dataTableReminder, dataTablesNamed, graphDataTables } from "./data-tables";
 import { AskModelMissingError } from "./errors";
 import { budgetedTools, EvidenceBudget } from "./evidence-budget";
 import { answerModel, resolveAskModel } from "./model";
 import { classifyQuestion, scopeNote, spansDocuments } from "./question-scope";
+import { scopedDocumentIds } from "./scope";
 import { createAskTools, type AskQuestionContext, type AskToolSession } from "./tools";
 
 export { AskModelMissingError } from "./errors";
@@ -15,6 +17,8 @@ const ANSWER_NOW =
 // The steps after the first that still ask for the documents to be read, before
 // the model is left to choose: a few at most, each one tool call.
 const MAX_READ_ATTEMPTS = 3;
+// The tools that find and compute from a data table's columns.
+const DATA_TOOL_NAMES = ["findDataColumns", "queryDataTable"] as const;
 const READ_THE_DOCUMENT =
   "Read the document this question is about with readEachDocument: pass its documentId from the passages found, and the question as asked.";
 
@@ -28,6 +32,14 @@ export function createAskAgent(session: AskToolSession) {
   const question: AskQuestionContext = {};
   const tools = budgetedTools(createAskTools({ ...session, question }), budget);
   const startedAt = Date.now();
+  const data = graphDataTables(session.dataset);
+  const dataScope = data ? scopedDocumentIds(session.dataset, session.scope) : undefined;
+  const dataTables = data ? dataTableOverview(data, dataScope) : "";
+  let reminded = false;
+  // A step limited to one tool still offers the data tools when the graph has
+  // data tables: a question about a data file's numbers starts by finding its
+  // columns as readily as by reading.
+  const dataTools = dataTables ? DATA_TOOL_NAMES : [];
   const preferred = session.preferredMode
     ? `The operator selected retrieval mode "${session.preferredMode}". Pass that mode to searchGraph unless a different level is clearly required.`
     : "When you use searchGraph, omit mode so the planner can choose.";
@@ -41,7 +53,15 @@ Tools:
 - countDocuments: filters and counts documents by their cards' typed fields - who prepared them and for whom, which organizations they discuss or cite, places, year, sampled groups, type - with a count per value when grouped.
 - readEachDocument: reads several documents one by one for the same question. Use it whenever the answer spans documents: comparisons, "which", "how many", "all" or "every" questions, or a summary across them.
 - searchGraph, searchEntities, searchRelations, getNeighborhood, searchCommunities: the extracted entities, relations and community themes.
-- listDocuments, readDocumentEvidence, getEntityEvidence, getRelationEvidence: document ids and verbatim quotes for a known id.
+- listDocuments, readDocumentEvidence, getEntityEvidence, getRelationEvidence: document ids and verbatim quotes for a known id.${
+      dataTables
+        ? `
+- findDataColumns, queryDataTable: the data files' tables, one row per record - a respondent, sample, transaction or event. findDataColumns finds the columns a question is about; queryDataTable counts, averages, totals and compares their values.
+
+Data tables in this graph:
+${dataTables}`
+        : ""
+    }
 
 Rules:
 - Call at least one retrieval tool before answering. If a search finds nothing, search again with other words before concluding the graph does not say.
@@ -52,7 +72,12 @@ Rules:
 - Read the question in its plain sense, never more narrowly. A study qualifies when the documents show it did or covered what the question names, even as one part of a broader study or for one group among several; add no condition the question does not state. A question about what studies show together or consistently asks for what recurs across them, with their differences - not for identical results, or for one study that measured exactly that.
 - Give something as a reason for, cause of or effect of something else only when a document presents it so. What holds people back from starting, extending or adopting something is not a reason they stop it, a preference for an alternative is not a switch away, and a change reported without a reason has none: say so.
 - Documents that sit in one folder are usually one study, project or case. When a question counts studies, projects or cases, count folders, not files, list them, and say what you counted. When it counts or ranks documents by who prepared them, when, where or whom they sampled, take the number from countDocuments and name the documents. A total you state is the number of items you list: number the list, and count it again before you give the total.
-- If the documents do not contain the answer, say it is not in this graph. Never answer from general knowledge.
+- If the documents do not contain the answer, say it is not in this graph. Never answer from general knowledge.${
+      dataTables
+        ? `
+- When a question asks for a share, count, average, total or comparison across the rows a data table holds, compute it with queryDataTable after finding the columns with findDataColumns, and give the number with its base (n), what was counted and whether it is weighted. A question about raw data, respondents, records or measurements asks about a data table even when a report states a figure for it: compute the data's figure too. A report's own figure and the data's may differ: give both, each with its source. A table without a codebook has unlabelled codes; say so instead of guessing what a code means.`
+        : ""
+    }
 - Cite only what tools returned. Name entities exactly as returned. Keep answers concise.
 - Write only the final answer as text. Do not narrate your searches or plans.
 - A relation marked claimed is one its source claims or proposes, not an established finding; say so when your answer uses it.
@@ -77,7 +102,7 @@ Rules:
         const first = spansDocuments(question.scope) ? "readEachDocument" : question.scope.scope === "one_document" ? "searchPassages" : null;
         if (first) {
           return {
-            ...only(first),
+            ...only(first, dataTools),
             ...(note ? { messages: [...messages, { role: "user", content: note }] } : {}),
           };
         }
@@ -98,8 +123,23 @@ Rules:
           messages: [...messages, { role: "user", content: read }],
         };
       }
+      // A data file read as text shows its description, not its values, and
+      // finding its columns computes nothing: once the documents read or the
+      // columns found include a data table and no number has been computed
+      // from one, the agent is reminded once that it can be.
+      const inTime = !budget.spent && Date.now() - startedAt < ASK_ANSWER_BY_MS;
+      if (data && !reminded && inTime && stepNumber < AGENT_MAX_STEPS - 2) {
+        // Calls that ran: one the step did not offer is refused, and computes nothing.
+        const results = steps.flatMap((step) => step.toolResults.map((result) => ({ toolName: String(result.toolName), output: result.output })));
+        const calls = results.map((result) => result.toolName);
+        const tables = dataTablesNamed(data, results, dataScope);
+        if (tables.length > 0 && !calls.includes("queryDataTable")) {
+          reminded = true;
+          return { model: writer, messages: [...messages, { role: "user", content: dataTableReminder(tables) }] };
+        }
+      }
       const lastStep = stepNumber >= AGENT_MAX_STEPS - 1;
-      if (!lastStep && !budget.spent && Date.now() - startedAt < ASK_ANSWER_BY_MS) {
+      if (!lastStep && inTime) {
         return { model: writer };
       }
       return { model: writer, toolChoice: "none", messages: [...messages, { role: "user", content: ANSWER_NOW }] };
@@ -109,14 +149,15 @@ Rules:
 
 
 /**
- * A step that must call one tool is offered only that tool and required to
- * call one. An engine may stream past a forced choice, as vLLM does for some
+ * A step that must call one tool is offered only that tool - and, on a first
+ * step in a graph with data tables, the tools that compute from them - and
+ * required to call one. An engine may stream past a forced choice, as vLLM does for some
  * models, and call a tool it was not offered, which still runs; required to
  * call that one by name, the stream would also report the step as failed, and
  * the answer lose its check.
  */
-function only<T extends string>(toolName: T) {
-  return { toolChoice: "required" as const, activeTools: [toolName] };
+function only<T extends string>(toolName: T, also: readonly T[] = []) {
+  return { toolChoice: "required" as const, activeTools: [toolName, ...also] };
 }
 
 /** The text of the last thing the user said, which is the question being answered. */

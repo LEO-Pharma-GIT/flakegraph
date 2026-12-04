@@ -857,9 +857,10 @@ describe("Snowflake preflight", () => {
 
 describe("Snowflake graph deletion", () => {
   const stateRoot = () => mkdtemp(path.join(tmpdir(), "fg-snow-delete-"));
-  const deleting = (uploadPrefix: string, status = "SUCCEEDED") =>
+  const deleting = (uploadPrefix: string, status = "SUCCEEDED", tables: readonly string[] = GRAPH_DATA_TABLES) =>
     new RecordingSql([
       OWNED_BY_ALICE,
+      ["SHOW TABLES", tables.map((name) => ({ name }))],
       ["UNION ALL", [{ table_name: "KG_NODE", row_count: 97 }, { table_name: "KG_EDGE", row_count: 0 }]],
       [
         "stage_prefix",
@@ -882,6 +883,15 @@ describe("Snowflake graph deletion", () => {
     expect(removed).toEqual({ KG_NODE: 97, runs: 1, uploads: 1 });
     const cleared = sql.texts.filter((text) => text.startsWith("DELETE FROM ")).map((text) => text.split(" ")[2]);
     expect(new Set(cleared)).toEqual(new Set(GRAPH_DATA_TABLES));
+  });
+
+  it("leaves out a graph table the schema does not have yet", async () => {
+    const older = GRAPH_DATA_TABLES.filter((table) => !table.startsWith("KG_DATA_"));
+    const sql = deleting("app/ALICE/run-1", "SUCCEEDED", older);
+    await Effect.runPromise(runtime(sql, viewer("ALICE"), { stateRoot: await stateRoot() }).deleteGraph("graph-1"));
+    const cleared = sql.texts.filter((text) => text.startsWith("DELETE FROM ")).map((text) => text.split(" ")[2]);
+    expect(new Set(cleared)).toEqual(new Set(older));
+    expect(sql.texts.find((text) => text.includes("UNION ALL"))).not.toContain("KG_DATA_");
   });
 
   it("also removes the run's uploaded documents and job service", async () => {

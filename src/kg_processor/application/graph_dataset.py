@@ -52,6 +52,10 @@ class GraphDatasetReader:
             pages=rows["pages"],
             blocks=rows["blocks"],
             assets=rows["assets"],
+            # A dataset published before data tables existed has none.
+            data_tables=rows.get("data_tables", []),
+            data_columns=rows.get("data_columns", []),
+            data_values=rows.get("data_values", []),
             chunks=[Chunk.model_validate(row) for row in rows["chunks"]],
             nodes=[GraphNode.model_validate(row) for row in rows["nodes"]],
             edges=[GraphEdge.model_validate(row) for row in rows["edges"]],
