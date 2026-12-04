@@ -17,6 +17,9 @@ const ANSWER_NOW =
 // The steps after the first that still ask for the documents to be read, before
 // the model is left to choose: a few at most, each one tool call.
 const MAX_READ_ATTEMPTS = 3;
+// A question that asks for a number: a count, share, average or sample size.
+const NUMBER_QUESTION =
+  /\b(how many|how much|number of|share|percent|percentage|proportion|average|mean|median|total|count|sample size|n\s*=|respondents?)\b|%/i;
 // The tools that find and compute from a data table's columns.
 const DATA_TOOL_NAMES = ["findDataColumns", "queryDataTable"] as const;
 const READ_THE_DOCUMENT =
@@ -132,10 +135,12 @@ Rules:
         // Calls that ran: one the step did not offer is refused, and computes nothing.
         const results = steps.flatMap((step) => step.toolResults.map((result) => ({ toolName: String(result.toolName), output: result.output })));
         const calls = results.map((result) => result.toolName);
-        const tables = dataTablesNamed(data, results, dataScope);
+        // A report's figure is checked against its data for a question about numbers.
+        const quantitative = Boolean(question.scope?.counts) || NUMBER_QUESTION.test(question.asked ?? "");
+        const tables = dataTablesNamed(data, results, dataScope, { quantitative });
         if (tables.length > 0 && !calls.includes("queryDataTable")) {
           reminded = true;
-          return { model: writer, messages: [...messages, { role: "user", content: dataTableReminder(tables) }] };
+          return { model: writer, messages: [...messages, { role: "user", content: dataTableReminder(tables, data, dataScope) }] };
         }
       }
       const lastStep = stepNumber >= AGENT_MAX_STEPS - 1;

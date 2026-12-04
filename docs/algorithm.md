@@ -602,6 +602,27 @@ the writer, which folds it into `data_tables` (`description`, `grain`,
 `data_columns` (`description`, `unit`) on every engine. A table whose call
 fails keeps its rules' model.
 
+A data table is **linked** to the rest of the graph when Ask loads it
+(`react/src/server/ask/data-links.ts`). A raw data export and the reports
+written from it rarely share a folder, but they share the distinctive words of
+their names - a product, a client, a study code. The words of a document's file
+name (without its extension) and of its own folder's name are compared with the
+table's file's; generic words in several languages, years and short numbers do
+not count, and codes of four or more digits do. A document is linked when the
+words it shares weigh at least ln 5 - each weighted by the log of how many
+folders there are over how many have it: one word at most a fifth of the
+folders have, or two more common ones together - and the table's folder
+neighbours are linked too; other data files are not. A graph entity is linked
+when its name or an alias is one of the table's value labels, text values or
+column labels, unless that is an answer any survey has ("Yes", "Other",
+"Female") or labels three or more tables. Links name documents by the id the
+graph gives them. findDataColumns names a table's linked documents and
+entities; the agent's table list only counts them; an asker's document scope
+leaves out the documents outside it and every entity. Reading a linked document
+- read or cited, not only considered - reminds the agent, for a question about
+numbers, that the figures it states can be computed from the table, to be
+given beside the report's.
+
 Ask answers from a data table with two
 tools (`react/src/server/ask/data-tables.ts`): `findDataColumns` finds the
 columns a question is about, and `queryDataTable` evaluates a structured query -
