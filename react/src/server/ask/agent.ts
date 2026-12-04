@@ -59,7 +59,7 @@ Tools:
 - listDocuments, readDocumentEvidence, getEntityEvidence, getRelationEvidence: document ids and verbatim quotes for a known id.${
       dataTables
         ? `
-- findDataColumns, queryDataTable: the data files' tables, one row per record - a respondent, sample, transaction or event. findDataColumns finds the columns a question is about; queryDataTable counts, averages, totals and compares their values.
+- findDataColumns, queryDataTable, sqlDataTables: the data files' tables, one row per record - a respondent, sample, transaction or event. findDataColumns finds the columns a question is about; queryDataTable counts, averages, totals and compares their values; sqlDataTables runs one read-only SELECT for what queryDataTable cannot express (a ratio, a cross-tabulation of three columns, a join).
 
 Data tables in this graph:
 ${dataTables}`

@@ -645,7 +645,25 @@ a count, share, mean, median, sum, minimum, maximum or distribution, over rows
 that pass filters, per group, weighted by the table's weight column when it has
 one; a query may instead `use` a measure the table's model names, adding its
 own filters and groups. Both tools show a table's description, grain, time and
-key columns and named measures, and a column's unit and inferred description. The query reads the values of just the columns it uses - from the graph's
+key columns and named measures, and a column's unit and inferred description. A third tool, `sqlDataTables`
+(`react/src/server/ask/data-sql.ts`), runs one read-only SELECT the model
+writes, for what the structured query cannot express - a ratio of columns, a
+cross-tabulation of three, a join of two tables. It runs in a process of its
+own (`data-sql-worker.mjs`) holding an in-memory DuckDB, created shut off from
+files, the network and extensions with its configuration locked, and given none
+of the console's environment. DuckDB's parser first checks that the query is
+one SELECT over the data tables the question's scope allows, by the SQL names
+findDataColumns gives them (a name that is no such name is refused, so no file
+is read as a table), and calls no table function; then only the columns it
+names are loaded, typed as the structured query reads them - a number column's
+values that write no number are blank, a date is a timestamp - and the query
+runs under a cap of 200 rows and 40 columns and 15 seconds. The columns are sent
+a run of rows at a time, straight into DuckDB, at most 20 million values and
+about 400 MB of them. DuckDB's own memory limit does not count every value a
+query builds, so the console measures the process and ends it past 1.5 GB
+(`FLAKEGRAPH_ASK_SQL_MEMORY_MB`), past its time, or when the question is
+stopped; at most two run at once, and a query waits at most 30 seconds for one. A coded column's labels are the column "<name> (label)". The
+result shows the SQL that computed it. The structured query reads the values of just the columns it uses - from the graph's
 `data_values.parquet`, a row group at a time, or from `KG_DATA_VALUE` - and is
 evaluated over them in memory, the same way in every runtime; a loaded graph
 keeps the columns it read for the next question. Its answer states its

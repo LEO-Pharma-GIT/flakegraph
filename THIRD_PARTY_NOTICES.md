@@ -137,6 +137,7 @@ The console is a Next.js application. Its direct runtime dependencies, from
 | `next`, `react`, `react-dom` | MIT |
 | `@ai-sdk/azure`, `@ai-sdk/openai`, `@ai-sdk/provider`, `@ai-sdk/react`, `ai` | Apache-2.0 |
 | `@effect/platform`, `@effect/platform-node`, `effect` | MIT |
+| `@duckdb/node-api`, `@duckdb/node-bindings` (with the DuckDB library) | MIT | In-memory sandbox for Ask's read-only SQL over data tables |
 | `@hookform/resolvers`, `react-hook-form` | MIT |
 | `@kubernetes/client-node` | Apache-2.0 |
 | `@tanstack/react-query` | MIT |
