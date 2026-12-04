@@ -47,6 +47,10 @@ from kg_processor.application.snowflake_schema import (
     render_snowflake_schema_sql,
     split_sql_statements,
 )
+from kg_processor.application.snowflake_semantic_views import (
+    existing_table_ids,
+    publish_semantic_views,
+)
 from kg_processor.domain.graph import GraphWriteBatch
 
 _UNSAFE_STAGE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_.$=-]+")
@@ -181,9 +185,13 @@ class SnowflakeBulkWriter:
                         raise ValueError("publication requires an identity and positive generation")
                     ensure_publication_fence(cursor)
 
+                # The tables that were there before, once the publication commits.
+                committed: list[list[str]] = []
+
                 def commit() -> None:
                     """Publish only after the caller validates the durable lease."""
 
+                    previous = existing_table_ids(cursor, batch)
                     with snowflake_transaction(connection) as transaction:
                         if (
                             generation is not None
@@ -211,8 +219,15 @@ class SnowflakeBulkWriter:
                             transaction.execute(sql, params)
                         for sql, params in build_node_reconciliation_statements(batch):
                             transaction.execute(sql, params)
+                    committed.append(previous)
 
                 yield commit
+                # Its data tables as Snowflake tables and semantic views, once
+                # the rows they are built from are committed and the caller has
+                # released whatever it held while committing (a publication's
+                # locks): building them can take minutes.
+                if committed:
+                    publish_semantic_views(cursor, batch, committed[0])
         finally:
             best_effort_remove_stage_prefix(cursor, connection, self.bulk_stage, prefix)
             cursor.close()

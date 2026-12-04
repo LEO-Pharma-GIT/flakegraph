@@ -602,6 +602,21 @@ the writer, which folds it into `data_tables` (`description`, `grain`,
 `data_columns` (`description`, `unit`) on every engine. A table whose call
 fails keeps its rules' model.
 
+On Snowflake each data table is also built as a table of rows
+(`KG_DT_<id>`) and a **semantic view** (`KG_SV_<id>`) for Cortex Analyst and BI
+tools (`application/snowflake_semantic_views.py`), after the graph's rows are
+committed: the table is built inside Snowflake from `KG_DATA_VALUE`, with at
+most 400 columns - its keys, weight and time column and the columns its named
+measures use first, then categories, quantities and dates, the most answered
+first (every column stays in `KG_DATA_VALUE` for Ask). The view's facts are
+its number columns, its dimensions its categories (a coded column by its
+codebook's labels), dates and texts, and its metrics a weighted row count and
+its named measures, computed as Ask computes them - a share over the rows that
+answered or, for a ticked option, over every row, weighted by the table's
+weight column. A table whose build fails is logged and leaves the graph as
+written; a table its file no longer has is dropped with its view, and deleting
+a graph drops them all.
+
 A data table is **linked** to the rest of the graph when Ask loads it
 (`react/src/server/ask/data-links.ts`). A raw data export and the reports
 written from it rarely share a folder, but they share the distinctive words of
