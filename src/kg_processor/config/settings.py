@@ -541,6 +541,10 @@ class GraphSettings(_SettingsModel):
     # its summary, written from at most this much of its text.
     document_cards: bool = True
     document_card_characters: int = Field(default=48_000, gt=0)
+    # A semantic model per data table - what it records, its grain, time and
+    # key columns, column descriptions and named measures - from one model call
+    # over its columns (application.data_table_models).
+    data_table_models: bool = True
     # A compact window keeps the structured extraction task exhaustive. Larger
     # section-sized requests reduce provider calls, but on scientific papers they
     # omit substantial entities and relations even when the response remains

@@ -83,6 +83,12 @@ _DATA_TABLE_COLUMNS = [
     "column_count",
     "codebook",
     "described",
+    "description",
+    "grain",
+    "time_column",
+    "key_columns_json",
+    "measures_json",
+    "model_source",
 ]
 _DATA_COLUMN_COLUMNS = [
     "id",
@@ -97,6 +103,8 @@ _DATA_COLUMN_COLUMNS = [
     "type",
     "role",
     "value_labels_json",
+    "description",
+    "unit",
     "profile_json",
 ]
 _DATA_VALUE_COLUMNS = [

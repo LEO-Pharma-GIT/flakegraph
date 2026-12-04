@@ -469,6 +469,71 @@ describe("verification cases", () => {
   });
 });
 
+describe("semantic model", () => {
+  function modelled(): DataTables {
+    return dataTablesFromRows(
+      [
+        {
+          id: "t1",
+          file_id: "f1",
+          document_id: "f1",
+          name: "Visits",
+          row_count: 8,
+          description: "Clinic visits in March, one row per visit.",
+          grain: "visit",
+          time_column: "visited",
+          key_columns_json: '["visit_id"]',
+          measures_json: JSON.stringify([
+            { name: "North visits", description: "Visits in the north.", measure: "count", columns: [], filters: [{ column: "region", op: "in", values: ["North"] }] },
+            { name: "Alpha share", description: "Share recommending Alpha.", measure: "share", columns: ["Q5_alpha"] },
+            { name: "broken", description: "Not a measure.", measure: "guess", columns: [] },
+          ]),
+          model_source: "model",
+        },
+      ],
+      [
+        { id: "c0", table_id: "t1", position: 0, name: "region", type: "number", role: "dimension", value_labels_json: '{"1":"North","2":"South","3":"East"}', profile_json: profileOf(REGION) },
+        { id: "c1", table_id: "t1", position: 1, name: "Q5_alpha", type: "number", role: "flag", profile_json: profileOf(TICKED) },
+        { id: "c2", table_id: "t1", position: 2, name: "mins", type: "number", role: "measure", description: "Minutes the visit took", unit: "min", profile_json: profileOf(VISITS) },
+      ],
+      memorySource({ c0: REGION, c1: TICKED, c2: VISITS }),
+    )!;
+  }
+
+  it("describes a table by its model and lists its named measures", () => {
+    const { text } = findDataColumns(modelled(), { query: "minutes visit took" });
+
+    expect(text).toContain(
+      'Model of the table (inferred from its columns - check against the values): "Clinic visits in March, one row per visit."; one row per visit; time column visited; key visit_id.',
+    );
+    expect(text).toContain('Measures proposed from its columns (pass as use; check what each counts): "North visits" - Visits in the north.');
+    expect(text).not.toContain("broken");
+    expect(text).toContain("mins [measure, min] | (inferred) Minutes the visit took");
+  });
+
+  it("runs a named measure with the query's own groups and filters", async () => {
+    const north = await queryDataTable(modelled(), { table: "t1", use: "north visits" });
+    expect(north.rows[0]!.result).toBe(3);
+
+    const share = await queryDataTable(modelled(), { table: "t1", use: "Alpha share", groupBy: ["region"] });
+    expect(share.rows.map((row) => [row.group.region, row.count])).toEqual([
+      ["North (1)", 1],
+      ["South (2)", 2],
+      ["East (3)", 0],
+    ]);
+
+    await expect(queryDataTable(modelled(), { table: "t1", use: "nothing" })).rejects.toThrow(/names no measure "nothing". It names "North visits", "Alpha share"/);
+    await expect(queryDataTable(modelled(), { table: "t1" })).rejects.toThrow(/Give a measure/);
+    await expect(queryDataTable(modelled(), { table: "t1", use: "North visits", measure: "mean", columns: ["mins"] })).rejects.toThrow(/is a count/);
+    // A flag's share moved to a coded column has no values to count.
+    await expect(queryDataTable(modelled(), { table: "t1", use: "Alpha share", columns: ["region"] })).rejects.toThrow(/needs the values/);
+    // The query's own filter on a column replaces the measure's.
+    const south = await queryDataTable(modelled(), { table: "t1", use: "North visits", filters: [{ column: "region", op: "in", values: ["South"] }] });
+    expect(south.rows[0]!.result).toBe(3);
+    expect(south.definition).toContain('measure "North visits" (proposed from the columns), as count of rows');
+  });
+});
+
 describe("graph documents", () => {
   it("names a table's document by the id the graph gives it", async () => {
     const { graphDataTables } = await import("./data-tables");

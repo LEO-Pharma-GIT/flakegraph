@@ -73,6 +73,8 @@ class FakeLlmProvider:
             payload = _fake_description_batch_payload(input_payload)
         elif request.task_name == "community_report_batch":
             payload = _fake_community_batch_payload(input_payload)
+        elif request.task_name == "data_table_model":
+            payload = _fake_data_table_model_payload(input_payload)
         else:
             payload = _empty_payload_for_schema(request.json_schema)
         return StructuredCompletionResult(
@@ -373,4 +375,34 @@ def _empty_payload_for_schema(schema: dict[str, Any]) -> dict[str, Any]:
         str(name): []
         for name, definition in properties.items()
         if isinstance(definition, dict) and definition.get("type") == "array"
+    }
+
+
+def _fake_data_table_model_payload(input_payload: dict[str, Any]) -> dict[str, Any]:
+    """Describe a data table from its name and size, as a model would from its columns."""
+
+    columns = [item for item in input_payload.get("columns") or [] if isinstance(item, dict)]
+    names = [str(item.get("name")) for item in columns if item.get("name")]
+    return {
+        "description": (
+            f"Data table {input_payload.get('table')} of {input_payload.get('rows')} rows "
+            f"in {input_payload.get('file_name')}."
+        ),
+        "grain": "row",
+        "time_column": "",
+        "key_columns": [],
+        "columns": [],
+        "measures": [
+            {
+                "name": "rows",
+                "description": "How many rows the table holds.",
+                "measure": "count",
+                "columns": [],
+                "values": [],
+                "filters": [],
+                "base": "",
+            }
+        ]
+        if names
+        else [],
     }

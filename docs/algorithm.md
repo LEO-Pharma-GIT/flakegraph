@@ -581,12 +581,35 @@ A data table with at least 10,000 filled cells, half of them numbers - or with
 as a description of the table (its size, columns, labels, questions and codes)
 instead of its cells, and its codebook's page says it is one. Every other data
 table keeps its page as it was, so a small table's rows are still read for what
-they state, and is kept as data besides. Ask answers from a data table with two
+they state, and is kept as data besides.
+
+Each data table has a **semantic model** (`application/data_table_models.py`).
+Rules give it what its columns settle: a date column, or a dimension named as a
+time or wave, as its time column; its identifiers as its keys; the unit a
+column's name carries (`dose_mg`). One structured model call per table
+(`graph.data_table_models`, on by default) adds the rest from the columns'
+names, labels, questions and profiles - a wide table's columns listed group by
+group: a description of what the table records, its grain (what one row is),
+short descriptions and units of cryptic columns, a column's role moved between
+category and quantity where its values show it, and up to twelve named
+measures (a count, share, mean... with its columns, values and filters). Every
+name it gives is checked against the table and anything that does not fit is
+dropped; it never labels a code, and codebook labels always win. The call is
+made where a dataset's profile is - after parsing on a local or Snowflake run,
+in the document-context stage on the fleet - and travels as a trace event to
+the writer, which folds it into `data_tables` (`description`, `grain`,
+`time_column`, `key_columns_json`, `measures_json`, `model_source`) and
+`data_columns` (`description`, `unit`) on every engine. A table whose call
+fails keeps its rules' model.
+
+Ask answers from a data table with two
 tools (`react/src/server/ask/data-tables.ts`): `findDataColumns` finds the
 columns a question is about, and `queryDataTable` evaluates a structured query -
 a count, share, mean, median, sum, minimum, maximum or distribution, over rows
 that pass filters, per group, weighted by the table's weight column when it has
-one. The query reads the values of just the columns it uses - from the graph's
+one; a query may instead `use` a measure the table's model names, adding its
+own filters and groups. Both tools show a table's description, grain, time and
+key columns and named measures, and a column's unit and inferred description. The query reads the values of just the columns it uses - from the graph's
 `data_values.parquet`, a row group at a time, or from `KG_DATA_VALUE` - and is
 evaluated over them in memory, the same way in every runtime; a loaded graph
 keeps the columns it read for the next question. Its answer states its

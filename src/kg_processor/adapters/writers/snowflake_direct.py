@@ -113,6 +113,12 @@ TABLE_COLUMNS: dict[str, tuple[ColumnSpec, ...]] = {
         ColumnSpec("COLUMN_COUNT"),
         ColumnSpec("CODEBOOK"),
         ColumnSpec("DESCRIBED"),
+        ColumnSpec("DESCRIPTION"),
+        ColumnSpec("GRAIN"),
+        ColumnSpec("TIME_COLUMN"),
+        ColumnSpec("KEY_COLUMNS_JSON"),
+        ColumnSpec("MEASURES_JSON"),
+        ColumnSpec("MODEL_SOURCE"),
     ),
     "KG_DATA_COLUMN": (
         ColumnSpec("ID"),
@@ -127,6 +133,8 @@ TABLE_COLUMNS: dict[str, tuple[ColumnSpec, ...]] = {
         ColumnSpec("TYPE"),
         ColumnSpec("ROLE"),
         ColumnSpec("VALUE_LABELS_JSON"),
+        ColumnSpec("DESCRIPTION"),
+        ColumnSpec("UNIT"),
         ColumnSpec("PROFILE_JSON"),
     ),
     "KG_DATA_VALUE": (

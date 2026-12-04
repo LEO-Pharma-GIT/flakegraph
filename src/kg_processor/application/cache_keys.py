@@ -163,7 +163,8 @@ def build_extraction_cache_key(
     # tuning or schema changes while keeping credential rotation cache-neutral.
     options_hash = _hash_payload(
         {
-            "graph_settings": graph_settings.model_dump(mode="json"),
+            # Data table models are cached per call and change no extraction.
+            "graph_settings": graph_settings.model_dump(mode="json", exclude={"data_table_models"}),
             "extractor_settings": (extractor_settings or ExtractorSettings()).model_dump(
                 mode="json"
             ),
