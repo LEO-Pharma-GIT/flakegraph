@@ -290,7 +290,9 @@ def data_column_rows(
                     "value_labels_json": json.dumps(column.value_labels, ensure_ascii=False),
                     "description": None,
                     "unit": column_unit(column),
-                    "profile_json": json.dumps(column_profile(column.values), ensure_ascii=False),
+                    "profile_json": json.dumps(
+                        column_profile(column.values, column.spellings), ensure_ascii=False
+                    ),
                 }
             )
     return rows
