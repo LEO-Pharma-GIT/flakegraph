@@ -33,7 +33,12 @@ given values (give the values as codes or labels the column has), or a mean,
 median, sum, minimum or maximum of a measure column, with filters where the
 measure is defined on a subset. Name each plainly ("share prescribing oral JAK
 inhibitors", "total revenue") and describe it in one sentence. Give no measure
-the columns cannot compute.
+the columns cannot compute. Name and describe a measure only by what its
+columns' labels, questions and codes say: a column with none of them keeps its
+own name ("mean of QI08"), never a meaning or unit you guess. A grid's columns
+differ by what their labels add to the shared question (a therapy, a severity,
+a segment): build a measure from the column whose label says what the measure
+names, and name what that label says.
 
 Use only the listed column names, exactly as written. Leave out anything the
 input does not show.
