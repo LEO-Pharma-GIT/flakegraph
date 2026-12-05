@@ -43,6 +43,9 @@ class DataColumn(BaseModel):
     role: ColumnRole
     # What each coded value stands for: {"1": "Germany", "2": "Switzerland"}.
     value_labels: dict[str, str] = Field(default_factory=dict)
+    # Spellings of one value merged into the one its rows say most often:
+    # {"Germany": ["DE"]} when a column writes Germany both ways.
+    spellings: dict[str, list[str]] = Field(default_factory=dict)
     values: list[DataValue] = Field(default_factory=list)
 
 

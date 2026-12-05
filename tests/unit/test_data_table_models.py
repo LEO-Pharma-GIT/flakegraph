@@ -283,3 +283,41 @@ def test_a_table_prepared_before_models_is_given_its_rules(tmp_path: Path) -> No
     assert tables[0]["time_column"] == "visit_date"
     assert json.loads(tables[0]["key_columns_json"]) == ["visit_id"]
     assert tables[0]["model_source"] == "rules"
+
+
+def test_a_measure_on_a_question_few_rows_answered_says_so(tmp_path: Path) -> None:
+    lines = ["case_id,site,asked_late"]
+    lines += [f"C{row},{['North', 'South'][row % 2]},{'1' if row < 8 else ''}" for row in range(40)]
+    path = tmp_path / "cases.csv"
+    path.write_text("\n".join(lines) + "\n")
+    file = LocalFileSource(path).list_files()[0]
+    artifacts = build_document_artifacts(
+        "g1", file, BuiltinTextOcrProvider().parse(file, OcrOptions()), "ocr", False
+    )
+    [table] = artifacts.data_tables
+    measure = {"measure": "share", "values": [], "filters": [], "base": "answered"}
+    payload = {
+        "description": "Cases by site.",
+        "measures": [
+            {
+                **measure,
+                "name": "late share",
+                "description": "Share asked late",
+                "columns": ["asked_late"],
+            },
+            {
+                **measure,
+                "name": "cases",
+                "description": "Cases.",
+                "measure": "count",
+                "columns": [],
+            },
+        ],
+    }
+
+    model = json.loads(model_event(payload, table, artifacts.data_columns)["model_json"])
+
+    descriptions = {item["name"]: item["description"] for item in model["measures"]}
+    # Eight of forty rows answered: a share of them, said so.
+    assert descriptions["late share"] == "Share asked late. Answered by 8 of 40 rows."
+    assert descriptions["cases"] == "Cases."

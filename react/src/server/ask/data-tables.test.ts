@@ -30,7 +30,7 @@ function memorySource(values: Record<string, DataValue[]>, read: string[][] = []
 }
 
 /** A column's stored profile, as ingestion computes it. */
-function profileOf(values: DataValue[]): string {
+function profileOf(values: DataValue[], spellings?: Record<string, string[]>): string {
   const present = values.filter((value) => value !== null);
   const numbers = present.filter((value): value is number => typeof value === "number");
   const counts = new Map<string, number>();
@@ -44,6 +44,7 @@ function profileOf(values: DataValue[]): string {
     max: numbers.length ? Math.max(...numbers) : null,
     mean: numbers.length ? numbers.reduce((a, b) => a + b, 0) / numbers.length : null,
     top: [...counts].sort((a, b) => b[1] - a[1]).slice(0, 12),
+    ...(spellings ? { spellings } : {}),
   });
 }
 
@@ -55,6 +56,7 @@ interface ColumnSpec {
   labels?: Record<string, string>;
   label?: string;
   question?: string;
+  spellings?: Record<string, string[]>;
 }
 
 /** Data tables of one table "t1" from its columns, values kept in a memory source. */
@@ -72,7 +74,7 @@ function tables(rowCount: number, specs: ColumnSpec[], read: string[][] = []): D
       question: spec.question ?? null,
       group_name: null,
       value_labels_json: JSON.stringify(spec.labels ?? {}),
-      profile_json: profileOf(spec.values),
+      profile_json: profileOf(spec.values, spec.spellings),
     })),
     memorySource(Object.fromEntries(specs.map((spec) => [spec.id, spec.values])), read),
   )!;
@@ -300,6 +302,14 @@ describe("review cases", () => {
       /no single code for "very" \(it matches 2 labels\).*1 = Very dissatisfied/,
     );
     await expect(queryDataTable(data, { table: "t1", measure: "share", columns: ["satisfaction"], values: ["Top 2 box"] })).rejects.toThrow(DataQueryError);
+  });
+
+  it("takes a spelling ingestion merged for the value it was merged into, and shows the merge", async () => {
+    const data = tables(4, [{ id: "c", name: "country", role: "dimension", values: ["DE", "DE", "France", "DE"], spellings: { DE: ["Germany"] } }]);
+
+    const germany = await queryDataTable(data, { table: "t1", measure: "count", filters: [{ column: "country", op: "in", values: ["Germany"] }] });
+    expect(germany.rows[0]!.result).toBe(3);
+    expect(findDataColumns(data, { query: "country" }).text).toContain("merged spellings: Germany counted as DE");
   });
 
   it("matches text without regard to case, and says when a value is in no row", async () => {
