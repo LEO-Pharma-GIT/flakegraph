@@ -983,7 +983,7 @@ test.describe("snowflake sharing", () => {
     await confirmEnvironmentIfNeeded(page);
     await expect(page.getByLabel("Stage", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Sample pack", exact: true })).toHaveCount(0);
-    await expect(page.getByLabel("LLM model")).toHaveValue("mistral-large2");
+    await expect(page.getByLabel("LLM model")).toHaveValue("claude-sonnet-5-5");
     await page.getByLabel("Display name").fill("Snowflake smoke");
     await chooseSource(page, "Upload");
     await page.getByLabel("Upload documents", { exact: true }).setInputFiles({

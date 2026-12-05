@@ -100,11 +100,13 @@ describe("a question that spans documents", () => {
     strays = 2;
     const result = await createAskAgent({ dataset }).stream({ prompt: "Which studies surveyed growers?" });
     const errors = [];
-    for await (const part of result.fullStream) if (part.type === "error") errors.push(part);
+    for await (const part of result.fullStream) if (part.type === "error" || part.type === "tool-error") errors.push(part);
     const [steps, text] = [await result.steps, await result.text];
 
-    // Nothing failed: the answer the stray calls lead to is still checked.
+    // Nothing failed: the stray calls ran, and the answer they lead to is still checked.
     expect(errors).toEqual([]);
+    const ran = steps.flatMap((step) => step.toolResults.map((result) => result.toolName));
+    expect(ran.filter((name) => name === "listDocuments")).toHaveLength(2);
 
     const forced = calls.filter((call) => call.toolChoice?.type === "required").map((call) => call.tools?.map((tool) => tool.name));
     expect(forced).toEqual([["readEachDocument"], ["readEachDocument"], ["readEachDocument"]]);
@@ -122,6 +124,20 @@ describe("a question that spans documents", () => {
     const read = JSON.stringify(result.steps[0]?.toolResults);
     expect(read).not.toContain("GRAPH_DOCUMENT_SCOPE_MISMATCH");
     expect(read).toContain("Read 1 document");
+  });
+
+  it("reads the documents a model names in a list it sent as JSON text", async () => {
+    calls.length = 0;
+    classification = JSON.stringify({ scope: "collection", assumptions: [], counts: false });
+    forcedInput = { question: "What did study A find?", documentIds: '["doc_a"]' };
+    const result = await createAskAgent({ dataset }).stream({ prompt: "Which studies surveyed growers?" });
+    const errors = [];
+    for await (const part of result.fullStream) if (part.type === "error" || part.type === "tool-error") errors.push(part);
+    const steps = await result.steps;
+    forcedInput = { question: "q" };
+
+    expect(errors).toEqual([]);
+    expect(JSON.stringify(steps[0]?.toolResults)).toContain("Read 1 document");
   });
 
   it("starts a question about one document from its passages, not its card", async () => {

@@ -1,12 +1,13 @@
 import "server-only";
 
-import { isStepCount, ToolLoopAgent } from "ai";
+import { isStepCount, ToolLoopAgent, wrapLanguageModel, type LanguageModel } from "ai";
 import { AGENT_MAX_STEPS, ASK_ANSWER_BY_MS, ASK_ANSWER_MAX_OUTPUT_TOKENS } from "./constants";
 import { dataTableOverview, dataTableReminder, dataTablesNamed, graphDataTables } from "./data-tables";
 import { AskModelMissingError } from "./errors";
 import { budgetedTools, EvidenceBudget } from "./evidence-budget";
 import { answerModel, refusesForcedTool, resolveAskModel } from "./model";
 import { classifyQuestion, scopeNote, spansDocuments } from "./question-scope";
+import { repairToolInput } from "./repair-tool-input";
 import { scopedDocumentIds } from "./scope";
 import { createAskTools, type AskQuestionContext, type AskToolSession } from "./tools";
 
@@ -43,7 +44,7 @@ export function createAskAgent(session: AskToolSession) {
   // data tables: a question about a data file's numbers starts by finding its
   // columns as readily as by reading.
   const dataTools = dataTables ? DATA_TOOL_NAMES : [];
-  const only = oneTool(refusesForcedTool(model) ? "auto" : "required");
+  const only = oneTool(model.languageModel, refusesForcedTool(model) ? "auto" : "required");
   const preferred = session.preferredMode
     ? `The operator selected retrieval mode "${session.preferredMode}". Pass that mode to searchGraph unless a different level is clearly required.`
     : "When you use searchGraph, omit mode so the planner can choose.";
@@ -87,6 +88,7 @@ Rules:
 - A relation marked claimed is one its source claims or proposes, not an established finding; say so when your answer uses it.
 - ${preferred}`,
     tools,
+    repairToolCall: repairToolInput,
     maxOutputTokens: ASK_ANSWER_MAX_OUTPUT_TOKENS,
     stopWhen: isStepCount(AGENT_MAX_STEPS),
     // A question that runs out of steps, evidence or time still gets an answer
@@ -133,7 +135,7 @@ Rules:
       // from one, the agent is reminded once that it can be.
       const inTime = !budget.spent && Date.now() - startedAt < ASK_ANSWER_BY_MS;
       if (data && !reminded && inTime && stepNumber < AGENT_MAX_STEPS - 2) {
-        // Calls that ran: one the step did not offer is refused, and computes nothing.
+        // Calls that ran: one refused for its input computes nothing.
         const results = steps.flatMap((step) => step.toolResults.map((result) => ({ toolName: String(result.toolName), output: result.output })));
         const calls = results.map((result) => result.toolName);
         // A report's figure is checked against its data for a question about numbers.
@@ -157,14 +159,38 @@ Rules:
 /**
  * A step that must call one tool is offered only that tool - and, on a first
  * step in a graph with data tables, the tools that compute from them - and
- * required to call one. An engine may stream past a forced choice, as vLLM does for some
- * models, and call a tool it was not offered, which still runs; required to
- * call that one by name, the stream would also report the step as failed, and
- * the answer lose its check. Where the endpoint refuses a forced choice the
- * step only offers the one tool, with the instruction that asks for it.
+ * required to call one. Where the endpoint refuses a forced choice the step
+ * only offers the one tool, with the instruction that asks for it.
+ *
+ * The tool is narrowed in what the model is sent, not in the tools the step
+ * accepts: an engine may stream past a forced choice, as vLLM does for some
+ * models, and a model that only chooses may still call a tool the
+ * instructions name, as Claude does - such a call runs instead of failing as
+ * an unknown tool, and the read is asked for again. Required to call the one
+ * tool by name, the stream would also report the step as failed, and the
+ * answer lose its check.
  */
-function oneTool(toolChoice: "required" | "auto") {
-  return <T extends string>(toolName: T, also: readonly T[] = []) => ({ toolChoice, activeTools: [toolName, ...also] });
+function oneTool(model: LanguageModel, toolChoice: "required" | "auto") {
+  const offering = new Map<string, LanguageModel>();
+  return <T extends string>(toolName: T, also: readonly T[] = []) => {
+    const names = [toolName, ...also];
+    if (typeof model === "string") {
+      // A model named by id is not wrapped: the step itself is narrowed.
+      return { toolChoice, activeTools: names };
+    }
+    const key = names.join(",");
+    if (!offering.has(key)) {
+      const offered = new Set<string>(names);
+      offering.set(
+        key,
+        wrapLanguageModel({
+          model,
+          middleware: { transformParams: async ({ params }) => ({ ...params, tools: params.tools?.filter((tool) => offered.has(tool.name)) }) },
+        }),
+      );
+    }
+    return { toolChoice, model: offering.get(key)! };
+  };
 }
 
 /** The text of the last thing the user said, which is the question being answered. */
