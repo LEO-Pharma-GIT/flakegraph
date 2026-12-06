@@ -2388,6 +2388,26 @@ def test_turning_embedding_serving_on_does_not_restart_the_engines() -> None:
     assert before == after
 
 
+def test_a_pinned_seed_image_keeps_the_embedding_server_through_a_worker_release() -> None:
+    """A worker release moves image.tag; a pinned seed tag keeps these replicas running.
+
+    On unified memory a restarted embedding replica may not find its share free
+    beside a running engine, and a release that restarts it waits on it.
+    """
+
+    def seed(settings: tuple[str, ...]) -> dict[str, Any]:
+        workload = _one(_render((*_EMBEDDING, *settings)), "Deployment", _EMBEDDING_NAME)
+        init = _pod(workload)["initContainers"]
+        return {"template": workload["spec"]["template"], "image": init[0]["image"]}
+
+    pin = "embeddingServing.seedImageTag=1.0.0"
+    before, after = seed((pin, "image.tag=1.0.0")), seed((pin, "image.tag=1.0.1"))
+    assert before["template"] == after["template"]
+    assert after["image"].endswith(":1.0.0")
+    # Unpinned, the seed follows the application image.
+    assert seed(("image.tag=1.0.1",))["image"].endswith(":1.0.1")
+
+
 def test_embedding_serving_needs_the_gateway() -> None:
     message = _fails((*_EMBEDDING, "gateway.enabled=false"))
     assert "enable gateway" in message

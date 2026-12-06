@@ -109,6 +109,16 @@ x-flakegraph-lane
 {{- printf "%s-embedding" (include "flakegraph.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{/* The image the embedding server's weights are seeded from: the application
+image, at its own tag when one is pinned. */}}
+{{- define "flakegraph.embeddingSeedImage" -}}
+{{- if .Values.embeddingServing.seedImageTag -}}
+{{- printf "%s:%s" .Values.image.repository .Values.embeddingServing.seedImageTag -}}
+{{- else -}}
+{{- include "flakegraph.image" . -}}
+{{- end -}}
+{{- end -}}
+
 {{/* The vLLM build embedding and pooling servers run: their own, or the engines'. */}}
 {{- define "flakegraph.poolingImage" -}}
 {{- include "flakegraph.componentImage" (ternary .Values.embeddingServing.image .Values.modelServing.image (ne .Values.embeddingServing.image.repository "")) -}}

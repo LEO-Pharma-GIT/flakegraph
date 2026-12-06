@@ -1205,6 +1205,12 @@ embeddingServing:
     repository: ""
     tag: ""
     digest: ""
+  # The application image tag the weights are seeded from; empty follows
+  # image.tag. The checkpoint in the image does not change between releases,
+  # but a new seed image is a new pod template: pin it so a worker release does
+  # not restart these replicas, which on unified memory may not find their
+  # share free again beside a running engine.
+  seedImageTag: ""
   # The gateway model the pipeline embeds with: empty for this server's, or
   # the name of a poolingServers entry in embedding mode. It is part of the
   # configuration digest, so changing it strands queued and running runs, and
