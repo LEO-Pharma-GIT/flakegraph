@@ -77,7 +77,7 @@ spec:
         # would have loaded keeps the vectors interchangeable with every graph
         # embedded on the local path, and needs no network at start.
         - name: seed-model
-          image: {{ include "flakegraph.image" . }}
+          image: {{ include "flakegraph.embeddingSeedImage" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command:
             - sh
