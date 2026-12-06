@@ -746,7 +746,7 @@ def test_a_grid_codebook_labels_each_column_with_all_it_names() -> None:
     assert columns["share_1_t1"].question == "What share of your patients received each therapy?"
     # The statement is the item; the question its grid asks is the question.
     assert columns["agree_1"].question == "How far do you agree with each statement?"
-    assert columns["agree_1"].label.startswith("Lantern clinics")
+    assert (columns["agree_1"].label or "").startswith("Lantern clinics")
     assert columns["agree_1"].value_labels == {
         "1": "Strongly disagree",
         "4": "Neutral",
