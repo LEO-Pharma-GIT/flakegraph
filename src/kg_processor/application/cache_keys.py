@@ -95,9 +95,13 @@ _PROVIDER_OCR_CACHE_FIELDS = {
 #   builtin_text 7: labels set in a band above a slide table head its columns.
 #   builtin_text 8: a sheet of records is kept as a data table, and one too
 #     large to read row by row is described on its page; CSV and TSV are read.
+#   builtin_text 9: a data table's codebook labels a grid's columns with every
+#     text that tells them apart, a grid's columns share a role, headings
+#     between records become a Section column, and spellings of one category
+#     merge.
 #   MinerU 2: HTML table blocks rendered as markdown tables with structure.
 OCR_PARSER_REVISIONS: dict[str, int] = {
-    "builtin_text": 8,
+    "builtin_text": 9,
     "mineru_internal": 2,
     "mineru_api": 2,
 }
