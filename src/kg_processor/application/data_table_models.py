@@ -225,8 +225,9 @@ def model_event(
             columns.append(update)
     measures: list[dict[str, Any]] = []
     names: set[str] = set()
+    rows = int(table_row.get("row_count") or 0)
     for item in _list(payload.get("measures"))[:_MAX_MEASURES]:
-        measure = _measure(item, by_name, known)
+        measure = _measure(item, by_name, known, rows)
         if measure is None or measure["name"].casefold() in names:
             dropped += 1
             continue
@@ -310,6 +311,7 @@ def _measure(
     item: Mapping[str, Any],
     by_name: Mapping[str, Mapping[str, Any]],
     known: Any,
+    rows: int = 0,
 ) -> dict[str, Any] | None:
     name = _plain(str(item.get("name") or ""), _MAX_NAME)
     kind = str(item.get("measure") or "")
@@ -318,16 +320,20 @@ def _measure(
     columns = [known(column) for column in _list_of_text(item.get("columns"))]
     if any(column is None for column in columns) or (kind != "count" and not columns):
         return None
-    rows = [by_name[column.casefold()] for column in columns]
+    columns_rows = [by_name[column.casefold()] for column in columns]
     values = [str(value) for value in _list_of_text(item.get("values")) if str(value).strip()]
-    if not _computable(kind, rows, values):
+    if not _computable(kind, columns_rows, values):
         return None
     filters = _measure_filters(item, by_name, known)
     if filters is None:
         return None
     measure: dict[str, Any] = {
         "name": name,
-        "description": _plain(str(item.get("description") or ""), _MAX_COLUMN_DESCRIPTION),
+        "description": _with_coverage(
+            _plain(str(item.get("description") or ""), _MAX_COLUMN_DESCRIPTION),
+            columns_rows,
+            rows,
+        ),
         "measure": kind,
         "columns": columns,
     }
@@ -338,6 +344,25 @@ def _measure(
     if item.get("base") in {"answered", "asked", "all"}:
         measure["base"] = item["base"]
     return measure
+
+
+# A measure whose columns this share of a table's rows or fewer answered says so.
+_PARTLY_ANSWERED = 0.9
+
+
+def _with_coverage(description: str, columns: Sequence[Mapping[str, Any]], rows: int) -> str:
+    """A measure's description, with how many rows its columns answered when few did.
+
+    A question asked of half the respondents gives a share of those asked;
+    without its base a 98% reads as nearly everyone.
+    """
+
+    answered = [int(_json_object(row.get("profile_json")).get("answered") or 0) for row in columns]
+    if not answered or rows <= 0 or min(answered) >= _PARTLY_ANSWERED * rows:
+        return description
+    sentence = description if not description or description[-1] in ".!?" else f"{description}."
+    note = f"Answered by {min(answered):,} of {rows:,} rows."
+    return f"{sentence} {note}" if sentence else note
 
 
 def _computable(kind: str, rows: list[Mapping[str, Any]], values: list[str]) -> bool:

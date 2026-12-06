@@ -29,6 +29,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from kg_processor.application.country_names import country_key
 from kg_processor.domain.data_tables import (
     ColumnRole,
     ColumnType,
@@ -80,6 +81,9 @@ DESCRIBE_ALWAYS_CELLS = 200_000
 # ratings).
 _DIMENSION_DISTINCT = 50
 _CODE_DISTINCT = 12
+# A text column of more distinct values than this is not checked for spellings
+# of one value.
+_GROUP_DISTINCT = 200
 # A group of columns sharing a name's stem has at most this many.
 _GROUP_COLUMNS = 40
 # A survey weight's values average about one.
@@ -192,6 +196,9 @@ class _Candidate:
     body: list[list[str]]
     numeric_cells: int = 0
     filled_cells: int = 0
+    # The heading each record sits under, when rows of one text cell head
+    # blocks of records (see ``_sections``).
+    sections: list[str] | None = None
 
 
 @dataclass
@@ -264,14 +271,17 @@ DATA_VALUE_SEGMENT_ROWS = 50_000
 _PROFILE_TOP_VALUES = 12
 
 
-def column_profile(values: Sequence[DataValue]) -> dict[str, object]:
+def column_profile(
+    values: Sequence[DataValue], spellings: dict[str, list[str]] | None = None
+) -> dict[str, object]:
     """What a column's values look like, for matching a question to it unread.
 
     ``answered`` counts rows with a value and ``numbers`` those that are
     numbers; ``distinct`` counts different values; ``zeros`` says whether a 0
     occurs (a ticked option that records 0 marks who was asked). ``min``,
     ``max`` and ``mean`` are over the numbers; ``top`` lists the commonest
-    values as codes with their counts, commonest first.
+    values as codes with their counts, commonest first. ``spellings`` lists,
+    under a value, the other spellings of it the column was merged from.
     """
 
     present = [value for value in values if value is not None]
@@ -286,6 +296,7 @@ def column_profile(values: Sequence[DataValue]) -> dict[str, object]:
         "max": max(numbers) if numbers else None,
         "mean": math.fsum(numbers) / len(numbers) if numbers else None,
         "top": [[value, count] for value, count in counts.most_common(_PROFILE_TOP_VALUES)],
+        **({"spellings": spellings} if spellings else {}),
     }
 
 
@@ -416,11 +427,16 @@ def _candidate(grid: SheetGrid) -> _Candidate | None:
         body = rows[header_index + 1 :]
         if len(body) < MIN_ROWS:
             break
+        if _report_layout(body):
+            continue
+        body, sections = _sections(body)
+        if len(body) < MIN_ROWS:
+            continue
         positions = _header_positions(header_row, body)
         if len(positions) < MIN_COLUMNS:
             continue
         census = _census(body, set(positions))
-        if not census.records() or _report_layout(body) or _echoed(header_row, body):
+        if not census.records() or _echoed(header_row, body):
             continue
         named = sum(
             1 for index in positions if index < len(header_row) and header_row[index].strip()
@@ -434,8 +450,47 @@ def _candidate(grid: SheetGrid) -> _Candidate | None:
                 body=body,
                 numeric_cells=census.numeric,
                 filled_cells=census.filled,
+                sections=sections,
             )
     return best
+
+
+def _sections(body: list[list[str]]) -> tuple[list[list[str]], list[str] | None]:
+    """The records, and the heading each sits under when headings break them into blocks.
+
+    A row of one text cell among records that fill several ("Patient journey -
+    pathway" above the quotes on it) heads the records below it: it is no
+    record, and what it says is the section each of those records is in. A
+    table needs a few such rows, each a short text rather than a quote, and
+    records of at least three cells, for them to read as headings rather than
+    as sparse records.
+    """
+
+    def filled(row: list[str]) -> list[str]:
+        return [cell.strip() for cell in row if not _blank(cell.strip())]
+
+    headings = {
+        index
+        for index, row in enumerate(body)
+        if len(cells := filled(row)) == 1
+        and _number(cells[0]) is None
+        and len(cells[0]) < _PROSE_CHARACTERS
+        and len(cells[0].split()) < _PROSE_WORDS
+    }
+    records = [row for index, row in enumerate(body) if index not in headings]
+    if len(headings) < _BLOCK_LABELS or not records:
+        return body, None
+    widths = sorted(len(filled(row)) for row in records)
+    if widths[len(widths) // 2] < _BLOCK_LABEL_MIN_COLUMNS:
+        return body, None
+    sections: list[str] = []
+    current = ""
+    for index, row in enumerate(body):
+        if index in headings:
+            current = " ".join(filled(row)[0].split())
+        else:
+            sections.append(current)
+    return records, sections
 
 
 def _echoed(header: list[str], body: list[list[str]]) -> bool:
@@ -466,12 +521,16 @@ def _header_positions(header: list[str], body: list[list[str]]) -> list[int]:
 
 
 def _column_names(header: list[str], positions: list[int]) -> list[str]:
-    """Each column's name: its header cell, numbered when repeated or left blank."""
+    """Each column's name: its header cell, numbered when repeated or left blank.
+
+    Runs of spaces and line breaks a header cell is padded with are one space:
+    "Specialty   Derms, GPs" is named as it reads.
+    """
 
     names: list[str] = []
     seen: Counter[str] = Counter()
     for index in positions:
-        name = header[index].strip() if index < len(header) else ""
+        name = " ".join(header[index].split()) if index < len(header) else ""
         name = name or f"column {index + 1}"
         seen[name.casefold()] += 1
         names.append(name if seen[name.casefold()] == 1 else f"{name} ({seen[name.casefold()]})")
@@ -597,7 +656,17 @@ def _table(candidate: _Candidate, codebook: _Codebook | None) -> DataTable:
             zip(candidate.positions, candidate.header, strict=True)
         )
     ]
+    if candidate.sections is not None:
+        taken = {column.name.casefold() for column in columns}
+        name = next(
+            label
+            for label in ("Section", *(f"Section ({n})" for n in range(2, len(columns) + 3)))
+            if label.casefold() not in taken
+        )
+        values: list[DataValue] = [section or None for section in candidate.sections]
+        columns.append(_typed_column(len(columns), ColumnSource(name=name, values=values)))
     _assign_groups(columns)
+    _harmonize_roles(columns)
     name = candidate.grid.name or "table"
     return DataTable(
         name=name,
@@ -624,7 +693,7 @@ def _column(
     values: list[DataValue] = [
         None if _blank(cell) else cell if codes else _value(cell) for cell in raw
     ]
-    key = name.casefold()
+    key = _name_key(name)
     return _typed_column(
         index,
         ColumnSource(
@@ -682,6 +751,9 @@ def _typed_column(index: int, source: ColumnSource) -> DataColumn:
     else:
         column_type = "text"
         values = [None if value is None else _text(value) for value in values]
+    spellings: dict[str, list[str]] = {}
+    if column_type == "text" and not source.value_labels and not _IDENTIFIER_RE.search(source.name):
+        values, spellings = _merged_spellings(values)
     role = _role(source.name, index, column_type, values, source.value_labels)
     # A file that declares a column's measurement level settles whether its
     # numbers are categories or quantities.
@@ -697,8 +769,59 @@ def _typed_column(index: int, source: ColumnSource) -> DataColumn:
         type=column_type,
         role=role,
         value_labels=dict(source.value_labels),
+        spellings=spellings,
         values=values,
     )
+
+
+# A column names countries when this share of its values and of its rows do,
+# and at least two of its values.
+_COUNTRY_SHARE = 0.6
+_MIN_SPELLINGS = 2
+
+
+def _merged_spellings(values: list[DataValue]) -> tuple[list[DataValue], dict[str, list[str]]]:
+    """A category's values with each value's spellings merged into one.
+
+    Spellings that differ only in case or spacing ("Germany", "germany ") are
+    one value, and so, in a column of countries, are a country's names and
+    codes ("Germany", "DE"). Each merges into the spelling its rows use most;
+    the others are returned under it, so nothing is merged unseen. Free text
+    is left as written.
+    """
+
+    counts = Counter(value for value in values if isinstance(value, str))
+    if not counts or len(counts) > _GROUP_DISTINCT:
+        return values, {}
+    if any(len(text) >= _PROSE_CHARACTERS for text in counts):
+        return values, {}
+    keys = {text: " ".join(text.split()).casefold() for text in counts}
+    countries = {text: country_key(text) for text in counts}
+    named = [text for text, key in countries.items() if key]
+    rows = sum(counts[text] for text in named)
+    if (
+        len(named) >= _MIN_SPELLINGS
+        and len(named) >= _COUNTRY_SHARE * len(counts)
+        and rows >= _COUNTRY_SHARE * sum(counts.values())
+    ):
+        keys = {
+            text: f"\x00{countries[text]}" if countries[text] else keys[text] for text in counts
+        }
+    groups: dict[str, list[str]] = defaultdict(list)
+    for text in counts:
+        groups[keys[text]].append(text)
+    canonical: dict[str, str] = {}
+    spellings: dict[str, list[str]] = {}
+    for members in groups.values():
+        chosen = max(members, key=lambda text: (counts[text], len(text), text))
+        for text in members:
+            canonical[text] = chosen
+        others = sorted(text for text in members if text != chosen)
+        if others:
+            spellings[chosen] = others
+    if not spellings:
+        return values, {}
+    return [canonical[value] if isinstance(value, str) else value for value in values], spellings
 
 
 def _value(cell: str) -> DataValue:
@@ -878,6 +1001,45 @@ def _assign_groups(columns: list[DataColumn]) -> None:
         )
 
 
+# Roles a grid's number columns share, decided from all of their values together.
+_GRID_ROLES = frozenset({"flag", "dimension", "measure"})
+_GRID_MIN_COLUMNS = 2
+
+
+def _harmonize_roles(columns: list[DataColumn]) -> None:
+    """Give the number columns of one group the role their values together settle.
+
+    The options of a grid answer one question on one scale, but each column
+    alone holds what its respondents happened to answer: a share column
+    holding only 0 and 100 reads as codes, a count column of zeros as a
+    flag. Pooled, the grid's values say what all its columns are. A grid
+    whose columns a codebook labels with codes keeps each column's role.
+    """
+
+    groups: dict[str, list[DataColumn]] = defaultdict(list)
+    empty: dict[str, list[DataColumn]] = defaultdict(list)
+    for column in columns:
+        if column.group and column.type == "number" and column.role in _GRID_ROLES:
+            groups[column.group].append(column)
+        elif column.group and column.type == "empty":
+            empty[column.group].append(column)
+    for group, members in groups.items():
+        if len(members) < _GRID_MIN_COLUMNS or any(
+            len(column.value_labels) > 1 for column in members
+        ):
+            continue
+        pooled = [value for column in members for value in column.values if value is not None]
+        distinct = {_text(value) for value in pooled}
+        role: ColumnRole
+        if distinct <= {"0", "1"}:
+            role = "flag"
+        else:
+            role = _category_or_measure("number", pooled, distinct, {})
+        # An option nobody ticked holds no values, but is still one of the grid's.
+        for column in [*members, *empty.get(group, [])]:
+            column.role = role
+
+
 def _prefixes(name: str) -> list[str]:
     parts = name.split("_")
     return ["_".join(parts[:length]) for length in range(1, len(parts)) if parts[length - 1]]
@@ -888,7 +1050,7 @@ def _find_codebook(
 ) -> tuple[_Codebook | None, int | None]:
     """The sheet, other than the table's own, whose rows say what its columns mean."""
 
-    names = {name.casefold() for name in candidate.header}
+    names = {_name_key(name) for name in candidate.header}
     best: tuple[int, SheetGrid, list[str], list[list[str]], int] | None = None
     for grid in sheets:
         if grid.page_number == candidate.grid.page_number:
@@ -899,7 +1061,7 @@ def _find_codebook(
         header, body = rows[0], rows[1:]
         width = max(len(row) for row in rows)
         for column in range(width):
-            values = {_cell(row, column).casefold() for row in body} - {""}
+            values = {_name_key(_cell(row, column)) for row in body} - {""}
             if not values:
                 continue
             matches = len(values & names)
@@ -916,8 +1078,8 @@ def _find_codebook(
                 best = (matches, grid, header, body, column)
     if best is None:
         return None, None
-    _, grid, _, body, variable = best
-    return _codebook(grid.name, body, variable), grid.page_number
+    _, grid, header, body, variable = best
+    return _codebook(grid.name, header, body, variable), grid.page_number
 
 
 def _codebook_shaped(body: list[list[str]], variable: int) -> bool:
@@ -929,7 +1091,7 @@ def _codebook_shaped(body: list[list[str]], variable: int) -> bool:
     """
 
     per_variable = sorted(
-        Counter(key for row in body if (key := _cell(row, variable).casefold())).values()
+        Counter(key for row in body if (key := _name_key(_cell(row, variable)))).values()
     )
     if not per_variable:
         return False
@@ -957,7 +1119,7 @@ def _codebook_shaped(body: list[list[str]], variable: int) -> bool:
             continue
         values: dict[str, Counter[str]] = defaultdict(Counter)
         for row in body:
-            if (key := _cell(row, variable).casefold()) and (value := _cell(row, column)):
+            if (key := _name_key(_cell(row, variable))) and (value := _cell(row, column)):
                 values[key][value] += 1
         varying = [counts for counts in values.values() if len(counts) > 1]
         listed = sum(len(counts) for counts in varying)
@@ -972,30 +1134,66 @@ def _dated_share(texts: list[str]) -> float:
     return sum(1 for text in texts if text in dates) / len(texts)
 
 
-def _codebook(sheet: str | None, body: list[list[str]], variable: int) -> _Codebook:
+def _codebook(
+    sheet: str | None, header: list[str], body: list[list[str]], variable: int
+) -> _Codebook:
     width = max(len(row) for row in body)
     others = [column for column in range(width) if column != variable]
     code = _code_column(body, others)
     texts = [column for column in others if column != code]
     groups: dict[str, list[list[str]]] = defaultdict(list)
     for row in body:
-        key = _cell(row, variable).casefold()
+        key = _name_key(_cell(row, variable))
         if key:
             groups[key].append(row)
     common = _value_label_column(groups, code, texts)
+    asked = _question_column(header, texts)
+    found = {
+        key: _variable_texts(rows, code, texts, _labels_column(key, rows, code, texts, common))
+        for key, rows in groups.items()
+    }
+    # A text many variables share is the question their grid asks; what is
+    # left is what tells each variable apart.
+    shared = Counter(
+        text for _, constant in found.values() for text in {text for _, text in constant}
+    )
     book = _Codebook(sheet=sheet)
-    for key, rows in groups.items():
-        labels, constant = _variable_texts(
-            rows, code, texts, _labels_column(key, rows, code, texts, common)
-        )
+    for key, (labels, constant) in found.items():
         if labels:
             book.value_labels[key] = labels
-        label, question = _label_and_question(constant)
+        label, question = _label_and_question(constant, shared, asked)
         if label:
             book.labels[key] = label
         if question:
             book.questions[key] = question
     return book
+
+
+# What a ticked option's lone label says when it says only that it was ticked.
+_TICK_WORDS = frozenset({"yes", "ja", "oui", "si", "sí", "selected", "checked", "ticked", "x"})
+
+# A codebook column headed as the question's wording holds each variable's question.
+_QUESTION_HEADER_RE = re.compile(
+    r"(?:question|wording|frage|item text|question text|survey question)s?(?:\s*text)?",
+    re.IGNORECASE,
+)
+
+
+def _question_column(header: list[str], texts: list[int]) -> int | None:
+    """The text column the codebook's header names as the questions' wording, if one."""
+
+    named = [
+        column
+        for column in texts
+        if column < len(header) and _QUESTION_HEADER_RE.fullmatch(" ".join(header[column].split()))
+    ]
+    return named[0] if len(named) == 1 else None
+
+
+def _name_key(name: str) -> str:
+    """A variable's name as a codebook and a header are matched: case and spacing aside."""
+
+    return " ".join(name.split()).casefold()
 
 
 def _labels_column(
@@ -1017,29 +1215,49 @@ def _labels_column(
 
 def _variable_texts(
     rows: list[list[str]], code: int | None, texts: list[int], value_column: int | None
-) -> tuple[dict[str, str], list[str]]:
-    """One variable's value labels, and the texts that hold for the whole variable."""
+) -> tuple[dict[str, str], list[tuple[int, str]]]:
+    """One variable's value labels, and the texts that hold for the whole variable.
+
+    Each text that holds is given with its column; a lone coded option's
+    label, which also names the column ("1 = Oral JAK inhibitors"), is given
+    with column -1.
+    """
 
     labels: dict[str, str] = {}
-    constant: list[str] = []
+    constant: list[tuple[int, str]] = []
     if value_column is not None:
         for row in rows:
             text = _cell(row, value_column)
             code_value = _cell(row, code)
             if code_value and text:
-                labels[_code(code_value)] = text
+                label = _value_label(_code(code_value), text)
+                if label:
+                    labels[_code(code_value)] = label
             elif text:
-                constant.append(text)
+                constant.append((value_column, text))
     for column in texts:
         if column == value_column and code is not None:
             continue
         seen = {_cell(row, column) for row in rows} - {""}
         if len(seen) == 1:
-            constant.append(next(iter(seen)))
+            constant.append((column, next(iter(seen))))
     if len(labels) == 1:
-        # One coded option ("1 = Oral JAK inhibitors") also names the column.
-        constant.append(next(iter(labels.values())))
+        constant.append((-1, next(iter(labels.values()))))
     return labels, constant
+
+
+def _value_label(code: str, text: str) -> str | None:
+    """A coded value's label without the code a codebook writes around it.
+
+    "1 = Strongly disagree 1" labels code 1 "Strongly disagree"; a label that
+    only repeats its code ("2" for 2) labels nothing.
+    """
+
+    label = " ".join(text.split())
+    escaped = re.escape(code)
+    label = re.sub(rf"^{escaped}\s*[=:.)\-]\s*", "", label)
+    label = re.sub(rf"\s+{escaped}$", "", label).strip()
+    return label if label and label != code else None
 
 
 def _code_column(body: list[list[str]], columns: Iterable[int]) -> int | None:
@@ -1084,15 +1302,42 @@ def _value_label_column(
     return max(texts, key=lambda column: present[column]) if any(present.values()) else None
 
 
-def _label_and_question(texts: list[str]) -> tuple[str | None, str | None]:
-    unique = list(dict.fromkeys(" ".join(text.split()) for text in texts if text.strip()))
+def _label_and_question(
+    texts: list[tuple[int, str]], shared: Counter[str], asked: int | None
+) -> tuple[str | None, str | None]:
+    """A variable's label and question from the texts that hold for it.
+
+    The question is the text in the column the header names as the
+    question's, or else the question-like text (a "?" or prose) the most
+    variables share - a grid's stem repeats across its items, while the item
+    ("Topical corticosteroids", a statement to agree with) is the variable's
+    own. Every other text is part of the label, in the codebook's column
+    order: a grid of therapies by severity labels each column with both, and
+    a grid of products by attribute names the product its ticked option
+    stands for ("1 = Alitretinoin") beside the attribute. A tick that only
+    says it was ticked ("1 = Yes") adds nothing.
+    """
+
+    unique: dict[str, int] = {}
+    for column, text in texts:
+        unique.setdefault(" ".join(text.split()), column)
+    unique.pop("", None)
     if not unique:
         return None, None
-    questions = [text for text in unique if text.endswith("?") or len(text) > _PROSE_CHARACTERS]
-    question = max(questions, key=len) if questions else None
-    rest = [text for text in unique if text != question]
-    label = min(rest, key=len) if rest else None
-    return label, question
+    question = next((text for text, column in unique.items() if column == asked), None)
+    if question is None:
+        candidates = [
+            text for text in unique if text.endswith("?") or len(text) > _PROSE_CHARACTERS
+        ]
+        question = (
+            max(candidates, key=lambda text: (shared[text], len(text))) if candidates else None
+        )
+    rest = [
+        text
+        for text, column in unique.items()
+        if text != question and not (column == -1 and text.casefold() in _TICK_WORDS)
+    ]
+    return (" - ".join(rest) if rest else None), question
 
 
 def _cell(row: list[str], column: int | None) -> str:

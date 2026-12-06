@@ -36,6 +36,8 @@ export interface ColumnProfile {
   mean: number | null;
   /** The commonest values as codes, with how many rows have each. */
   top: [string, number][];
+  /** Under a value, the other spellings of it ingestion merged into it ("Germany": ["DE"]). */
+  spellings: Record<string, string[]>;
 }
 
 export interface DataColumn {
@@ -467,6 +469,10 @@ function describeColumn(column: DataColumn, rowCount: number): string {
   } else if (column.type === "text" && profile.answered > 0) {
     const top = profile.top.slice(0, 8).map(([value, count]) => `${clip(value, 40)} (${count})`);
     parts.push(`values: ${top.join("; ")}${profile.distinct > top.length ? `; ... ${profile.distinct} different` : ""}`);
+  }
+  const spellings = Object.entries(column.profile.spellings);
+  if (spellings.length > 0) {
+    parts.push(`merged spellings: ${spellings.slice(0, 8).map(([kept, others]) => `${others.map((other) => clip(other, 30)).join(", ")} counted as ${clip(kept, 40)}`).join("; ")}`);
   }
   return parts.join(" | ");
 }
@@ -1020,8 +1026,13 @@ function resolveColumn(table: DataTable, name: string): DataColumn {
  */
 function wantedCodes(column: DataColumn, values: readonly (string | number)[]): string[] {
   const labels = Object.entries(column.valueLabels);
+  // A spelling ingestion merged ("Germany" where rows were merged into "DE")
+  // names the value it was merged into.
+  const merged = new Map(
+    Object.entries(column.profile.spellings).flatMap(([kept, others]) => others.map((other) => [matchKey(other), matchKey(kept)] as const)),
+  );
   return values.map((value) => {
-    const given = matchKey(value);
+    const given = merged.get(matchKey(value)) ?? matchKey(value);
     // A code is taken as given, labelled or not: a "don't know" code a
     // codebook leaves out is still a value rows can hold.
     if (labels.length === 0 || numeric(typeof value === "number" ? value : String(value)) !== null) return given;
@@ -1234,7 +1245,17 @@ function columnProfile(value: unknown): ColumnProfile {
     max: number("max"),
     mean: number("mean"),
     top,
+    spellings: spellingsOf(profile.spellings),
   };
+}
+
+function spellingsOf(value: unknown): Record<string, string[]> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .filter((entry): entry is [string, unknown[]] => Array.isArray(entry[1]))
+      .map(([kept, others]) => [kept, others.map(String)]),
+  );
 }
 
 function jsonStrings(value: unknown): string[] {

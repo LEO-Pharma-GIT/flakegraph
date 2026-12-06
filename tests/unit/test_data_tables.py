@@ -696,3 +696,111 @@ def test_a_long_log_of_whole_number_readings_is_no_codebook() -> None:
 
     assert [table.name for table in read.tables] == ["Wide", "Long"]
     assert read.tables[0].codebook is None
+
+
+def _grid_survey(rows: int = 40) -> list[list[str]]:
+    """A survey of two grids: shares by therapy and severity, and statements to rate."""
+
+    generator = random.Random(3)
+    header = ["resp", "share_1_t1", "share_2_t1", "share_1_t2", "share_2_t2", "agree_1", "agree_2"]
+    body = []
+    for row in range(rows):
+        shares = [generator.choice(["0", "100"]) for _ in range(2)]
+        shares += [str(generator.randint(0, 100)) for _ in range(2)]
+        body.append([str(row + 1), *shares, *(str(generator.randint(1, 7)) for _ in range(2))])
+    return [header, *body]
+
+
+def _grid_codebook() -> list[list[str]]:
+    share = "What share of your patients received each therapy?"
+    agree = "How far do you agree with each statement?"
+    rows = [["Variable", "Value", "Label 1", "Label 2", "Question"]]
+    for therapy, name in (("t1", "Therapy Alpha"), ("t2", "Therapy Beta, a longer name")):
+        for level, severity in (
+            ("1", "Patients with mild disease"),
+            ("2", "Patients with severe disease"),
+        ):
+            rows.append([f"share_{level}_{therapy}", "", name, severity, share])
+    statements = {
+        "agree_1": "Lantern clinics answer the phone within a day for most callers in winter",
+        "agree_2": "Our depot keeps enough spare parts on hand to fix a broken pump in one visit",
+    }
+    for variable, statement in statements.items():
+        for code in range(1, 8):
+            label = {1: "1 = Strongly disagree 1", 4: "4 = Neutral 4", 7: "7 = Strongly agree 7"}
+            rows.append([variable, str(code), label.get(code, str(code)), statement, agree])
+    return rows
+
+
+def test_a_grid_codebook_labels_each_column_with_all_it_names() -> None:
+    [table] = read_data_tables(
+        [SheetGrid("Data", 1, _grid_survey()), SheetGrid("Map", 2, _grid_codebook())], "g.xlsx"
+    ).tables
+
+    columns = {column.name: column for column in table.columns}
+    # Both labels tell the columns apart, the longer name not dropped for the shorter.
+    assert columns["share_1_t2"].label == "Therapy Beta, a longer name - Patients with mild disease"
+    assert (
+        columns["share_2_t2"].label == "Therapy Beta, a longer name - Patients with severe disease"
+    )
+    assert columns["share_1_t1"].question == "What share of your patients received each therapy?"
+    # The statement is the item; the question its grid asks is the question.
+    assert columns["agree_1"].question == "How far do you agree with each statement?"
+    assert columns["agree_1"].label.startswith("Lantern clinics")
+    assert columns["agree_1"].value_labels == {
+        "1": "Strongly disagree",
+        "4": "Neutral",
+        "7": "Strongly agree",
+    }
+    # Pooled, the share grid is quantities: a column holding only 0 and 100 too.
+    assert {columns[name].role for name in ("share_1_t1", "share_2_t1", "share_1_t2")} == {
+        "measure"
+    }
+
+
+def test_headings_between_records_become_their_section() -> None:
+    header = ["code", "speaker", "country", "topic", "quote"]
+    rows = [header]
+    for heading in ("Burden of disease", "Treatment pathway", "Unmet needs"):
+        rows.append(["", "", heading, "", ""])
+        rows += [
+            [f"Q{len(rows)}", "Derm", "Germany", "Burden", f"What a patient said, case {len(rows)}"]
+            for _ in range(9)
+        ]
+
+    [table] = read_data_tables([SheetGrid("Quotes", 1, rows)], "quotes.xlsx").tables
+
+    assert table.row_count == 27
+    section = next(column for column in table.columns if column.name == "Section")
+    assert section.role == "dimension"
+    assert section.values[0] == "Burden of disease" and section.values[-1] == "Unmet needs"
+
+
+def test_one_value_written_several_ways_counts_as_one() -> None:
+    header = ["quote_no", "Country  of\nspeaker", "topic"]
+    countries = ["Germany"] * 12 + ["DE"] * 4 + ["France"] * 6 + ["FR"] * 2 + ["US"] * 3
+    topics = ["Impact on life", "Impact on Life"]
+    rows = [header] + [
+        [str(index), country, topics[index % 2]] for index, country in enumerate(countries)
+    ]
+
+    [table] = read_data_tables([SheetGrid("Q", 1, rows)], "q.xlsx").tables
+
+    columns = {column.name: column for column in table.columns}
+    # A header padded with spaces and a line break is named as it reads.
+    country = columns["Country of speaker"]
+    assert country.values.count("Germany") == 16 and country.values.count("France") == 8
+    assert country.spellings == {"Germany": ["DE"], "France": ["FR"]}
+    assert set(columns["topic"].values) == {"Impact on life"}
+    assert column_profile(country.values, country.spellings)["spellings"] == country.spellings
+
+
+def test_codes_that_name_no_country_are_not_merged_as_countries() -> None:
+    # "IT" and "HR" are also country codes; in a column of departments they stay departments.
+    departments = ["IT"] * 10 + ["HR"] * 6 + ["Sales"] * 8 + ["Finance"] * 6 + ["Croatia"] * 2
+    rows = [["staff", "department"]] + [[str(i), value] for i, value in enumerate(departments)]
+
+    [table] = read_data_tables([SheetGrid("D", 1, rows)], "d.xlsx").tables
+
+    department = next(column for column in table.columns if column.name == "department")
+    assert department.spellings == {} and department.values.count("HR") == 6
