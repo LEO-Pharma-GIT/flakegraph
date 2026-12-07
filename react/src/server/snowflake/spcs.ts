@@ -28,8 +28,11 @@ export interface SpcsLaunch {
  */
 export function serviceNameForJob(jobId: string): string {
   const digest = createHash("sha256").update(jobId).digest("hex").slice(0, 16);
-  return `FLAKEGRAPH_APP_${digest.toUpperCase()}`;
+  return `${JOB_SERVICE_PREFIX}${digest.toUpperCase()}`;
 }
+
+/** What every run's job service name starts with, so one SHOW can list them all. */
+export const JOB_SERVICE_PREFIX = "FLAKEGRAPH_APP_";
 
 /**
  * Render the statement that starts a job service asynchronously from an inline
