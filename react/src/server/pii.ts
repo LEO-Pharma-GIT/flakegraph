@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import type { SourceObject } from "./protocol/schema";
 
 export interface PiiHit {
@@ -15,22 +15,46 @@ const PATTERNS: Array<{ kind: PiiHit["kind"]; regex: RegExp }> = [
   { kind: "card", regex: /\b(?:\d{4}[- ]?){3}\d{4}\b/ },
 ];
 
+/** How many objects a scan looks at, and how much of each file's text. */
+const SCANNED_OBJECTS = 40;
+const SCANNED_CHARACTERS = 4000;
+/** Enough bytes for the scanned characters at UTF-8's widest, four bytes each. */
+const SCANNED_BYTES = SCANNED_CHARACTERS * 4;
+
 export async function scanPii(objects: readonly SourceObject[]): Promise<PiiHit[]> {
+  const scanned = objects.slice(0, SCANNED_OBJECTS);
+  // Only each file's opening is read, all at once; hits keep the listing's order.
+  const texts = await Promise.all(scanned.map((object) => openingText(object)));
   const hits: PiiHit[] = [];
-  for (const object of objects.slice(0, 40)) {
+  scanned.forEach((object, index) => {
     collectHits(object.name, object.uri, hits);
-    const filePath = filePathFromUri(object.uri);
-    if (!filePath || !isTextSource(filePath, object.name)) {
-      continue;
+    const text = texts[index];
+    if (text !== null) {
+      collectHits(text.slice(0, SCANNED_CHARACTERS), object.uri, hits);
     }
-    try {
-      const text = await readFile(filePath, "utf8");
-      collectHits(text.slice(0, 4000), object.uri, hits);
-    } catch {
-      // Object listing is enough when the file is not on this host.
-    }
-  }
+  });
   return uniqueHits(hits);
+}
+
+/** The start of a text file on this host, or null for anything else. */
+async function openingText(object: SourceObject): Promise<string | null> {
+  const filePath = filePathFromUri(object.uri);
+  if (!filePath || !isTextSource(filePath, object.name)) {
+    return null;
+  }
+  try {
+    const file = await open(filePath, "r");
+    try {
+      const buffer = Buffer.alloc(SCANNED_BYTES);
+      const { bytesRead } = await file.read(buffer, 0, SCANNED_BYTES, 0);
+      return buffer.subarray(0, bytesRead).toString("utf8");
+    } finally {
+      await file.close();
+    }
+  } catch {
+    // Object listing is enough when the file is not on this host.
+    return null;
+  }
 }
 
 export function scanText(text: string, source: string): PiiHit[] {
