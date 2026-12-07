@@ -9,6 +9,7 @@ import { Sidebar } from "@/components/console/sidebar";
 import { IngestionForm } from "@/components/console/ingestion-form";
 import { RunWorkspace } from "@/components/console/run-workspace";
 import { AnalystHome, WelcomeBack } from "@/components/console/workspace-panels";
+import { CommandPaletteLauncher } from "@/components/console/command-palette-launcher";
 import { PageHeader } from "@/components/console/page-header";
 import type { RuntimeMode } from "@/server/protocol/schema";
 import { Alert } from "@/components/ui/alert";
@@ -18,7 +19,7 @@ import { cn } from "@/lib/utils";
 
 // New and run are where people land, so they load with the console; the rest
 // load when opened, behind their real page header so nothing moves when they
-// arrive. The palette has nothing on screen until summoned.
+// arrive. The command palette's launcher loads its body likewise.
 function PageSkeleton({ kicker, title }: { kicker: string; title: string }) {
   return (
     <div className="space-y-6" aria-busy="true">
@@ -39,11 +40,7 @@ const SdkKeysPage = dynamic(() => import("@/components/console/sdk-keys").then((
   ssr: false,
   loading: () => <PageSkeleton kicker="Access" title="SDK keys" />,
 });
-const CommandPalette = dynamic(() => import("@/components/console/command-palette").then((m) => m.CommandPalette), {
-  ssr: false,
-});
-
-const runtimeParser =parseAsStringLiteral(["local", "kubernetes", "snowflake"] as const);
+const runtimeParser = parseAsStringLiteral(["local", "kubernetes", "snowflake"] as const);
 const pageParser = parseAsStringLiteral(["new", "run", "fleet", "staff", "keys"] as const);
 
 export function ConsoleApp() {
@@ -149,7 +146,7 @@ function ConsoleInner() {
 
   return (
     <div className="flex min-h-svh bg-background">
-      <CommandPalette
+      <CommandPaletteLauncher
         runId={runId}
         role={role}
         canFleet={canCluster && !analyst}
