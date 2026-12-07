@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { trpc } from "@/components/providers";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -17,7 +17,12 @@ export function CommandPalette({
   onFleet,
   onStaff,
   onKeys,
+  open,
+  onOpenChange: setOpen,
 }: {
+  /** Owned by the shell, which listens for the shortcut before this loads. */
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   runId?: string | null;
   role?: "operator" | "analyst" | "staff";
   canFleet?: boolean;
@@ -28,7 +33,6 @@ export function CommandPalette({
   onStaff: () => void;
   onKeys: () => void;
 }) {
-  const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const runs = trpc.runs.list.useQuery({ limit: 100 }, { enabled: open });
@@ -96,22 +100,6 @@ export function CommandPalette({
     setActiveList({ query, open });
     setActive(0);
   }
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        setOpen((current) => !current);
-      }
-    };
-    const onJump = () => setOpen(true);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("flakegraph:jump", onJump);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("flakegraph:jump", onJump);
-    };
-  }, []);
 
   function runAction(index: number) {
     const action = visible[index];
