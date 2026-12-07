@@ -30,6 +30,9 @@ const SECURITY_HEADERS = [
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  // Memoises components and hooks at build time, so a parent's render does
+  // not cascade through children whose props did not change.
+  reactCompiler: true,
   // Kept out of the bundle: native modules (DuckDB, the Snowflake driver) and
   // packages that load files at run time.
   serverExternalPackages: [

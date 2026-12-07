@@ -260,6 +260,23 @@ export function GraphExplorer({
   useEffect(() => {
     onFocusChange?.({ nodes: focusedGraph.nodes, edges: focusedGraph.edges, summary: cardSummary });
   }, [cardSummary, focusedGraph.edges, focusedGraph.nodes, onFocusChange]);
+  // Declared before the render-time requests below call it.
+  function clearFilters() {
+    setSearch("");
+    setNodeTypes([]);
+    setRelationTypes([]);
+    setCommunityIds([]);
+    setConfidence(0);
+    setConfidenceDraft(0);
+    setIncludeIsolates(true);
+    setIncludeClaimed(true);
+    setShowNeighborhood(false);
+    setPerspectiveId("");
+    setSelectedId(null);
+    setFocusDepth(null);
+    setHiddenTypes([]);
+    setPathEndpoints([]);
+  }
   // Requests from outside the canvas arrive as counters and are answered
   // once, during render, the way the palette's seed is applied above.
   const [jumpTaken, setJumpTaken] = useState(0);
@@ -279,23 +296,6 @@ export function GraphExplorer({
   if (clearFiltersNonce !== clearedAt) {
     setClearedAt(clearFiltersNonce);
     clearFilters();
-  }
-
-  function clearFilters() {
-    setSearch("");
-    setNodeTypes([]);
-    setRelationTypes([]);
-    setCommunityIds([]);
-    setConfidence(0);
-    setConfidenceDraft(0);
-    setIncludeIsolates(true);
-    setIncludeClaimed(true);
-    setShowNeighborhood(false);
-    setPerspectiveId("");
-    setSelectedId(null);
-    setFocusDepth(null);
-    setHiddenTypes([]);
-    setPathEndpoints([]);
   }
 
   function toggleHiddenType(type: string) {
