@@ -38,6 +38,7 @@ import { documentRecords, ORGANIZATION_ROLES, renderRecord } from "./card-record
 import { selectDocuments } from "./select-documents";
 import { CATALOGUE_GROUPS, findDocuments, queryCatalogue, recordedRole, renderCards, renderCatalogueQuery } from "./catalogue";
 import { spansDocuments, type QuestionScope } from "./question-scope";
+import { FOLLOW_UP_CALL } from "./absence-check";
 import {
   PER_DOCUMENT_CONTEXT_CHAR_LIMIT,
   PER_DOCUMENT_MAX_DOCUMENTS,
@@ -315,10 +316,14 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
           ? findDocuments(session.dataset, { documentIds: scoped.documentIds, limit: PER_DOCUMENT_MAX_DOCUMENTS }).cards
           : [];
         const askerScoped = Boolean(session.scope?.documentIds?.length);
+        // A call the agent makes itself, for documents an answer gave up on
+        // without reading (absence-check.ts), reads those and no others: the
+        // question's own selection, if it has one, was read already.
+        const followUp = Boolean(options?.toolCallId?.startsWith(FOLLOW_UP_CALL)) && picked.length > 0;
         // Naming several documents is the model's own word that the question spans them, whatever it was classified as.
         const spans = session.question?.scope ? spansDocuments(session.question.scope) || picked.length > 1 : !picked.length;
         const selection =
-          !askerScoped && (spans || !picked.length)
+          !askerScoped && !followUp && (spans || !picked.length)
             ? await selectDocuments({
                 dataset: session.dataset,
                 question,
@@ -477,6 +482,8 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
           // Why each unread document could not be read, for diagnosis; the model reads only the text.
           unread: findings.flatMap((finding) => (finding.failure ? [{ documentId: finding.documentId, reason: finding.failure.slice(0, 300) }] : [])),
           documentIds: findings.filter((finding) => finding.relevant).map((finding) => finding.documentId),
+          // Every document read, bearing on the question or not: what an answer may say it found nothing in.
+          readDocumentIds: findings.map((finding) => finding.documentId),
           // Added to the answer after it is written; the model reads only the text.
           studies: studyFindings(findings),
         };
@@ -742,7 +749,14 @@ Each column comes with its table id, role (dimension, flag, measure, weight, ide
         if (result.tables.length === 0) {
           return structuredObservation("GRAPH_EMPTY_RESULT", { query, tool: "findDataColumns" });
         }
-        return { text: result.text, documentIds: result.tables.map((table) => table.documentId) };
+        return {
+          text: result.text,
+          documentIds: result.tables.map((table) => table.documentId),
+          // The documents of each table's study or subject, which an answer that finds no figure in the table should read.
+          linkedDocumentIds: [...new Set(result.tables.flatMap((table) => data.links.documents.get(table.id) ?? []))].filter(
+            (id) => !dataScopeIds || dataScopeIds.includes(id),
+          ),
+        };
       },
     }),
     queryDataTable: tool({
