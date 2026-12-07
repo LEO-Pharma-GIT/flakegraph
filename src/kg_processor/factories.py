@@ -609,12 +609,16 @@ def build_embedding_provider(settings: Settings) -> EmbeddingProvider:
             device=settings.embedding.device,
             torch_dtype=settings.embedding.torch_dtype,
         )
+    # Remote adapters send a call's batches this many at a time. A Spark
+    # executor hands each call a single batch, so there it changes nothing.
+    concurrency = settings.graph.finalization_provider_concurrency
     if settings.embedding.provider == "openai_compatible":
         if not settings.embedding.endpoint or not settings.embedding.api_key:
             raise ValueError("openai_compatible embeddings require endpoint and api_key")
         return OpenAICompatibleEmbeddingProvider(
             settings.embedding.endpoint,
             settings.embedding.api_key,
+            concurrency=concurrency,
         )
     if settings.embedding.provider == "azure_openai":
         if not settings.embedding.endpoint or not settings.embedding.api_key:
@@ -623,9 +627,12 @@ def build_embedding_provider(settings: Settings) -> EmbeddingProvider:
             settings.embedding.endpoint,
             settings.embedding.api_key,
             settings.embedding.api_version,
+            concurrency=concurrency,
         )
     if settings.embedding.provider == "snowflake_cortex":
-        return SnowflakeCortexEmbeddingProvider(_snowflake_config(settings))
+        return SnowflakeCortexEmbeddingProvider(
+            _snowflake_config(settings), concurrency=concurrency
+        )
     raise ValueError(f"Unsupported embedding provider: {settings.embedding.provider}")
 
 
