@@ -29,6 +29,15 @@ function graphCache(): GraphCache<GraphDataset> {
   return shared.flakegraphGraphCache;
 }
 
+/**
+ * A graph from the process's one cache, read with `load` when it holds none
+ * under this version: what a runtime that stores graphs elsewhere keeps a
+ * graph by, within the same row cap as the graphs read from files.
+ */
+export function cachedGraph(key: string, version: string, load: () => Promise<GraphDataset>): Promise<GraphDataset> {
+  return graphCache().get(key, version, load);
+}
+
 function datasetRows(dataset: GraphDataset): number {
   return Object.values(dataset).reduce((total, value) => total + (Array.isArray(value) ? value.length : 0), 0);
 }

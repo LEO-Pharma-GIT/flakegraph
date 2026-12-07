@@ -8,7 +8,7 @@ import { ACTIVE_SNOWFLAKE_SESSION, buildRunConfig, loadBaseConfig, redactedConfi
 import type { DocumentPhase, DocumentStatus } from "../documents";
 import { appEnv, type SnowflakeConnectionEnv } from "../env";
 import type { FleetProfile } from "../fleet";
-import { edgeQuantities, edgeStatedTypes } from "../graph";
+import { cachedGraph, edgeQuantities, edgeStatedTypes } from "../graph";
 import { graphFootprint, removeGraphRecords } from "../graph-cleanup";
 import { unidentifiedViewer } from "../identity";
 import {
@@ -95,6 +95,7 @@ import {
   RETRIEVAL_BLOCK_QUERY,
   RETRIEVAL_CHUNK_QUERY,
   RETRIEVAL_NODE_QUERY,
+  RETRIEVAL_VERSION_QUERY,
   RUN_REPORT_QUERY,
   graphCountQuery,
   reviewEdgeQuery,
@@ -200,6 +201,15 @@ interface Cached {
 // Keyed by client so each connection keeps its own answers and a test's fake
 // never sees another's.
 const discoveryCaches = new WeakMap<SnowflakeSql, Map<string, Cached>>();
+
+// Graphs read for answering are cached per client, as discovery is.
+const sqlIdentities = new WeakMap<SnowflakeSql, number>();
+let sqlClients = 0;
+function sqlIdentity(sql: SnowflakeSql): number {
+  let identity = sqlIdentities.get(sql);
+  if (identity === undefined) sqlIdentities.set(sql, (identity = (sqlClients += 1)));
+  return identity;
+}
 
 /**
  * The control plane inside Snowflake, and its access plane: KG_* tables are the
@@ -387,6 +397,11 @@ export class SnowflakeRuntime implements GraphAccessPlane {
    * A graph is opened by an identifier the client holds, so listing it is no
    * boundary: the viewer's role on it gates the open itself. The location means
    * nothing here, since a graph is its rows rather than a directory.
+   *
+   * A graph read for answering questions is read whole, chunk text and all,
+   * and kept: rows are the service role's, the same for every viewer, so one
+   * read serves every question until a table it is read from changes. The
+   * viewer's role is still checked on every open.
    */
   loadGraph(_location: string, graphId?: string | null, options?: GraphLoadOptions): Effect.Effect<GraphDataset, ControlPlaneError> {
     return this.attempt(async () => {
@@ -394,9 +409,13 @@ export class SnowflakeRuntime implements GraphAccessPlane {
       if (!target) {
         throw forbidden("A stored graph is opened through its run, or with its graph id.");
       }
-      await this.roleOrFail(target, "read");
-      const dataset = await this.readGraph(target);
-      return options?.purpose === "retrieval" ? this.withRetrievalRows(target, dataset) : dataset;
+      if (options?.purpose !== "retrieval") {
+        await this.roleOrFail(target, "read");
+        return this.readGraph(target);
+      }
+      const [, version] = await Promise.all([this.roleOrFail(target, "read"), this.retrievalVersion()]);
+      const read = () => this.withRetrievalRows(target, this.readGraph(target, "retrieval"));
+      return version ? cachedGraph(`snowflake:${sqlIdentity(this.sql)}:${target}`, version, read) : read();
     }, "Unable to load Snowflake graph");
   }
 
@@ -1836,14 +1855,12 @@ export class SnowflakeRuntime implements GraphAccessPlane {
     return objects;
   }
 
-  private async readGraph(graphId: string): Promise<GraphDataset> {
-    const countRows = await this.sql.query(
-      graphCountQuery(COUNTED_TABLES),
-      COUNTED_TABLES.map(() => graphId),
-    );
-    const fullCounts = Object.fromEntries(
-      countRows.map((row) => [text(row.table_name).replace(/^KG_/, "").toLowerCase(), Number(row.row_count ?? 0) || 0]),
-    );
+  /**
+   * A graph's rows, every statement at once. A read for answering questions
+   * skips the review's sample of nodes, which withRetrievalRows replaces with
+   * every node.
+   */
+  private async readGraph(graphId: string, purpose?: "retrieval"): Promise<GraphDataset> {
     const review = async (table: keyof typeof REVIEW_TABLE_LIMITS, order: string) =>
       (
         await this.sql.query(
@@ -1851,22 +1868,29 @@ export class SnowflakeRuntime implements GraphAccessPlane {
           [graphId],
         )
       ).map(withoutEmbedding);
-    const nodes = await review("KG_NODE", "DEGREE DESC NULLS LAST, ID");
-    const communities = await review("KG_COMMUNITY", "ID");
-    const evidence = await review("KG_EVIDENCE", "ID");
-    const edges = (
-      await this.sql.query(reviewEdgeQuery(REVIEW_TABLE_LIMITS.KG_NODE, REVIEW_TABLE_LIMITS.KG_EDGE), [graphId, graphId])
-    ).map(withoutEmbedding);
-    await this.withEdgeDetail(graphId, edges);
-    await this.withFindings(graphId, communities);
     const records = async (table: string) => (await this.sql.query(reviewRecordQuery(table), [graphId])).map(withoutEmbedding);
-    const documents = await records(REVIEW_RECORD_TABLES.documents);
-    const discardedWindows = await records(REVIEW_RECORD_TABLES.discardedWindows);
-    const rejectedRecords = await records(REVIEW_RECORD_TABLES.rejectedRecords);
-    const failedDocuments = await records(REVIEW_RECORD_TABLES.failedDocuments);
-    const reportRows = await this.sql.query(RUN_REPORT_QUERY, [graphId]);
+    const [countRows, nodes, communities, evidence, edges, observations, findings, documents, discardedWindows, rejectedRecords, failedDocuments, reportRows, metricsRows] =
+      await Promise.all([
+        this.sql.query(graphCountQuery(COUNTED_TABLES), COUNTED_TABLES.map(() => graphId)),
+        purpose === "retrieval" ? Promise.resolve([]) : review("KG_NODE", "DEGREE DESC NULLS LAST, ID"),
+        review("KG_COMMUNITY", "ID"),
+        review("KG_EVIDENCE", "ID"),
+        this.sql.query(reviewEdgeQuery(REVIEW_TABLE_LIMITS.KG_NODE, REVIEW_TABLE_LIMITS.KG_EDGE), [graphId, graphId]).then((rows) => rows.map(withoutEmbedding)),
+        this.sql.query(EDGE_DETAIL_QUERY, [graphId]),
+        this.sql.query(COMMUNITY_FINDING_QUERY, [graphId]),
+        records(REVIEW_RECORD_TABLES.documents),
+        records(REVIEW_RECORD_TABLES.discardedWindows),
+        records(REVIEW_RECORD_TABLES.rejectedRecords),
+        records(REVIEW_RECORD_TABLES.failedDocuments),
+        this.sql.query(RUN_REPORT_QUERY, [graphId]),
+        this.sql.query(GRAPH_METRICS_QUERY, [graphId]),
+      ]);
+    const fullCounts = Object.fromEntries(
+      countRows.map((row) => [text(row.table_name).replace(/^KG_/, "").toLowerCase(), Number(row.row_count ?? 0) || 0]),
+    );
+    this.withEdgeDetail(edges, observations);
+    this.withFindings(communities, findings);
     const runReport: Record<string, unknown> = { ...variantMapping(reportRows[0]?.report), app_full_counts: fullCounts };
-    const metricsRows = await this.sql.query(GRAPH_METRICS_QUERY, [graphId]);
     return {
       graphId,
       nodes,
@@ -1884,18 +1908,42 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   }
 
   /**
+   * When any table a graph is read from for answering last changed, as one
+   * version for all of them; null when the schema cannot say, and the graph is
+   * then read afresh.
+   */
+  private async retrievalVersion(): Promise<string | null> {
+    try {
+      const rows = await this.sql.query(RETRIEVAL_VERSION_QUERY);
+      if (rows.length === 0) return null;
+      return rows
+        .map((row) => {
+          const altered = row.last_altered instanceof Date ? row.last_altered.toISOString() : text(row.last_altered);
+          return `${text(row.table_name)}@${altered}#${text(row.row_count)}`;
+        })
+        .join("|");
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * What answering questions reads beyond a review: every chunk's text and
    * place (without its vector), and every entity with its aliases and the
    * chunks it was found in, so passages can be searched and expanded and a
    * question's entities lead to their documents. Passage search by meaning is
    * Cortex Search's, when a service is named (FLAKEGRAPH_CORTEX_SEARCH_SERVICE).
    */
-  private async withRetrievalRows(graphId: string, dataset: GraphDataset): Promise<GraphDataset> {
-    const chunks = (await this.sql.query(RETRIEVAL_CHUNK_QUERY, [graphId])).map(withoutEmbedding);
-    const nodes = (await this.sql.query(RETRIEVAL_NODE_QUERY, [graphId])).map(withoutEmbedding);
-    const blocks = await this.sql.query(RETRIEVAL_BLOCK_QUERY, [graphId]);
+  private async withRetrievalRows(graphId: string, graph: Promise<GraphDataset>): Promise<GraphDataset> {
+    const [dataset, chunks, nodes, blocks, dataTables] = await Promise.all([
+      graph,
+      this.sql.query(RETRIEVAL_CHUNK_QUERY, [graphId]).then((rows) => rows.map(withoutEmbedding)),
+      this.sql.query(RETRIEVAL_NODE_QUERY, [graphId]).then((rows) => rows.map(withoutEmbedding)),
+      this.sql.query(RETRIEVAL_BLOCK_QUERY, [graphId]),
+      this.dataTableRows(graphId),
+    ]);
     const retrieval = { ...dataset, chunks, nodes };
-    attachDataTableRows(retrieval, await this.dataTableRows(graphId));
+    attachDataTableRows(retrieval, dataTables);
     // As a stored graph's: tables and charts by their structure, for the tools that return rows.
     attachRetrievalSource(retrieval, { directory: null, blocks });
     const service = process.env.FLAKEGRAPH_CORTEX_SEARCH_SERVICE?.trim();
@@ -1912,9 +1960,11 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   private async dataTableRows(graphId: string): Promise<DataTableRows> {
     const values = this.dataValues(graphId);
     try {
-      const tables = await this.sql.query(DATA_TABLE_QUERY, [graphId]);
-      if (tables.length === 0) return { tables: [], columns: [], values };
-      return { tables, columns: await this.sql.query(DATA_COLUMN_QUERY, [graphId]), values };
+      const [tables, columns] = await Promise.all([
+        this.sql.query(DATA_TABLE_QUERY, [graphId]),
+        this.sql.query(DATA_COLUMN_QUERY, [graphId]),
+      ]);
+      return tables.length === 0 ? { tables: [], columns: [], values } : { tables, columns, values };
     } catch (error) {
       if (error instanceof Error && /does not exist|not authorized/i.test(error.message)) {
         return { tables: [], columns: [], values };
@@ -1945,11 +1995,8 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   }
 
   /** Put what each relation's observations state on the edge a review reads it from, as a stored graph's are. */
-  private async withEdgeDetail(graphId: string, edges: readonly Record<string, unknown>[]): Promise<void> {
-    const observations = (await this.sql.query(EDGE_DETAIL_QUERY, [graphId])).map((row) => ({
-      ...row,
-      quantities: variantList(row.quantities),
-    }));
+  private withEdgeDetail(edges: readonly Record<string, unknown>[], rows: readonly Record<string, unknown>[]): void {
+    const observations = rows.map((row) => ({ ...row, quantities: variantList(row.quantities) }));
     const quantities = edgeQuantities(observations);
     const stated = edgeStatedTypes(observations);
     for (const edge of edges) {
@@ -1963,11 +2010,18 @@ export class SnowflakeRuntime implements GraphAccessPlane {
     }
   }
 
-  private async withFindings(graphId: string, communities: readonly Record<string, unknown>[]): Promise<void> {
-    const findings = await this.sql.query(COMMUNITY_FINDING_QUERY, [graphId]);
+  /** Each community's findings, grouped by community once rather than filtered for each. */
+  private withFindings(communities: readonly Record<string, unknown>[], findings: readonly Record<string, unknown>[]): void {
+    const byCommunity = new Map<string, Record<string, unknown>[]>();
+    for (const row of findings) {
+      const id = text(row.community_id);
+      const rows = byCommunity.get(id);
+      if (rows) rows.push(row);
+      else byCommunity.set(id, [row]);
+    }
     for (const community of communities) {
-      const rows = findings.filter((row) => text(row.community_id) === text(community.id));
-      if (rows.length > 0) {
+      const rows = byCommunity.get(text(community.id));
+      if (rows) {
         community.findings = rows;
       }
     }
