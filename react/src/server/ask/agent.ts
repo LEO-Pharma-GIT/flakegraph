@@ -24,6 +24,10 @@ const NUMBER_QUESTION =
   /\b(how many|how much|number of|share|percent|percentage|proportion|average|mean|median|total|count|sample size|n\s*=|respondents?)\b|%/i;
 // The tools that find and compute from a data table's columns.
 const DATA_TOOL_NAMES = ["findDataColumns", "queryDataTable"] as const;
+// The tools that compute from data tables, and refuse a call they cannot run.
+const DATA_QUERY_TOOLS = new Set(["queryDataTable", "sqlDataTables"]);
+const RETRY_DATA_CALL =
+  "A data tool refused your call, and its message shows what a valid call on that table looks like. Correct the call and run it again: the data, not a report's figure, answers a question about its rows.";
 const READ_THE_DOCUMENT =
   "Read the document this question is about with readEachDocument: pass its documentId from the passages found, and the question as asked.";
 
@@ -88,7 +92,12 @@ Rules:
 - If the documents do not contain the answer, say it is not in this graph. Never answer from general knowledge.${
       dataTables
         ? `
-- When a question asks for a share, count, average, total or comparison across the rows a data table holds, compute it with queryDataTable after finding the columns with findDataColumns, and give the number with its base (n), what was counted and whether it is weighted. A question about raw data, respondents, records or measurements asks about a data table even when a report states a figure for it: compute the data's figure too. A report's own figure and the data's may differ: give both, each with its source. A table without a codebook has unlabelled codes; say so instead of guessing what a code means.`
+- When a question asks for a share, count, average, total or comparison across the rows a data table holds, compute it with queryDataTable after finding the columns with findDataColumns, and give the number with its base (n), what was counted and whether it is weighted. A question about raw data, respondents, records or measurements asks about a data table even when a report states a figure for it: compute the data's figure too. A report's own figure and the data's may differ: give both, each with its source.
+- When a data tool refuses a call, its message shows a valid call for that table: correct the call and run it again. A refused call never ends the data work, and is no reason to answer from reports instead.
+- When some rows of the group a question names have no value - not asked the question, or skipped it - the result gives each share over the rows that answered and over all rows in the group: report both bases.
+- Compute over the population the question names. Add no filter it does not ask for: "the respondents" or "the customers" of a table are all its rows, even when a column splits them into kinds, and a table's description does not narrow them. If you do filter, give the unfiltered figure too and how many rows the filter left out.
+- A code's label holds only in its own table: never decode one table's codes with another table's labels, even for a column of the same name. A table without a codebook has unlabelled codes; say so instead of guessing what a code means, and mark any meaning you infer, such as from a report's sample sizes, as inferred.
+- To check a report's figure against the data, first find how the report defines it - a definitions, methodology or base page, or a footnote - and compute that definition: the item, the codes or threshold, and the base it names. The nearest-sounding column may measure something else.`
         : ""
     }
 - Cite only what tools returned. Name entities exactly as returned. Keep answers concise.
@@ -160,13 +169,18 @@ Rules:
       if (data && !reminded && inTime && stepNumber < AGENT_MAX_STEPS - 2) {
         // Calls that ran: one refused for its input computes nothing.
         const results = steps.flatMap((step) => step.toolResults.map((result) => ({ toolName: String(result.toolName), output: result.output })));
-        const calls = results.map((result) => result.toolName);
         // A report's figure is checked against its data for a question about numbers.
         const quantitative = Boolean(question.scope?.counts) || NUMBER_QUESTION.test(question.asked ?? "");
         const tables = dataTablesNamed(data, results, dataScope, { quantitative });
-        if (tables.length > 0 && !calls.includes("queryDataTable")) {
+        // A call refused for its form computed nothing either, and a model
+        // that saw one tends to leave the data for the reports: it is told
+        // to correct the call and run it again.
+        const refused = results.some((result) => DATA_QUERY_TOOLS.has(result.toolName) && refusedDataCall(result.output));
+        const computed = results.some((result) => result.toolName === "queryDataTable" && !refusedDataCall(result.output));
+        if ((tables.length > 0 || refused) && !computed) {
           reminded = true;
-          return { model: writer, messages: [...messages, { role: "user", content: dataTableReminder(tables, data, dataScope) }] };
+          const content = [tables.length > 0 ? dataTableReminder(tables, data, dataScope) : null, refused ? RETRY_DATA_CALL : null].filter(Boolean).join("\n\n");
+          return { model: writer, messages: [...messages, { role: "user", content }] };
         }
       }
       const lastStep = stepNumber >= AGENT_MAX_STEPS - 1;
@@ -262,4 +276,9 @@ function lastUserText(messages: readonly { role: string; content: unknown }[]): 
         .map((part) => (part && typeof part === "object" && "text" in part ? String(part.text) : ""))
         .join(" ")
     : "";
+}
+
+/** Whether a data tool's result is its refusal of a call it could not run. */
+function refusedDataCall(output: unknown): boolean {
+  return typeof output === "object" && output !== null && (output as { code?: unknown }).code === "INVALID_DATA_QUERY";
 }
