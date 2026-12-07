@@ -14,8 +14,10 @@ namespaces read alike.
 
 from __future__ import annotations
 
+import colorsys
 import math
 import re
+from dataclasses import dataclass
 from datetime import date, timedelta
 from xml.etree.ElementTree import Element
 
@@ -69,6 +71,43 @@ _MONTH_CODE_RE = re.compile(r"m", re.IGNORECASE)
 MAX_CHART_POINTS = 100_000
 
 
+@dataclass(frozen=True)
+class PlotArea:
+    """Where a chart draws its plot inside its frame, as fractions of the frame.
+
+    A chart's manual layout of its inner plot area places the plot exactly;
+    without one, Office places it where it sees fit and nothing here says
+    where. ``categories_across`` is set for a chart of bars with one series:
+    True when its categories run left to right (columns), False when they
+    run top to bottom (horizontal bars). ``reversed`` says the axis runs from
+    its last category: horizontal bars list their first category at the
+    bottom unless reversed, columns at the left.
+    """
+
+    left: float
+    top: float
+    width: float
+    height: float
+    categories_across: bool | None = None
+    reversed: bool = False
+
+    def category_at(self, x: float, y: float, count: int) -> int | None:
+        """The category whose band holds a point given in fractions of the frame."""
+
+        if self.categories_across is None or count <= 0:
+            return None
+        start, length, at = (
+            (self.left, self.width, x) if self.categories_across else (self.top, self.height, y)
+        )
+        if length <= 0 or not start <= at < start + length:
+            return None
+        band = int((at - start) / length * count)
+        # Down the page the first band is the top one; bars list their first
+        # category at the bottom unless the axis is reversed.
+        first_at_start = self.reversed != self.categories_across
+        return band if first_at_start else count - 1 - band
+
+
 class ChartReadError(ValueError):
     """A chart part that does not hold a readable chart."""
 
@@ -99,6 +138,9 @@ def read_chart(payload: bytes) -> ChartData:
     kinds: list[str] = []
     series: list[ChartSeries] = []
     categories: list[str] = []
+    # Each series' own colour, and each scatter or bubble point's colour.
+    series_colours: list[tuple[ChartSeries, tuple[str, ...]]] = []
+    point_colours: list[tuple[ChartSeries, list[tuple[str, ...]]]] = []
     for plot in plot_area:
         plot_name = _local_name(plot.tag)
         kind = _PLOT_TYPES.get(plot_name)
@@ -109,12 +151,18 @@ def read_chart(payload: bytes) -> ChartData:
         if kind not in kinds:
             kinds.append(kind)
         for node in _children(plot, "ser"):
-            entry, labels = _read_series(node, xy=plot_name in _XY_PLOTS, epoch=epoch)
+            xy = plot_name in _XY_PLOTS
+            entry, labels = _read_series(node, xy=xy, epoch=epoch)
             series.append(entry)
             if labels and len(labels) > len(categories):
                 categories = labels
+            own = _fill_colours(_point_properties(node, plot_name))
+            series_colours.append((entry, own))
+            if xy:
+                point_colours.append((entry, _point_colours(node, plot_name, own, entry)))
     if not series:
         raise EmptyChartError("chart plots no series")
+    _name_point_colours(point_colours, series_colours)
 
     category_title, value_title = _axis_titles(plot_area)
     title = _chart_title(chart)
@@ -133,6 +181,42 @@ def read_chart(payload: bytes) -> ChartData:
     )
 
 
+def read_plot_area(payload: bytes) -> PlotArea | None:
+    """Where a chart part places its inner plot area, if its layout says.
+
+    None for a chart laid out automatically, or one whose layout gives the
+    plot's offset relative to where Office would put it ("factor" mode).
+    """
+
+    root = ElementTree.fromstring(payload)
+    chart = _child(root, "chart")
+    plot_area = _child(chart, "plotArea") if chart is not None else None
+    layout = _child(plot_area, "layout") if plot_area is not None else None
+    manual = _child(layout, "manualLayout") if layout is not None else None
+    if plot_area is None or manual is None or _value(_child(manual, "layoutTarget")) != "inner":
+        return None
+    if _value(_child(manual, "xMode")) != "edge" or _value(_child(manual, "yMode")) != "edge":
+        return None
+    box = [_float(_value(_child(manual, name))) for name in ("x", "y", "w", "h")]
+    if any(part is None for part in box):
+        return None
+    left, top, width, height = (part or 0.0 for part in box)
+    plots = [plot for plot in plot_area if _local_name(plot.tag) in _PLOT_TYPES]
+    across: bool | None = None
+    if (
+        len(plots) == 1
+        and _local_name(plots[0].tag) == "barChart"
+        and len(_children(plots[0], "ser")) == 1
+    ):
+        across = _value(_child(plots[0], "barDir")) == "col"
+    axis = next((axis for axis in plot_area if _local_name(axis.tag) in _CATEGORY_AXES), None)
+    scaling = _child(axis, "scaling") if axis is not None else None
+    reversed_axis = (
+        _value(_child(scaling, "orientation")) == "maxMin" if scaling is not None else False
+    )
+    return PlotArea(left, top, width, height, across, reversed_axis)
+
+
 def _read_series(node: Element, *, xy: bool, epoch: date) -> tuple[ChartSeries, list[str] | None]:
     """One series and the category labels it plots against, if it names any.
 
@@ -142,12 +226,13 @@ def _read_series(node: Element, *, xy: bool, epoch: date) -> tuple[ChartSeries, 
 
     name = _series_name(_child(node, "tx"))
     x_values: list[float | None] | None = None
+    x_format: str | None = None
     if xy:
         values, number_format = _numbers(_child(node, "yVal"))
         x_node = _child(node, "xVal")
         labels: list[str] | None = None
         if x_node is not None and _is_numeric_data(x_node):
-            x_values, _x_format = _numbers(x_node)
+            x_values, x_format = _numbers(x_node)
         elif x_node is not None:
             labels = _labels(x_node, epoch)
     else:
@@ -160,10 +245,170 @@ def _read_series(node: Element, *, xy: bool, epoch: date) -> tuple[ChartSeries, 
             values=values,
             x_values=x_values,
             number_format=number_format,
+            x_number_format=x_format,
             point_labels=_point_labels(node) if xy else [],
         ),
         labels,
     )
+
+
+def _point_properties(node: Element, plot_name: str) -> Element | None:
+    """The shape properties that fill a series' (or a data point's) marks.
+
+    A bubble is filled by the series' ``c:spPr``; a scatter point is drawn
+    as a marker, whose own ``c:spPr`` fills it, the series' line aside.
+    """
+
+    if plot_name == "scatterChart":
+        marker = _child(node, "marker")
+        properties = _child(marker, "spPr") if marker is not None else None
+        if properties is not None:
+            return properties
+    return _child(node, "spPr")
+
+
+def _point_colours(
+    node: Element, plot_name: str, own: tuple[str, ...], entry: ChartSeries
+) -> list[tuple[str, ...]]:
+    """The fill colours of each point of a scatter or bubble series.
+
+    A point formatted on its own (``c:dPt``) has its fill there; any other
+    takes its series' fill. A gradient's every stop is kept, in order: a
+    point coloured from two groups' colours is of both. Empty unless the
+    points differ, since only then does colour tell them apart.
+    """
+
+    colours = [own] * len(entry.values)
+    for point in _children(node, "dPt"):
+        try:
+            index = int(_value(_child(point, "idx")) or "")
+        except ValueError:
+            continue
+        if 0 <= index < len(colours):
+            colours[index] = _fill_colours(_point_properties(point, plot_name)) or own
+    return colours if len({colour for colour in colours if colour}) > 1 else []
+
+
+def _fill_colours(properties: Element | None) -> tuple[str, ...]:
+    """The colours of a solid, gradient or pattern fill, as keys to compare by."""
+
+    if properties is None:
+        return ()
+    for fill in properties:
+        name = _local_name(fill.tag)
+        if name == "solidFill":
+            return tuple(key for key in (_colour_key(fill),) if key)
+        if name == "gradFill":
+            stops = [_colour_key(stop) for stop in fill.iter() if _local_name(stop.tag) == "gs"]
+            return tuple(dict.fromkeys(key for key in stops if key))
+        if name == "pattFill":
+            foreground = _child(fill, "fgClr")
+            key = _colour_key(foreground) if foreground is not None else ""
+            return (key,) if key else ()
+        if name == "noFill":
+            return ()
+    return ()
+
+
+def _colour_key(holder: Element) -> str:
+    """The colour an element holds: RGB as hex, else a theme or preset colour's name.
+
+    A theme colour keeps its tint and shade adjustments, which tell its shades
+    apart; what it resolves to depends on the document's theme.
+    """
+
+    for colour in holder:
+        name = _local_name(colour.tag)
+        if name == "srgbClr":
+            return (colour.get("val") or "").upper()
+        if name == "sysClr":
+            return (colour.get("lastClr") or colour.get("val") or "").upper()
+        if name in {"schemeClr", "prstClr"}:
+            adjustments = "".join(
+                f" {_local_name(step.tag)} {step.get('val', '')}" for step in colour
+            )
+            return f"{colour.get('val') or ''}{adjustments}".strip()
+    return ""
+
+
+# Hue bands, in degrees, and the colour each is called.
+_HUE_NAMES = (
+    (15, "red"),
+    (45, "orange"),
+    (70, "yellow"),
+    (165, "green"),
+    (190, "teal"),
+    (255, "blue"),
+    (290, "purple"),
+    (335, "pink"),
+    (360, "red"),
+)
+_RGB_RE = re.compile(r"[0-9A-F]{6}")
+_GREY_SATURATION = 0.15
+_DARK_LIGHTNESS = 0.35
+_LIGHT_LIGHTNESS = 0.65
+_BLACK_LIGHTNESS = 0.15
+_WHITE_LIGHTNESS = 0.9
+
+
+def describe_colour(key: str) -> str:
+    """A colour as a reader names it, then exactly: "dark blue (#1F4E79)".
+
+    A legend on the slide, read from its picture, names its colours in words;
+    the hex tells apart two colours that share a name. A theme colour is
+    named as the file names it ("accent1").
+    """
+
+    if not _RGB_RE.fullmatch(key):
+        return f"theme colour {key}"
+    red, green, blue = (int(key[at : at + 2], 16) / 255 for at in (0, 2, 4))
+    hue, lightness, saturation = colorsys.rgb_to_hls(red, green, blue)
+    if lightness < _BLACK_LIGHTNESS:
+        name = "black"
+    elif lightness > _WHITE_LIGHTNESS:
+        name = "white"
+    elif saturation < _GREY_SATURATION:
+        name = "grey"
+    else:
+        degrees = hue * _HUE_NAMES[-1][0]
+        name = next((label for bound, label in _HUE_NAMES if degrees < bound), _HUE_NAMES[-1][1])
+    if name not in {"black", "white"}:
+        if lightness < _DARK_LIGHTNESS:
+            name = f"dark {name}"
+        elif lightness > _LIGHT_LIGHTNESS:
+            name = f"light {name}"
+    return f"{name} (#{key})"
+
+
+def _name_point_colours(
+    point_colours: list[tuple[ChartSeries, list[tuple[str, ...]]]],
+    series_colours: list[tuple[ChartSeries, tuple[str, ...]]],
+) -> None:
+    """Describe each point's colour, and name it from the legend where it can.
+
+    A chart that tells groups apart by colour within one series often keeps
+    a series per group just for its legend: named for the group, filled with
+    its colour, plotting nothing of note. A point filled with another named
+    series' colour belongs to that series' group.
+    """
+
+    for entry, colours in point_colours:
+        if not colours:
+            continue
+        legend = {
+            colour[0]: other.name
+            for other, colour in series_colours
+            if other is not entry and other.name and len(colour) == 1
+        }
+        entry.point_colours = [
+            " to ".join(describe_colour(key) for key in keys) for keys in colours
+        ]
+        groups = [
+            " / ".join(dict.fromkeys(legend[key] for key in keys if key in legend))
+            for keys in colours
+        ]
+        if any(groups):
+            entry.point_groups = groups
 
 
 def _point_labels(node: Element) -> list[str]:

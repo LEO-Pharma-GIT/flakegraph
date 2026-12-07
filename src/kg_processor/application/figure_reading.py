@@ -197,7 +197,9 @@ def figure_candidates(
     pages that it is the document's template, or when the same bytes were
     already chosen. What remains past the per-document limit is counted, not
     read. A picture that heads a table's column or row is read however small,
-    and wherever it stands again, since it says what the values are of.
+    and wherever it stands again, since it says what the values are of; so is
+    one the parser found beside a chart that colours its points by group,
+    which may be the only legend that names the colours.
     """
 
     images = [asset for asset in document.assets if asset.kind == "image"]
@@ -233,7 +235,7 @@ def _skip_reason(
     size = _int(metadata.get("size_bytes"))
     width, height = _int(metadata.get("width_px")), _int(metadata.get("height_px"))
     digest = _digest(asset)
-    if _heading(asset):
+    if _heading(asset) or metadata.get("chart_legend"):
         if media_type not in READABLE_MEDIA_TYPES:
             return "unreadable_format"
         return "too_large" if size is not None and size > policy.max_bytes else None

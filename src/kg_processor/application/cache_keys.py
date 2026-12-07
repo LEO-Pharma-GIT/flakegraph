@@ -99,13 +99,18 @@ _PROVIDER_OCR_CACHE_FIELDS = {
 #     text that tells them apart, a grid's columns share a role, headings
 #     between records become a Section column, and spellings of one category
 #     merge.
+#   builtin_text 10: a group of pictures heading a slide table's column is
+#     named whole, an arrow beside a value joins its cell and empty spacer
+#     columns drop; labels above and on a chart of bars name its unnamed
+#     series and mark its values; scatter x values keep their number format
+#     and points coloured apart say their colour and legend group.
 #   MinerU 2: HTML table blocks rendered as markdown tables with structure.
 #   fallback 1: an Office document the primary read any text from keeps that
 #     reading, however sparse its slides; only one without text goes to the
 #     secondary.
 OCR_PARSER_REVISIONS: dict[str, int] = {
     "fallback": 1,
-    "builtin_text": 9,
+    "builtin_text": 10,
     "mineru_internal": 2,
     "mineru_api": 2,
 }
