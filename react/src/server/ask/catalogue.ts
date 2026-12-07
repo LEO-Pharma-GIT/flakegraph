@@ -2,6 +2,7 @@ import { documentDisplayName } from "@/lib/evidence";
 import type { GraphDataset } from "../protocol/schema";
 import { Bm25Index } from "./bm25";
 import { documentRecords, organizationsIn, recordYear, renderRecord, type DocumentRecord, type OrganizationRole } from "./card-record";
+import { documentCopies, renderCopies } from "./copies";
 import { asString } from "./score";
 
 /**
@@ -66,42 +67,116 @@ function catalogue(dataset: GraphDataset): Catalogue {
 
 /**
  * The cards matching a query, best first, or every card when there is no
- * query; restricted to the given documents when there are any.
+ * query; restricted to the given documents when there are any. The listing
+ * says how many distinct documents the matching files are, and names the
+ * other files of each listed document that is filed more than once.
  */
 export function findDocuments(
   dataset: GraphDataset,
   options: { query?: string; documentIds?: readonly string[]; limit?: number } = {},
-): { cards: CatalogueCard[]; total: number; matched: number } {
+): CardListing {
   const { cards, index } = catalogue(dataset);
   const allowed = options.documentIds?.length ? new Set(options.documentIds) : null;
   const limit = Math.min(options.limit ?? CATALOGUE_MAX_CARDS, CATALOGUE_MAX_CARDS);
   const eligible = (position: number) => !allowed || allowed.has(cards[position]!.documentId);
   const query = options.query?.trim();
-  if (!query) {
-    const listed = cards.filter((_card, position) => eligible(position));
-    return { cards: listed.slice(0, limit), total: cards.length, matched: listed.length };
-  }
-  const ranked = index.search(query, cards.length, eligible);
+  const matched = query
+    ? index.search(query, cards.length, eligible).map((hit) => cards[hit.position]!)
+    : cards.filter((_card, position) => eligible(position));
+  const listed = matched.slice(0, limit);
   return {
-    cards: ranked.slice(0, limit).map((hit) => cards[hit.position]!),
+    cards: listed,
     total: cards.length,
-    matched: ranked.length,
+    matched: matched.length,
+    distinct: distinctCards(dataset, matched).length,
+    copies: copiesOf(dataset, listed.map((card) => card.documentId)),
   };
 }
 
-/** Cards as the agent reads them: one heading per document, then its card. */
-export function renderCards(result: { cards: CatalogueCard[]; total: number; matched: number }): string {
+export interface CardListing {
+  cards: CatalogueCard[];
+  total: number;
+  matched: number;
+  /** How many documents the matching files hold, a document filed more than once counted once. */
+  distinct?: number;
+  /** The copies of the listed documents that are filed more than once. */
+  copies?: ReadonlyMap<string, CatalogueCopies>;
+}
+
+/**
+ * Cards as the agent reads them: one heading per document, then its card. A
+ * document filed more than once is shown once, under the first of its files
+ * listed, with the others named.
+ */
+export function renderCards(result: CardListing): string {
+  const copies = result.copies ?? new Map<string, CatalogueCopies>();
+  const shown = new Set<string>();
+  const cards = result.cards.filter((card) => {
+    if (shown.has(card.documentId)) return false;
+    for (const copy of copies.get(card.documentId)?.cards ?? []) shown.add(copy.documentId);
+    return true;
+  });
+  const distinct = result.distinct ?? result.matched;
   const lines = [
-    `${result.matched} of ${result.total} documents match; showing ${result.cards.length}.`,
+    `${result.matched} of ${result.total} documents match` +
+      (distinct < result.matched ? `, which are ${distinct} distinct documents: ${copyCount(result.matched - distinct)} of another that matches` : "") +
+      `; showing ${cards.length}.`,
   ];
-  for (const card of result.cards) {
+  for (const card of cards) {
     lines.push("", `## ${card.name} (${card.documentId})`);
     if (card.location && card.location !== card.name) {
       lines.push(`Location: ${card.location}`);
     }
+    const copy = copies.get(card.documentId);
+    if (copy) {
+      lines.push(renderCopies(copy.cards, copy.differingLines));
+    }
     lines.push(card.card ? card.card.slice(0, CATALOGUE_CARD_CHAR_LIMIT) : "(no card)");
   }
   return lines.join("\n");
+}
+
+function copyCount(count: number): string {
+  return count === 1 ? "1 is a copy" : `${count} are copies`;
+}
+
+/** The other files of a document filed more than once, and how much their text differs from its own. */
+export interface CatalogueCopies {
+  cards: CatalogueCard[];
+  differingLines: number;
+}
+
+/** Per document of these that is filed more than once, its other files, in the graph's order. */
+export function copiesOf(dataset: GraphDataset, documentIds: Iterable<string>): Map<string, CatalogueCopies> {
+  const { groupOf } = documentCopies(dataset);
+  const result = new Map<string, CatalogueCopies>();
+  if (!groupOf.size) return result;
+  const cardById = new Map(catalogue(dataset).cards.map((card) => [card.documentId, card]));
+  for (const documentId of documentIds) {
+    const group = groupOf.get(documentId);
+    if (!group || result.has(documentId)) continue;
+    const cards = group.documentIds.flatMap((id) => (id !== documentId && cardById.has(id) ? [cardById.get(id)!] : []));
+    if (cards.length) result.set(documentId, { cards, differingLines: group.differingLines });
+  }
+  return result;
+}
+
+/**
+ * The cards without the copies of a document already among them: each
+ * document once, as the first of its files in the list. A document filed
+ * twice is read and counted once.
+ */
+export function distinctCards<T extends Pick<CatalogueCard, "documentId">>(dataset: GraphDataset, cards: readonly T[]): T[] {
+  const { groupOf } = documentCopies(dataset);
+  if (!groupOf.size) return [...cards];
+  const seen = new Set<readonly string[]>();
+  return cards.filter((card) => {
+    const group = groupOf.get(card.documentId)?.documentIds;
+    if (!group) return true;
+    if (seen.has(group)) return false;
+    seen.add(group);
+    return true;
+  });
 }
 
 /** What a catalogue query matches documents on; every given condition must hold. */
@@ -139,6 +214,8 @@ export interface CatalogueGroupCount {
   documents: CatalogueMatch[];
   /** Each spelling counted under the group, with its documents, most frequent first. */
   variants: { value: string; documents: number }[];
+  /** How many distinct documents the group's documents are: a document filed more than once counts once. */
+  distinct?: number;
 }
 
 export interface CatalogueQueryResult {
@@ -149,6 +226,8 @@ export interface CatalogueQueryResult {
   /** Documents left out by a stated-date filter only because their records do not say where their date comes from. */
   unknownDateSource: number;
   groups: CatalogueGroupCount[] | null;
+  /** The copies of the matching documents that are filed more than once. */
+  copies?: ReadonlyMap<string, CatalogueCopies>;
 }
 
 /** A name as compared: lower case, accents and punctuation gone, spaces single. */
@@ -223,7 +302,15 @@ export function queryCatalogue(
     }
     matches.push({ card, record });
   });
-  return { matches, total: cards.length, withoutRecord, unknownDateSource, groups: groupBy ? groupMatches(matches, groupBy) : null };
+  const distinct = (documents: readonly CatalogueMatch[]) => distinctCards(dataset, documents.map((match) => match.card)).length;
+  return {
+    matches,
+    total: cards.length,
+    withoutRecord,
+    unknownDateSource,
+    groups: groupBy ? groupMatches(matches, groupBy, distinct) : null,
+    copies: copiesOf(dataset, matches.map((match) => match.card.documentId)),
+  };
 }
 
 function groupValues(match: CatalogueMatch, groupBy: CatalogueGroup): string[] {
@@ -277,7 +364,11 @@ interface GroupBuild {
   spellings: Map<string, Set<CatalogueMatch>>;
 }
 
-function groupMatches(matches: CatalogueMatch[], groupBy: CatalogueGroup): CatalogueGroupCount[] {
+function groupMatches(
+  matches: CatalogueMatch[],
+  groupBy: CatalogueGroup,
+  distinct: (documents: readonly CatalogueMatch[]) => number,
+): CatalogueGroupCount[] {
   const organizations = groupBy !== "folder" && groupBy !== "year" && groupBy !== "type" && groupBy !== "place";
   // Spellings of one name fall together: case, punctuation and a trailing legal form for any field, and an
   // organization's qualifiers - its office, line of work or unit - for an organization.
@@ -295,15 +386,16 @@ function groupMatches(matches: CatalogueMatch[], groupBy: CatalogueGroup): Catal
   if (organizations) {
     mergeShortNames(groups);
   }
+  // Ranked by distinct documents, so a document filed twice does not lift its group above another's.
   return [...groups.values()]
     .map((group) => {
       // Most documents first; a tie keeps the order first seen, which a stable sort leaves.
       const variants = [...group.spellings]
         .map(([value, documents]) => ({ value, documents: documents.size }))
         .sort((a, b) => b.documents - a.documents);
-      return { value: variants[0]!.value, documents: group.documents, variants };
+      return { value: variants[0]!.value, documents: group.documents, variants, distinct: distinct(group.documents) };
     })
-    .sort((a, b) => b.documents.length - a.documents.length || a.value.localeCompare(b.value));
+    .sort((a, b) => b.distinct - a.distinct || b.documents.length - a.documents.length || a.value.localeCompare(b.value));
 }
 
 /**
@@ -344,21 +436,45 @@ const ROLE_WORDS: Partial<Record<OrganizationRole, string>> = { author: "prepare
 export function recordedRole(dataset: GraphDataset, filter: { organizations: readonly string[]; role: OrganizationRole | null }): string | null {
   const words = filter.role ? ROLE_WORDS[filter.role] : undefined;
   if (!words || !filter.organizations.length) return null;
-  const { matches } = queryCatalogue(dataset, { organizations: filter.organizations, role: filter.role! });
+  const { matches, copies } = queryCatalogue(dataset, { organizations: filter.organizations, role: filter.role! });
   if (!matches.length) return null;
   const named = filter.organizations.join(" or ");
+  const listed = distinctCards(dataset, matches.map((match) => match.card));
+  const files = matches.length > listed.length ? `, in ${matches.length} files` : "";
   return [
-    `By their records, ${matches.length} document${matches.length === 1 ? " is" : "s are"} ${words} ${named}:`,
-    ...matches.map((match, index) => `${index + 1}. ${match.card.name}${match.card.folder ? ` [folder ${match.card.folder}]` : ""}`),
+    `By their records, ${listed.length} document${listed.length === 1 ? " is" : "s are"} ${words} ${named}${files}:`,
+    ...listed.flatMap((card, index) => {
+      const copy = copies?.get(card.documentId);
+      return [`${index + 1}. ${card.name}${card.folder ? ` [folder ${card.folder}]` : ""}`, ...(copy ? [`   ${renderCopies(copy.cards, copy.differingLines)}`] : [])];
+    }),
     `Count another document as ${words} ${named} only where a quote from it says so; a reading that says so without such a quote is not enough.`,
   ].join("\n");
 }
 
-/** A catalogue query's result as the agent reads it: the counts first, then each document's record. */
+/**
+ * A catalogue query's result as the agent reads it: the counts first, then
+ * each document's record. A document filed more than once is numbered once,
+ * its other files named under it, so the numbers count documents, not files.
+ */
 export function renderCatalogueQuery(result: CatalogueQueryResult, groupBy?: CatalogueGroup): string {
-  const folders = new Set(result.matches.map((match) => match.card.folder ?? match.card.documentId));
+  const copies = result.copies ?? new Map<string, CatalogueCopies>();
+  // Each document once, under the first of its files that matches; its other files are named under it.
+  const copyOf = new Map<string, string>();
+  const listed = result.matches.filter((match) => {
+    if (copyOf.has(match.card.documentId)) return false;
+    for (const copy of copies.get(match.card.documentId)?.cards ?? []) copyOf.set(copy.documentId, match.card.documentId);
+    return true;
+  });
+  const folderCount = (matches: readonly CatalogueMatch[]) => {
+    const size = new Set(matches.map((match) => match.card.folder ?? match.card.documentId)).size;
+    return `${size} folder${size === 1 ? "" : "s"}`;
+  };
   const lines = [
-    `${result.matches.length} of ${result.total} documents match, in ${folders.size} folder${folders.size === 1 ? "" : "s"}.` +
+    `${result.matches.length} of ${result.total} documents match, in ${folderCount(result.matches)}.` +
+      (listed.length < result.matches.length
+        ? ` Of them, ${copyCount(result.matches.length - listed.length)} of another that matches - one document filed again, in another folder or under another name - ` +
+          `so they are ${listed.length} distinct documents, in ${folderCount(listed)}: count each once.`
+        : "") +
       (result.withoutRecord ? ` ${result.withoutRecord} documents have no record and match only by text.` : "") +
       (result.unknownDateSource
         ? ` ${result.unknownDateSource} more match all else but their records do not say where their date comes from; read them to see whether they state it.`
@@ -367,23 +483,35 @@ export function renderCatalogueQuery(result: CatalogueQueryResult, groupBy?: Cat
   if (result.groups && groupBy) {
     lines.push(
       "",
-      `By ${groupBy} - counted from the documents' records, which can miss what a document states: where a reading of a document names one its record lacks, count it too.`,
+      `By ${groupBy} - counted from the documents' records, which can miss what a document states: where a reading of a document names one its record lacks, count it too.` +
+        (listed.length < result.matches.length ? " Files that are one document are joined by \" = \" and counted once." : ""),
     );
     for (const group of result.groups) {
-      lines.push(`- ${group.value}: ${group.documents.length} (${group.documents.map((match) => match.card.name).join("; ")})`);
+      const distinct = group.distinct ?? group.documents.length;
+      const inGroup = new Set(group.documents.map((match) => match.card.documentId));
+      const names = group.documents.flatMap((match) => {
+        const original = copyOf.get(match.card.documentId);
+        if (original && inGroup.has(original)) return [];
+        const alike = (copies.get(match.card.documentId)?.cards ?? []).filter((card) => inGroup.has(card.documentId));
+        return [[match.card, ...alike].map((card) => card.name).join(" = ")];
+      });
+      const count = distinct < group.documents.length ? `${distinct} documents in ${group.documents.length} files` : String(distinct);
+      lines.push(`- ${group.value}: ${count} (${names.join("; ")})`);
       if (group.variants.length > 1) {
         lines.push(`  counted together as ${group.variants.map((variant) => `${variant.value} (${variant.documents})`).join("; ")}`);
       }
     }
   }
   lines.push("", "Documents:");
-  result.matches.slice(0, CATALOGUE_MAX_CARDS).forEach((match, index) => {
+  listed.slice(0, CATALOGUE_MAX_CARDS).forEach((match, index) => {
     const fields = match.record ? renderRecord(match.record) : "no record";
     const folder = match.card.folder ? ` [folder ${match.card.folder}]` : "";
     lines.push(`${index + 1}. ${match.card.name} (${match.card.documentId})${folder}: ${fields}`);
+    const copy = copies.get(match.card.documentId);
+    if (copy) lines.push(`   ${renderCopies(copy.cards, copy.differingLines)}`);
   });
-  if (result.matches.length > CATALOGUE_MAX_CARDS) {
-    lines.push(`... and ${result.matches.length - CATALOGUE_MAX_CARDS} more.`);
+  if (listed.length > CATALOGUE_MAX_CARDS) {
+    lines.push(`... and ${listed.length - CATALOGUE_MAX_CARDS} more.`);
   }
   return lines.join("\n");
 }

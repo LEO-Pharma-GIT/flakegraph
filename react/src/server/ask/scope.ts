@@ -7,6 +7,18 @@ import type { AskScope } from "./types";
 /** Scoped copies kept per graph, the latest few: a question scopes its graph the same way several times. */
 const SCOPES_KEPT = 8;
 const scoped = new WeakMap<GraphDataset, Map<string, GraphDataset>>();
+// Each scoped copy's graph as loaded.
+const origins = new WeakMap<GraphDataset, GraphDataset>();
+
+/**
+ * The graph as loaded that a scoped copy was made from, or the graph itself.
+ * What is computed once per graph over all its text - which documents are
+ * copies of one another - is computed on this: a scope that keeps only some
+ * of a document's chunks would tell nothing about the document as a whole.
+ */
+export function loadedDataset(dataset: GraphDataset): GraphDataset {
+  return origins.get(dataset) ?? dataset;
+}
 
 /**
  * The graph as a scope leaves it. The copy is made once per graph and scope
@@ -25,6 +37,7 @@ export function scopeDataset(dataset: GraphDataset, scope?: AskScope): GraphData
     return known;
   }
   const copy = scopeAnew(dataset, scope);
+  if (copy !== dataset) origins.set(copy, loadedDataset(dataset));
   if (!copies) scoped.set(dataset, (copies = new Map()));
   copies.set(key, copy);
   if (copies.size > SCOPES_KEPT) copies.delete(copies.keys().next().value!);

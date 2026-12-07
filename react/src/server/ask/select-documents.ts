@@ -25,7 +25,8 @@ import { generateText, Output } from "ai";
 import { z } from "zod";
 import type { GraphDataset } from "../protocol/schema";
 import { documentRecords } from "./card-record";
-import { catalogueCards, findDocuments, normalName, queryCatalogue, type CatalogueCard, type CatalogueFilter } from "./catalogue";
+import { catalogueCards, distinctCards, findDocuments, normalName, queryCatalogue, type CatalogueCard, type CatalogueFilter } from "./catalogue";
+import { documentCopies } from "./copies";
 import type { AskEmbedding } from "./embedding-model";
 import { errorMessage } from "./errors";
 import { resolveReaderModel, WITHOUT_REASONING } from "./model";
@@ -257,10 +258,14 @@ export async function selectDocuments(args: {
     const position = positionOf.get(documentId);
     return position == null ? [] : [position];
   }));
-  const ranked = fuseRankings(rankings, total).map((position) => all.cards[position]!);
+  // A document filed more than once is ranked, screened and read once, as the first of its files.
+  const ranked = distinctCards(dataset, fuseRankings(rankings, total).map((position) => all.cards[position]!));
 
-  // 4. Screen the best search candidates not already chosen exactly.
+  // 4. Screen the best search candidates not already chosen exactly. A copy
+  // of a document chosen exactly holds its text, and is chosen with it.
   const exact = new Set([...byRecord, ...byEntity]);
+  const { groupOf } = documentCopies(dataset);
+  for (const documentId of [...exact]) for (const copy of groupOf.get(documentId)?.documentIds ?? []) exact.add(copy);
   const breadth = args.scope?.scope === "collection" || args.scope?.counts ? SCREENED_FOR_COLLECTION : SCREENED_FOR_SEVERAL;
   const candidates = ranked.filter((card) => !exact.has(card.documentId)).slice(0, breadth);
   const screened = await screen(args.question, candidates, args.scope?.aspects ?? [], args.signal);
@@ -273,7 +278,7 @@ export async function selectDocuments(args: {
       return card ? [card] : [];
     })
     .sort((a, b) => (order.get(a.documentId) ?? total) - (order.get(b.documentId) ?? total));
-  let cards = [...exactCards, ...screened].slice(0, PER_DOCUMENT_MAX_DOCUMENTS);
+  let cards = distinctCards(dataset, [...exactCards, ...screened]).slice(0, PER_DOCUMENT_MAX_DOCUMENTS);
   if (!cards.length) {
     // Nothing matched at all: read the best of the search rather than nothing.
     cards = ranked.slice(0, Math.min(breadth, PER_DOCUMENT_MAX_DOCUMENTS));

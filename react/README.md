@@ -277,6 +277,14 @@ evidence retrieval for questions. Every Ask tool uses the selected document or
 perspective scope. Perspective quotes come from chunks that ground the retained
 entities and relations; a shared supporting chunk can contain neighboring text.
 
+A document filed more than once - the same report saved in another folder or
+under another name - is one document to Ask. It finds such copies once per
+loaded graph, from the chunks' text: two documents whose distinct lines agree on
+all but one in a hundred of the larger one's, leaving out the file's location
+lines and the reader model's picture descriptions, are copies. Listings, counts
+and readings name a document's copies with it, count it once and read it once;
+no rebuild is needed.
+
 ### Scripts and tests
 
 | Variable | Default | Role |
