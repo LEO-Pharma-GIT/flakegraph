@@ -96,18 +96,25 @@ const estimateInput = z.object({
 });
 
 /**
- * Write access to the graph a workspace item belongs to, checked inside the
- * write on the state it changes. An item that does not exist is left to the
+ * Write access to the graph a workspace item belongs to. The check is made
+ * before the write, outside the workspace's queue, so a slow role lookup
+ * holds up no one else's write; inside the write the item's graph is compared
+ * with the one checked, and only an item that moved to another graph since
+ * is checked again there. An item that does not exist is left to the
  * workspace function, which reports it.
  */
-function itemGraphWritable(
+async function itemGraphWritable(
   ctx: TrpcContext,
   find: (state: WorkspaceState) => { graphId: string } | undefined,
-): WorkspaceCheck {
+): Promise<WorkspaceCheck> {
+  const checked = find(await loadWorkspace())?.graphId;
+  if (checked) {
+    await runEffect(ctx.controlPlane.requireGraph(checked, "write"));
+  }
   return async (state) => {
-    const item = find(state);
-    if (item) {
-      await runEffect(ctx.controlPlane.requireGraph(item.graphId, "write"));
+    const graphId = find(state)?.graphId;
+    if (graphId && graphId !== checked) {
+      await runEffect(ctx.controlPlane.requireGraph(graphId, "write"));
     }
   };
 }
@@ -608,7 +615,7 @@ export const appRouter = router({
     promotePerspective: protectedProcedure
       .input(z.object({ id: z.string(), lifecycle: z.enum(["draft", "candidate", "production"]) }))
       .mutation(async ({ ctx, input }) => {
-        const writable = itemGraphWritable(ctx, (state) => state.perspectives.find((item) => item.id === input.id));
+        const writable = await itemGraphWritable(ctx, (state) => state.perspectives.find((item) => item.id === input.id));
         await promotePerspective(input.id, input.lifecycle, writable);
         return promotedPerspectiveChanges(input.id, input.lifecycle);
       }),
@@ -625,7 +632,7 @@ export const appRouter = router({
         }),
       )
       .mutation(async ({ ctx, input }) => {
-        const writable = itemGraphWritable(ctx, (state) => state.reviews.find((item) => item.id === input.id));
+        const writable = await itemGraphWritable(ctx, (state) => state.reviews.find((item) => item.id === input.id));
         await decideReview(input.id, input.decision, writable);
         return reviewDecisionChanges(input.id, input.decision);
       }),
@@ -636,12 +643,12 @@ export const appRouter = router({
         return publishedVersionChanges(input.graphId, await publishVersion(input.graphId, input.note));
       }),
     toggleWatch: protectedProcedure.input(z.object({ id: z.string() })).mutation(async ({ ctx, input }) => {
-      const writable = itemGraphWritable(ctx, (state) => state.watches.find((item) => item.id === input.id));
+      const writable = await itemGraphWritable(ctx, (state) => state.watches.find((item) => item.id === input.id));
       const state = await toggleWatch(input.id, writable);
       return watchChanges(state.watches.find((item) => item.id === input.id));
     }),
     applyWatch: protectedProcedure.input(z.object({ id: z.string() })).mutation(async ({ ctx, input }) => {
-      const writable = itemGraphWritable(ctx, (state) => state.watches.find((item) => item.id === input.id));
+      const writable = await itemGraphWritable(ctx, (state) => state.watches.find((item) => item.id === input.id));
       return incrementalChanges(input.id, await applyIncremental(input.id, writable));
     }),
     createWatch: protectedProcedure

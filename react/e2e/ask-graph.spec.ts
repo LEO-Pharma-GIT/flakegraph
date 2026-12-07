@@ -192,14 +192,7 @@ test.describe("ask HTTP contract", () => {
       headers: HEADERS,
       data: { runId: "run_missing_artifacts", question: "Who developed judo?" },
     });
-    // Without a model the graph's own text answers, so the graph is read first
-    // and a missing one is refused; with one, the answer starts while the graph
-    // is read, and says in its stream that it could not be.
-    if (response.status() === 200) {
-      expect(await response.text()).toMatch(/"type":"error","errorText":"[^"]+"/);
-    } else {
-      expect(response.status()).toBe(409);
-    }
+    expect(response.status()).toBe(409);
   });
 
   test("returns 401 for a presented but invalid API key", async ({ request }) => {
@@ -234,7 +227,10 @@ test.describe("ask live model stream", () => {
     expect(done?.type).toBe("done");
     if (done?.type === "done") {
       expect(done.answer.summary.toLowerCase()).toMatch(/kano|judo|kodokan/);
-      expect(done.answer.entityIds.length + done.answer.citations.length).toBeGreaterThan(0);
+      expect(
+        done.answer.entityIds.length + done.answer.citations.length,
+        JSON.stringify({ tools: events.filter((event) => event.type === "tool"), answer: done.answer }).slice(0, 6000),
+      ).toBeGreaterThan(0);
     }
     expect(events.some((event) => event.type === "error")).toBeFalsy();
   });

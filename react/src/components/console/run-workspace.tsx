@@ -323,14 +323,17 @@ export function RunWorkspace({
   const sentence = statusSentence(snapshot, { nodeCount });
   const zeroEntities = quality.data?.zeroEntityFailure || nodeCount === 0;
 
-  function cloneToCompose() {
+  async function cloneToCompose() {
+    // The catalog's row stands in for the run until runs.get answers, and it
+    // carries none of the run's configuration: a clone waits for the real one.
+    const source = run.isPlaceholderData ? await utils.runs.get.fetch({ runId }) : snapshot;
     const last = readLastIngestion(runtime);
-    const raw = snapshot.raw ?? {};
+    const raw = source.raw ?? {};
     writeLastIngestion({
       runtime,
-      graphName: snapshot.graphName || last?.graphName || "",
+      graphName: source.graphName || last?.graphName || "",
       sourceKind: String(raw.sourceKind || last?.sourceKind || "local_path"),
-      sourcePath: String(raw.sourcePath || watchPrefixFrom(snapshot) || last?.sourcePath || ""),
+      sourcePath: String(raw.sourcePath || watchPrefixFrom(source) || last?.sourcePath || ""),
       ...(raw.source && typeof raw.source === "object"
         ? { source: raw.source as Record<string, unknown> }
         : last?.source

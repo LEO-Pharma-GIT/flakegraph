@@ -50,21 +50,25 @@ export async function handleAskRequest(request: Request): Promise<Response> {
     const mode = parseMode(body.mode ?? new URL(request.url).searchParams.get("mode"));
     const topK = clampTopK(body.topK);
     const documentIds = parseDocumentIds(body.documentIds);
-    // Who asks and of which run is settled before the answer starts, so a
-    // refusal keeps its status; the graph is read while it starts.
+    // Who asks and of which run is settled first; the graph is then read
+    // while the model is probed, the perspective looked up and the question
+    // classified, and the answer starts only once the graph is in, so a graph
+    // that cannot be read is refused with its 409 rather than inside a stream.
     const run = await resolveAskRun({ headers: request.headers, runId });
     const dataset = loadAskDataset(run);
     dataset.catch(() => undefined);
+    const signal = AbortSignal.any([request.signal, refused.signal]);
     // Without a language model the graph still answers with its own text:
     // matching entities, relations and quotes. Both stream shapes carry it.
-    const model = await probeAskModel();
-    const signal = AbortSignal.any([request.signal, refused.signal]);
+    const [model, perspective] = await Promise.all([
+      probeAskModel(),
+      perspectiveScope(body.perspectiveId, run.snapshot.graphId),
+    ]);
     // What the question asks for needs only the question: it is decided while the graph is read.
     const classified = model ? { question, scope: classifyQuestion(question, signal) } : undefined;
-    const scope = mergeAskScope(
-      await perspectiveScope(body.perspectiveId, run.snapshot.graphId),
-      documentIds ? { documentIds } : undefined,
-    );
+    classified?.scope.catch(() => undefined);
+    const scope = mergeAskScope(perspective, documentIds ? { documentIds } : undefined);
+    await dataset;
     if (!model) {
       const answer = lexicalAsk(await dataset, question, mode === "global" ? "global" : "local", scope);
       return format === "ndjson"
@@ -117,7 +121,7 @@ interface Answering {
   question: string;
   mode?: QueryMode;
   topK: number;
-  /** Being read; a graph that cannot be read ends the answer with an error in its stream. */
+  /** Already read: a graph that cannot be read is refused with a 409 before the answer starts. */
   dataset: Promise<GraphDataset>;
   scope?: AskScope;
   classified?: ClassifiedQuestion;
@@ -231,7 +235,7 @@ function streamAskUi(args: Answering & { body: AskRequestBody }) {
         writer.write(finish);
       }
     },
-    // A graph whose artifacts cannot be read says so, as its 409 did; anything
+    // A refusal raised once the stream is under way says what it is; anything
     // else keeps the SDK's word, which shows no server detail.
     onError: (error) => (error instanceof AskHttpError ? error.message : "An error occurred."),
   });

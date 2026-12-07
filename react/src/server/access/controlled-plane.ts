@@ -482,7 +482,7 @@ class ControlledPlane implements GraphAccessPlane {
         uploads: (await exclusiveUploads(this.stateRoot, footprint, catalog)).length,
         sharedWith: (record?.grants ?? []).map((item) => item.principal).sort(),
       };
-    }), "Unable to read what deleting this graph removes");
+    }, { changes: false }), "Unable to read what deleting this graph removes");
   }
 
   // ------------------------------------------------------------ internals
@@ -505,16 +505,26 @@ class ControlledPlane implements GraphAccessPlane {
     });
   }
 
-  private mutation<A>(graphId: string, runIds: readonly string[], action: () => Promise<A>): Promise<A> {
+  /**
+   * Hold the graph (and runs) while `action` runs. One that changes the
+   * catalog says so on both sides, so every cached run list is read again; a
+   * read that only needs the reservation (`changes: false`) leaves them be.
+   */
+  private mutation<A>(
+    graphId: string,
+    runIds: readonly string[],
+    action: () => Promise<A>,
+    { changes = true }: { changes?: boolean } = {},
+  ): Promise<A> {
     return withResources(this.stateRoot, [`graph:${graphId}`, ...runIds.map((runId) => `run:${runId}`)], async () => {
       // A queued mutation must re-read state after the preceding owner releases
       // it; an earlier read, on this request or another, may already be stale.
-      catalogChanged();
+      if (changes) catalogChanged();
       this.runsMemo = null;
       try {
         return await action();
       } finally {
-        catalogChanged();
+        if (changes) catalogChanged();
         this.runsMemo = null;
       }
     });

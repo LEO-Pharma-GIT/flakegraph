@@ -157,26 +157,24 @@ describe("the NDJSON ask stream", () => {
     expect(events.some((event) => event.type === "done")).toBe(false);
   });
 
-  it("starts on the question while the graph is read, and says in the stream when it cannot be", async () => {
+  it("classifies the question while the graph is read, and refuses a graph that cannot be read with its 409", async () => {
     classified.length = 0;
     let read!: (error: Error) => void;
     graph = () => new Promise((_, reject) => (read = reject));
     const { AskHttpError } = await import("./errors");
     try {
-      const response = await handleAskRequest(
+      const pending = handleAskRequest(
         new Request("https://console.example.test/api/ask", {
           method: "POST",
           body: JSON.stringify({ runId: "run_1", question: "Who conducted the study?", format: "ndjson" }),
         }),
       );
-      // The answer has started, and the question is being classified, before the graph is read.
-      expect(response.status).toBe(200);
-      expect(classified).toEqual(["Who conducted the study?"]);
+      // The question is being classified before the graph is in.
+      await vi.waitFor(() => expect(classified).toEqual(["Who conducted the study?"]));
       read(new AskHttpError(409, "Graph artifacts are not available.", "artifacts_unavailable"));
-      const events: AskStreamEvent[] = [];
-      for await (const event of readAskNdjson(response)) events.push(event);
-      expect(events[0]).toMatchObject({ type: "status", phase: "loading_graph" });
-      expect(events.at(-1)).toMatchObject({ type: "error", code: "artifacts_unavailable", message: "Graph artifacts are not available." });
+      const response = await pending;
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ error: "Graph artifacts are not available.", code: "artifacts_unavailable" });
 
       graph = async () => Promise.reject(new AskHttpError(409, "Graph artifacts are not available.", "artifacts_unavailable"));
       const ui = await handleAskRequest(
@@ -185,8 +183,7 @@ describe("the NDJSON ask stream", () => {
           body: JSON.stringify({ runId: "run_1", question: "Who conducted the study?", format: "ui" }),
         }),
       );
-      expect(ui.status).toBe(200);
-      expect(await ui.text()).toContain('"type":"error","errorText":"Graph artifacts are not available."');
+      expect(ui.status).toBe(409);
     } finally {
       graph = async () => ({ graphId: "g1", nodes: [], edges: [] });
     }

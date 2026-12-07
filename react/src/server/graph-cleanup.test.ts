@@ -8,6 +8,7 @@ import { controlledPlane } from "./access/controlled-plane";
 import { loadAccess, updateAccess, claimUpload } from "./access/store";
 import { readGraphNames, renameGraph, writeRunRecord } from "./catalog";
 import { readUploadedGold, saveUploadedGold } from "./gold-store";
+import { graphFootprint, removeGraphRecords } from "./graph-cleanup";
 import type { ControlPlane } from "./protocol/runtime";
 import type { RunSnapshot } from "./protocol/schema";
 import { loadWorkspace, patchWorkspace } from "./workspace";
@@ -134,6 +135,33 @@ describe("deleting a graph", () => {
     expect((await readGraphNames(root)).graph_b).toBe("graph_b name");
     expect(await readUploadedGold(root, "graph_b")).not.toBeNull();
     expect(access.uploads.job_shared).toBeDefined();
+  });
+
+  it("removes an upload two graphs shared when both are deleted at once", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "fg-delete-"));
+    const upload = path.join(root, "uploads", "job_shared");
+    await mkdir(upload, { recursive: true });
+    await writeFile(path.join(upload, "doc.md"), "text");
+    await updateAccess(root, (state) => claimUpload(state, "job_shared", "ALICE@EXAMPLE.COM"));
+    for (const [runId, graphId] of [["run_c1", "graph_c"], ["run_d1", "graph_d"]] as const) {
+      await writeRunRecord(path.join(root, "runs", runId), {
+        runId,
+        graphId,
+        status: "succeeded",
+        runtime: "local",
+        owner: "ALICE@EXAMPLE.COM",
+        sourcePath: upload,
+      });
+    }
+    // Both footprints are taken before either cleanup runs, as two deletes
+    // under way together take them.
+    const footprints = await Promise.all([graphFootprint(root, "graph_c"), graphFootprint(root, "graph_d")]);
+
+    const removed = await Promise.all(footprints.map((footprint) => removeGraphRecords(root, footprint)));
+
+    // Whichever cleanup went second saw the folder as its own.
+    expect(removed.map((jobs) => jobs.length).sort()).toEqual([0, 1]);
+    expect(existsSync(upload)).toBe(false);
   });
 
   it("waits for work under way to be cancelled", async () => {

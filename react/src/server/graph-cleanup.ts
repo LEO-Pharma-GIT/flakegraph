@@ -63,10 +63,16 @@ export async function graphFootprint(
  * Returns the upload folders removed, for the access store to forget.
  */
 export async function removeGraphRecords(stateRoot: string, footprint: GraphFootprint): Promise<string[]> {
-  // Read afresh: another graph may have started reading one of these folders since the footprint was taken.
-  const removed = await exclusiveUploads(stateRoot, footprint);
+  // Read afresh: another graph may have started reading one of these folders
+  // since the footprint was taken. Deciding and removing the runs happen as
+  // one step per state root, so two graphs deleted together that read one
+  // folder do not each see the other's runs still using it and both keep it.
+  const removed = await oneCleanupAtATime(stateRoot, async () => {
+    const own = await exclusiveUploads(stateRoot, footprint);
+    await Promise.all(footprint.runIds.map((runId) => rm(runDirectory(stateRoot, runId), { recursive: true, force: true })));
+    return own;
+  });
   await Promise.all([
-    ...footprint.runIds.map((runId) => rm(runDirectory(stateRoot, runId), { recursive: true, force: true })),
     ...footprint.outputs
       .filter((output) => isWithin(stateRoot, output) && path.resolve(output) !== path.resolve(stateRoot))
       .map((output) => rm(output, { recursive: true, force: true })),
@@ -78,6 +84,21 @@ export async function removeGraphRecords(stateRoot: string, footprint: GraphFoot
 
   await Promise.all(removed.map((jobId) => rm(path.join(stateRoot, "uploads", jobId), { recursive: true, force: true })));
   return removed;
+}
+
+/** Each state root's cleanups, in turn: on `globalThis`, as Next may bundle the routes that delete apart. */
+const cleanupHolder = globalThis as typeof globalThis & { flakegraphCleanups?: Map<string, Promise<unknown>> };
+
+async function oneCleanupAtATime<A>(stateRoot: string, action: () => Promise<A>): Promise<A> {
+  const queues = (cleanupHolder.flakegraphCleanups ??= new Map());
+  const key = path.resolve(stateRoot);
+  const next = (queues.get(key) ?? Promise.resolve()).catch(() => undefined).then(action);
+  queues.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (queues.get(key) === next) queues.delete(key);
+  }
 }
 
 /** The upload folders only this graph was built from: no other graph's run read them. */
