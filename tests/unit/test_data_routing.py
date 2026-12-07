@@ -47,7 +47,7 @@ def test_a_data_file_is_read_by_the_builtin_parser_and_others_by_the_provider(
 
 
 def test_the_console_lists_the_suffixes_the_pipeline_reads() -> None:
-    source = (Path(__file__).resolve().parents[2] / "react/src/server/providers.ts").read_text()
+    source = (Path(__file__).resolve().parents[2] / "react/src/server/readable-files.ts").read_text()
     listed = source.split("export const SUPPORTED_SUFFIXES = new Set([", 1)[1].split("]);", 1)[0]
     console = {line.strip().strip(",").strip('"') for line in listed.splitlines()}
     assert console >= SUPPORTED_SUFFIXES
