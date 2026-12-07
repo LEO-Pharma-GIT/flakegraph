@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState, type ComponentProps } from "react";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys, trpc, useSession } from "@/components/providers";
@@ -41,6 +41,7 @@ import {
 import { AlertTriangle, ChevronDown, FileX, Lock } from "lucide-react";
 import { buildGraphML } from "@/lib/graph-geometry";
 import { graphFacetOptions, graphStarterQuestions } from "@/lib/graph-facets";
+import { createValueStore, useStoreValue, type ValueStore } from "@/lib/value-store";
 import { graphNodeLabel } from "@/lib/graph-geometry";
 import { downloadFile, downloadJson } from "@/lib/downloads";
 import { resolvedFailures } from "@/lib/resolved-failures";
@@ -230,8 +231,10 @@ export function RunWorkspace({
   const [exploreSeed, setExploreSeed] = useState("");
   const [workspaceTab, setWorkspaceTab] = useState<string | null>(null);
   // What Explore's filters leave: the Data tab tables and the Export menu
-  // read it, so a filter set on the canvas narrows both.
-  const [focus, setFocus] = useState<ExploreFocus>({ nodes: [], edges: [], summary: null });
+  // read it, so a filter set on the canvas narrows both. It is a store they
+  // subscribe to rather than state here, so a filter change renders them and
+  // not the whole workspace.
+  const [focusStore] = useState(() => createValueStore<ExploreFocus>({ nodes: [], edges: [], summary: null }));
   const [jump, setJump] = useState<{ id: string; nonce: number } | null>(null);
   const [neighborhoodJump, setNeighborhoodJump] = useState<{ communityId: string; nonce: number } | null>(null);
   const [clearFiltersNonce, setClearFiltersNonce] = useState(0);
@@ -252,6 +255,23 @@ export function RunWorkspace({
       onJumpConsumed?.();
     }
   }, [jumpSearch, onJumpConsumed]);
+
+  // Derived from the loaded graph once per load, not once per render.
+  const counts = useMemo(() => (graph.data ? graphCounts(graph.data) : null), [graph.data]);
+  const relationTypeIds = useMemo(
+    () => (graph.data ? graphFacetOptions(graph.data).relationTypes.map((item) => item.id) : []),
+    [graph.data],
+  );
+  const entityNames = useMemo(() => (graph.data ? graph.data.nodes.map((node) => graphNodeLabel(node)) : []), [graph.data]);
+  const graphQuestions = useMemo(
+    () => (graph.data ? graphStarterQuestions(graph.data.communities) : []),
+    [graph.data],
+  );
+  const graphId = run.data?.graphId;
+  const graphPerspectives = useMemo(
+    () => (workspace.data?.perspectives ?? []).filter((item) => item.graphId === graphId),
+    [graphId, workspace.data?.perspectives],
+  );
 
   // Pending covers a load that is waiting to be retried, not only one in
   // flight: until the run or an error arrives there is nothing to say.
@@ -299,7 +319,7 @@ export function RunWorkspace({
   const canWrite = access === "owner" || access === "write";
   const canOwn = access === "owner";
   const canRevise = operator && canWrite && capabilities.has("revise") && isSuccessStatus(status);
-  const nodeCount = graph.data ? graphCounts(graph.data).nodes : null;
+  const nodeCount = counts ? counts.nodes : null;
   const sentence = statusSentence(snapshot, { nodeCount });
   const zeroEntities = quality.data?.zeroEntityFailure || nodeCount === 0;
 
@@ -337,7 +357,7 @@ export function RunWorkspace({
             {snapshot.graphId} · {snapshot.storageKind === "snowflake" ? snapshot.storageLocation : snapshot.outputPath} ·{" "}
             {formatRelativeTime(snapshot.updatedAt)}
             {versionLine(snapshot) ? <> · {versionLine(snapshot)}</> : null}
-            {graph.data ? <> · {graphCountsLine(graph.data)}</> : null}
+            {counts ? <> · {graphCountsLine(counts)}</> : null}
           </>
         }
         actions={
@@ -366,7 +386,7 @@ export function RunWorkspace({
                 snapshot={snapshot}
                 dataset={graph.data}
                 quality={quality.data}
-                focus={focus}
+                focusStore={focusStore}
                 estimate={workspace.data?.estimates[runId] ?? null}
                 reviewBundle={runtime !== "snowflake"}
                 snowflake={
@@ -505,7 +525,7 @@ export function RunWorkspace({
             {graph.data ? (
               <GraphExplorer
                 dataset={graph.data}
-                perspectives={(workspace.data?.perspectives ?? []).filter((item) => item.graphId === snapshot.graphId)}
+                perspectives={graphPerspectives}
                 analyst={role === "analyst"}
                 missingGold={quality.data?.gold?.missingRequired ?? []}
                 goldPending={quality.isLoading}
@@ -517,7 +537,7 @@ export function RunWorkspace({
                     : undefined
                 }
                 pinning={pinning}
-                onFocusChange={setFocus}
+                onFocusChange={focusStore.set}
                 jump={jump}
                 neighborhoodJump={neighborhoodJump}
                 clearFiltersNonce={clearFiltersNonce}
@@ -529,10 +549,8 @@ export function RunWorkspace({
               <AskPanel
                 runId={runId}
                 polled={capabilities.has("ask_polled")}
-                perspectives={(workspace.data?.perspectives ?? []).filter(
-                  (item) => item.graphId === snapshot.graphId && (operator || item.lifecycle === "production"),
-                )}
-                graphQuestions={graph.data ? graphStarterQuestions(graph.data.communities) : []}
+                perspectives={graphPerspectives.filter((item) => operator || item.lifecycle === "production")}
+                graphQuestions={graphQuestions}
                 onOpenEntity={(name) => {
                   setExploreSeed(name);
                   setWorkspaceTab("explore");
@@ -557,8 +575,8 @@ export function RunWorkspace({
                 runId={runId}
                 canExport={runtime !== "snowflake"}
                 canReview={canWrite}
-                relationTypes={graph.data ? graphFacetOptions(graph.data).relationTypes.map((item) => item.id) : []}
-                entityNames={graph.data ? graph.data.nodes.map((node) => graphNodeLabel(node)) : []}
+                relationTypes={relationTypeIds}
+                entityNames={entityNames}
               />
           </TabsContent>
           {canRevise ? (
@@ -595,9 +613,9 @@ export function RunWorkspace({
           </TabsContent>
           <TabsContent value="data">
             {graph.data ? (
-              <GraphDataTables
+              <FocusedDataTables
                 dataset={graph.data}
-                focus={focus}
+                focusStore={focusStore}
                 missingGold={quality.data?.gold?.missingRequired ?? []}
                 selectedId={jump?.id ?? null}
                 onShowInGraph={(id) => {
@@ -1312,11 +1330,19 @@ function gapsByFile(gaps: ExtractionGaps | undefined): ReadonlyMap<string, numbe
  * the two graph formats follow Explore's filters while the bundle and the
  * consumption record are the whole run.
  */
+/** The Data tab's tables, following the focus Explore leaves. */
+function FocusedDataTables({
+  focusStore,
+  ...props
+}: Omit<ComponentProps<typeof GraphDataTables>, "focus"> & { focusStore: ValueStore<ExploreFocus> }) {
+  return <GraphDataTables {...props} focus={useStoreValue(focusStore)} />;
+}
+
 function ExportMenu({
   snapshot,
   dataset,
   quality,
-  focus,
+  focusStore,
   estimate,
   reviewBundle: offerBundle,
   snowflake,
@@ -1324,12 +1350,13 @@ function ExportMenu({
   snapshot: RunSnapshot;
   dataset: GraphDataset | undefined;
   quality: unknown;
-  focus: ExploreFocus;
+  focusStore: ValueStore<ExploreFocus>;
   estimate: ConsumptionEstimate | null;
   reviewBundle: boolean;
   /** On a fleet: whether its profile names a Snowflake account, and what to open. Null off the fleet. */
   snowflake: { available: boolean; onPublish: () => void } | null;
 }) {
+  const focus = useStoreValue(focusStore);
   const graphReady = Boolean(dataset) && focus.nodes.length > 0;
   const scope = focus.summary
     ? `${focus.nodes.length.toLocaleString()} entities · ${focus.edges.length.toLocaleString()} relations, filtered by ${focus.summary}`
@@ -1408,8 +1435,7 @@ function ExportMenu({
 }
 
 /** "49 docs · 6,526 entities · 847 relations · 11,871 evidence", where the graph is named. */
-function graphCountsLine(dataset: GraphDataset): string {
-  const counts = graphCounts(dataset);
+function graphCountsLine(counts: ReturnType<typeof graphCounts>): string {
   return `${counts.documents.toLocaleString()} docs · ${counts.nodes.toLocaleString()} entities · ${counts.edges.toLocaleString()} relations · ${counts.evidence.toLocaleString()} evidence`;
 }
 

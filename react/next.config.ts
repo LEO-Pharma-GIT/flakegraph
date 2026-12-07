@@ -55,6 +55,9 @@ const nextConfig: NextConfig = {
   // build after it, which would otherwise check the same code again. Every
   // other build, the images' included, still fails on a type error.
   typescript: { ignoreBuildErrors: process.env.FLAKEGRAPH_BUILD_TYPECHECKED === "1" },
+  // Memoises components and hooks at build time, so a parent's render does
+  // not cascade through children whose props did not change.
+  reactCompiler: true,
   // Kept out of the bundle: native modules (DuckDB, the Snowflake driver) and
   // packages that load files at run time.
   serverExternalPackages: [
