@@ -40,13 +40,37 @@ const SAMPLE_PACKS: ReadonlyArray<Omit<SamplePack, "ontology">> = [
 ];
 
 /**
+ * Every session read used to stat the pack folders and parse their ontology
+ * files. The answer changes only when a pack is downloaded, so it is held a
+ * minute: a pack fetched after start-up still appears without a restart.
+ */
+const SAMPLE_PACK_TTL_MS = 60_000;
+const samplePackReads = new Map<string, { at: number; packs: Promise<SamplePack[]> }>();
+
+/**
  * The packs whose files are actually here.
  *
  * A laptop checkout has both; the fleet image ships the small one and the
  * papers must be downloaded first. Offering a pack that is not on the host
  * only produces "Input path does not exist" after the click.
  */
-export async function availableSamplePacks(repositoryRoot: string): Promise<SamplePack[]> {
+export function availableSamplePacks(repositoryRoot: string, now: number = Date.now()): Promise<SamplePack[]> {
+  const held = samplePackReads.get(repositoryRoot);
+  if (held && now - held.at < SAMPLE_PACK_TTL_MS) {
+    return held.packs;
+  }
+  const packs = readSamplePacks(repositoryRoot);
+  samplePackReads.set(repositoryRoot, { at: now, packs });
+  // A failed read is not kept: the next request tries again.
+  packs.catch(() => {
+    if (samplePackReads.get(repositoryRoot)?.packs === packs) {
+      samplePackReads.delete(repositoryRoot);
+    }
+  });
+  return packs;
+}
+
+async function readSamplePacks(repositoryRoot: string): Promise<SamplePack[]> {
   const packs = await Promise.all(
     SAMPLE_PACKS.map(async (pack) => {
       try {
