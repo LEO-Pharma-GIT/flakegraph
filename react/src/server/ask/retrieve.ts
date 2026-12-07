@@ -123,10 +123,14 @@ interface EvidenceIndex {
   byEntity: Map<string, number[]>;
   /** The quotes each entity name occurs in, by position, as names are asked for. */
   mentions: Map<string, number[]>;
+  /** Every lowered quote in one text, and where each starts in it, built when a name is first looked for. */
+  joined?: string;
+  starts?: Int32Array;
 }
 
 /** Names whose quotes are kept per graph; past it the list starts again. */
 const MENTIONS_KEPT = 20_000;
+const QUOTE_SEPARATOR = "\u0000";
 
 const indexes = new WeakMap<GraphDataset, GraphIndexes>();
 
@@ -427,9 +431,43 @@ function evidenceIndex(dataset: GraphDataset): EvidenceIndex {
 function mentionsOf(index: EvidenceIndex, name: string): number[] {
   let found = index.mentions.get(name);
   if (!found) {
-    found = index.lowered.flatMap((quote, position) => (quote.includes(name) ? [position] : []));
+    found = name.includes(QUOTE_SEPARATOR)
+      ? index.lowered.flatMap((quote, position) => (quote.includes(name) ? [position] : []))
+      : occurrences(index, name);
     if (index.mentions.size >= MENTIONS_KEPT) index.mentions.clear();
     index.mentions.set(name, found);
+  }
+  return found;
+}
+
+/**
+ * The quotes a name occurs in, found by searching every quote at once: one
+ * native search over their joined text, rather than one call per quote. A
+ * name without the separator cannot match across two quotes.
+ */
+function occurrences(index: EvidenceIndex, name: string): number[] {
+  if (index.joined === undefined) {
+    index.joined = index.lowered.join(QUOTE_SEPARATOR);
+    index.starts = new Int32Array(index.lowered.length);
+    let offset = 0;
+    index.lowered.forEach((quote, position) => {
+      index.starts![position] = offset;
+      offset += quote.length + QUOTE_SEPARATOR.length;
+    });
+  }
+  const { joined, starts } = index as Required<EvidenceIndex>;
+  const found: number[] = [];
+  for (let at = joined.indexOf(name); at !== -1; ) {
+    // The quote the match starts in: the last whose start is at or before it.
+    let low = 0;
+    let high = starts.length - 1;
+    while (low < high) {
+      const middle = (low + high + 1) >> 1;
+      if (starts[middle]! <= at) low = middle;
+      else high = middle - 1;
+    }
+    found.push(low);
+    at = low + 1 < starts.length ? joined.indexOf(name, starts[low + 1]) : -1;
   }
   return found;
 }
