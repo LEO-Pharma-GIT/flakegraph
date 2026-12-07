@@ -14,6 +14,7 @@ import {
   withdrawnRunIds,
   withdrawRun,
   graphName,
+  readGraphNames,
   renameGraph as persistGraphName,
   snapshotFromRecord,
   cloneFieldsFromRequest,
@@ -236,17 +237,15 @@ export class KubernetesRuntime implements ControlPlane {
     return Effect.tryPromise({
       try: async () => {
         const catalog = await listRunRecords(this.stateRoot, limit);
+        // One read of the names for the whole list, not one per run.
+        const names = await readGraphNames(this.stateRoot);
         const records = new Map(
           catalog
             .filter(({ record }) => String(record.runtime || "") === "kubernetes")
             .map(({ record }) => [record.runId, record] as const),
         );
-        const local = await Promise.all(
-          [...records.values()].map(async (record) =>
-            snapshotFromRecord(record, {
-              graphName: (await graphName(this.stateRoot, record.graphId)) ?? record.graphName ?? null,
-            }),
-          ),
+        const local = [...records.values()].map((record) =>
+          snapshotFromRecord(record, { graphName: names[record.graphId] ?? record.graphName ?? null }),
         );
         if (this.stubbed) {
           return local;
@@ -276,7 +275,7 @@ export class KubernetesRuntime implements ControlPlane {
           }
           seen.add(row.id);
           const record = records.get(row.id);
-          const name = await graphName(this.stateRoot, row.graphId);
+          const name = names[row.graphId] ?? null;
           const documents = counts.get(row.id) ?? { total: null, completed: 0, failed: 0 };
           const snapshot = record
             ? snapshotFromRecord(

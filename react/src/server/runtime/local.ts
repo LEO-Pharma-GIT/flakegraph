@@ -1,11 +1,13 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { Effect } from "effect";
 import { documentStatusesFromEvents, type DocumentStatus } from "../documents";
 import {
   graphName,
   listRunRecords,
+  readGraphNames,
+  readJsonFileCached,
   readRunRecord,
   renameGraph as persistGraphName,
   runDirectory,
@@ -209,6 +211,8 @@ export class LocalRuntime implements ControlPlane {
     return Effect.tryPromise({
       try: async () => {
         const rows = await listRunRecords(this.stateRoot, limit);
+        // One read of the names for the whole list, not one per run.
+        const names = await readGraphNames(this.stateRoot);
         const snapshots: RunSnapshot[] = [];
         for (const { directory, record } of rows) {
           if (String(record.runtime || "local") !== "local") {
@@ -216,9 +220,9 @@ export class LocalRuntime implements ControlPlane {
           }
           const managed = processRegistry.get(record.runId);
           if (managed && (managed.process.exitCode === null || isActiveStatus(String(record.status)))) {
-            snapshots.push(await this.snapshotFromLive(record.runId));
+            snapshots.push(await this.snapshotFromLive(record.runId, names));
           } else {
-            snapshots.push(await this.catalogSnapshot(directory, record, false));
+            snapshots.push(await this.catalogSnapshot(directory, record, false, names));
           }
         }
         return snapshots;
@@ -419,7 +423,7 @@ export class LocalRuntime implements ControlPlane {
     return path.isAbsolute(location) ? location : path.resolve(this.repositoryRoot, location);
   }
 
-  private async snapshotFromLive(runId: string): Promise<RunSnapshot> {
+  private async snapshotFromLive(runId: string, names?: Readonly<Record<string, string>>): Promise<RunSnapshot> {
     const managed = processRegistry.get(runId);
     const directory = runDirectory(this.stateRoot, runId);
     const record = await readRunRecord(directory);
@@ -444,7 +448,7 @@ export class LocalRuntime implements ControlPlane {
       status,
       startedAt: managed?.startedAt ?? record.startedAt ?? null,
       updatedAt: progress.updatedAt ?? record.updatedAt ?? null,
-      graphName: (await graphName(this.stateRoot, managed?.graphId ?? record.graphId)) ?? record.graphName ?? null,
+      graphName: (names ? names[managed?.graphId ?? record.graphId] : await graphName(this.stateRoot, managed?.graphId ?? record.graphId)) ?? record.graphName ?? null,
       stages: progress.stages,
       events: progress.events.slice(-200),
       documentsTotal: progress.documentsTotal,
@@ -486,6 +490,7 @@ export class LocalRuntime implements ControlPlane {
     directory: string,
     record: Awaited<ReturnType<typeof readRunRecord>>,
     includeProgress: boolean,
+    names?: Readonly<Record<string, string>>,
   ): Promise<RunSnapshot> {
     const progress = includeProgress
       ? await readLocalProgress(path.join(directory, "events.jsonl"))
@@ -517,7 +522,7 @@ export class LocalRuntime implements ControlPlane {
     ) {
       status = ARTIFACTS_UNAVAILABLE_STATUS;
     }
-    const name = await graphName(this.stateRoot, record.graphId);
+    const name = names ? names[record.graphId] : await graphName(this.stateRoot, record.graphId);
     return snapshotFromRecord(
       { ...record, status },
       {
@@ -539,12 +544,8 @@ export class LocalRuntime implements ControlPlane {
 
 /** Shared graph output recovers a worker only when its committed report names that run. */
 async function artifactsBelongToRun(directory: string, runId: string, graphId: string): Promise<boolean> {
-  try {
-    const report = JSON.parse(await readFile(path.join(directory, "run_report.json"), "utf8"));
-    return report?.job_id === runId && report?.graph_id === graphId;
-  } catch {
-    return false;
-  }
+  const report = await readJsonFileCached<Record<string, unknown>>(path.join(directory, "run_report.json"));
+  return report?.job_id === runId && report?.graph_id === graphId;
 }
 
 export function createLocalRuntime(viewer: Viewer | null = null): LocalRuntime {

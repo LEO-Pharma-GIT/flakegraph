@@ -3,7 +3,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { Effect } from "effect";
 import { documentStatusesFromEvents, type DocumentStatus } from "../documents";
 import { stringify as stringifyYaml } from "yaml";
-import { listRunRecords, readJsonFile, readRunRecord, renameGraph as persistGraphName, runDirectory, runRecordExists, snapshotFromRecord, writeRunRecord, graphName, atomicWriteJson, cloneFieldsFromRequest } from "../catalog";
+import { listRunRecords, readJsonFile, readRunRecord, renameGraph as persistGraphName, runDirectory, runRecordExists, snapshotFromRecord, writeRunRecord, graphName, readGraphNames, atomicWriteJson, cloneFieldsFromRequest } from "../catalog";
 import { buildRunConfig, redactedConfig, writeRunConfig } from "../config";
 import { appEnv } from "../env";
 import { loadLocalGraph } from "../graph";
@@ -180,6 +180,7 @@ export class SnowflakeStubRuntime implements ControlPlane {
       try: async () => {
         const rows = await listRunRecords(this.stateRoot, limit);
         const store = await this.store();
+        const names = await readGraphNames(this.stateRoot);
         const visible = [];
         for (const { record } of rows) {
           if (String(record.runtime || "") !== "snowflake") {
@@ -187,7 +188,7 @@ export class SnowflakeStubRuntime implements ControlPlane {
           }
           visible.push(
             snapshotFromRecord(record, {
-              graphName: (await graphName(this.stateRoot, record.graphId)) ?? record.graphName ?? null,
+              graphName: names[record.graphId] ?? record.graphName ?? null,
               raw: {
                 owner: record.owner ?? store.graphs.find((graph) => graph.graphId === record.graphId)?.owner ?? null,
               },
