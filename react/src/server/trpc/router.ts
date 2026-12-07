@@ -279,9 +279,11 @@ export const appRouter = router({
     scanPii: protectedProcedure
       .input(z.object({ source: z.record(z.string(), z.unknown()), sourceKey: z.string() }))
       .mutation(async ({ ctx, input }) => {
-        const objects = await runEffect(ctx.controlPlane.listSourceObjects(confineSource(input.source)));
+        const [objects, workspace] = await Promise.all([
+          runEffect(ctx.controlPlane.listSourceObjects(confineSource(input.source))),
+          loadWorkspace(),
+        ]);
         const hits = await scanPii(objects);
-        const workspace = await loadWorkspace();
         return {
           hits,
           blocked: hits.length > 0 && !workspace.piiAcknowledged.includes(piiKey(ctx.viewer, input.sourceKey)),

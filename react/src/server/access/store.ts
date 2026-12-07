@@ -48,8 +48,13 @@ export async function updateAccess<T>(
   const previous = queues.get(file) ?? Promise.resolve();
   const next = previous.catch(() => undefined).then(async () => {
     const state = await loadAccess(stateRoot);
+    const before = JSON.stringify(state);
     const result = await change(state);
-    await atomicWriteJson(file, state);
+    // A change that changed nothing is not written: another console sharing
+    // this state may have written since, and a rewrite would undo it.
+    if (JSON.stringify(state) !== before) {
+      await atomicWriteJson(file, state);
+    }
     return result;
   });
   queues.set(file, next);

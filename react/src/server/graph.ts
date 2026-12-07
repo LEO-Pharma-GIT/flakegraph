@@ -2,6 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { existsSync } from "node:fs";
 import { evidenceDocumentId, evidenceEntityId, evidenceRelationId } from "@/lib/evidence";
+import { markPlain } from "@/lib/transformer";
 import { parquetDataValues } from "./data-values";
 import { GraphCache } from "./graph-cache";
 import {
@@ -59,12 +60,16 @@ async function graphVersion(directory: string): Promise<string> {
  * A graph as the browser uses it. Chunks are most of a graph's bytes and the
  * browser only follows them from an entity to its document, so they travel as
  * references; their text stays on the server for retrieval.
+ *
+ * Every loader hands rows over as JSON values already (dates as ISO text,
+ * big integers as numbers, bytes as text), so the answer is marked plain and
+ * travels without superjson's walk; one that is not is still sent through it.
  */
 export function graphForBrowser(dataset: GraphDataset): GraphDataset {
-  return {
+  return markPlain({
     ...dataset,
     chunks: dataset.chunks.map((chunk) => ({ id: chunk.id, document_id: evidenceDocumentId(chunk) })),
-  };
+  });
 }
 
 export async function loadLocalGraph(directory: string, options: GraphLoadOptions = {}): Promise<GraphDataset> {
