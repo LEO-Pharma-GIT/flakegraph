@@ -1,0 +1,726 @@
+{
+  "settings": {
+    "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+    "lease_seconds": 300
+  },
+  "runs": {
+    "run-processing": {
+      "rows": {
+        "run": {
+          "id": "run-processing",
+          "graph_id": "graph-run-processing",
+          "config_json": {
+            "job": {
+              "job_id": "run-processing"
+            },
+            "owner": "alice@example.test"
+          },
+          "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "status": "running",
+          "priority_band": "bulk",
+          "error_json": null,
+          "created_at": "2026-12-07 07:14:10.815241+01",
+          "updated_at": "2026-12-07 07:14:10.874997+01"
+        },
+        "counts": [
+          {
+            "stage": "compact_document",
+            "status": "queued",
+            "task_count": 3,
+            "ready_count": 1,
+            "started_at": null,
+            "completed_at": null,
+            "updated_at": "2026-12-07 07:14:10.868656+01",
+            "progress_json": null
+          },
+          {
+            "stage": "prepare_document",
+            "status": "queued",
+            "task_count": 1,
+            "ready_count": 1,
+            "started_at": null,
+            "completed_at": null,
+            "updated_at": "2026-12-07 07:14:10.819387+01",
+            "progress_json": null
+          },
+          {
+            "stage": "prepare_document",
+            "status": "running",
+            "task_count": 1,
+            "ready_count": 0,
+            "started_at": "2026-12-07 07:14:10.872014+01",
+            "completed_at": null,
+            "updated_at": "2026-12-07 07:14:10.874997+01",
+            "progress_json": {
+              "phase": "parsing",
+              "total": 10,
+              "message": "Reading pages",
+              "completed": 3,
+              "phase_index": 2,
+              "phase_total": 4
+            }
+          },
+          {
+            "stage": "prepare_document",
+            "status": "succeeded",
+            "task_count": 1,
+            "ready_count": 0,
+            "started_at": "2026-12-07 07:14:10.859215+01",
+            "completed_at": "2026-12-07 07:14:10.868656+01",
+            "updated_at": "2026-12-07 07:14:10.868656+01",
+            "progress_json": null
+          }
+        ],
+        "fleet": [
+          {
+            "stage": "compact_document",
+            "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          {
+            "stage": "prepare_document",
+            "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          {
+            "stage": "extract_entity_window",
+            "config_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        ],
+        "failedDocuments": 0,
+        "resolved": []
+      },
+      "now": "2026-12-07T06:14:25.779Z",
+      "cli": {
+        "created_at": "2026-12-07T07:14:10.815241+01:00",
+        "diagnostics": {
+          "config_digest": {
+            "local": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+            "matches": true,
+            "run": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          "queued_tasks": 4,
+          "running_tasks": 1,
+          "seconds_since_update": 14.905,
+          "state": "processing",
+          "warnings": []
+        },
+        "documents_failed": 0,
+        "error": null,
+        "fleet_config_digests": {
+          "compact_document": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "extract_entity_window": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "prepare_document": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+        },
+        "resolved_failure_count": 0,
+        "resolved_failures": [],
+        "run": {
+          "config": {
+            "job": {
+              "job_id": "run-processing"
+            },
+            "owner": "alice@example.test"
+          },
+          "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "graph_id": "graph-run-processing",
+          "id": "run-processing",
+          "priority_band": "bulk",
+          "status": "running"
+        },
+        "task_counts": [
+          {
+            "completed_at": null,
+            "count": 3,
+            "progress": null,
+            "ready": 1,
+            "stage": "compact_document",
+            "started_at": null,
+            "status": "queued"
+          },
+          {
+            "completed_at": null,
+            "count": 1,
+            "progress": null,
+            "ready": 1,
+            "stage": "prepare_document",
+            "started_at": null,
+            "status": "queued"
+          },
+          {
+            "completed_at": null,
+            "count": 1,
+            "progress": {
+              "completed": 3,
+              "message": "Reading pages",
+              "phase": "parsing",
+              "phase_index": 2,
+              "phase_total": 4,
+              "total": 10
+            },
+            "ready": 0,
+            "stage": "prepare_document",
+            "started_at": "2026-12-07T07:14:10.872014+01:00",
+            "status": "running"
+          },
+          {
+            "completed_at": "2026-12-07T07:14:10.868656+01:00",
+            "count": 1,
+            "progress": null,
+            "ready": 0,
+            "stage": "prepare_document",
+            "started_at": "2026-12-07T07:14:10.859215+01:00",
+            "status": "succeeded"
+          }
+        ],
+        "total_tasks": 6,
+        "updated_at": "2026-12-07T07:14:10.874997+01:00"
+      }
+    },
+    "run-stalled": {
+      "rows": {
+        "run": {
+          "id": "run-stalled",
+          "graph_id": "graph-run-stalled",
+          "config_json": {
+            "job": {
+              "job_id": "run-stalled"
+            },
+            "owner": "alice@example.test"
+          },
+          "config_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "status": "queued",
+          "priority_band": "interactive",
+          "error_json": null,
+          "created_at": "2026-12-07 07:14:10.881233+01",
+          "updated_at": "2026-12-07 06:14:11.090818+01"
+        },
+        "counts": [
+          {
+            "stage": "compact_document",
+            "status": "queued",
+            "task_count": 2,
+            "ready_count": 0,
+            "started_at": null,
+            "completed_at": null,
+            "updated_at": "2026-12-07 06:14:11.090818+01",
+            "progress_json": null
+          },
+          {
+            "stage": "prepare_document",
+            "status": "queued",
+            "task_count": 2,
+            "ready_count": 2,
+            "started_at": null,
+            "completed_at": null,
+            "updated_at": "2026-12-07 06:14:11.090818+01",
+            "progress_json": null
+          }
+        ],
+        "fleet": [
+          {
+            "stage": "compact_document",
+            "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          {
+            "stage": "prepare_document",
+            "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          {
+            "stage": "extract_entity_window",
+            "config_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        ],
+        "failedDocuments": 0,
+        "resolved": []
+      },
+      "now": "2026-12-07T06:14:32.304Z",
+      "cli": {
+        "created_at": "2026-12-07T07:14:10.881233+01:00",
+        "diagnostics": {
+          "config_digest": {
+            "local": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+            "matches": false,
+            "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "queued_tasks": 4,
+          "running_tasks": 0,
+          "seconds_since_update": 3621.214,
+          "state": "attention_required",
+          "warnings": [
+            {
+              "code": "CONFIG_DIGEST_MISMATCH",
+              "message": "This configuration cannot claim tasks from the run.",
+              "remediation": "Use the run's provider, model, ontology, prompt, and graph settings, then confirm worker_ready reports the run config_digest."
+            },
+            {
+              "code": "FLEET_DIGEST_MISMATCH",
+              "message": "The workers serving compact_document, prepare_document run configuration 7a9e3c49c4f0, and this run aaaaaaaaaaaa; no worker will claim its remaining tasks.",
+              "remediation": "Deploy one release to every worker pool and to the client that submits runs; then retry the run, or cancel it and resubmit it from that client."
+            },
+            {
+              "code": "QUEUED_WORK_NOT_ADVANCING",
+              "message": "4 tasks have remained queued without run activity for 3621 seconds.",
+              "remediation": "A worker only claims tasks whose run config_digest equals its own, so first confirm one is running this run's aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: it is reported in each worker's worker_ready log line at startup. Workers that are healthy but report a different digest will never claim this run. Otherwise eligible workers are busy or unhealthy; completed work is durable and the run resumes when capacity returns."
+            }
+          ]
+        },
+        "documents_failed": 0,
+        "error": null,
+        "fleet_config_digests": {
+          "compact_document": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "extract_entity_window": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "prepare_document": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+        },
+        "resolved_failure_count": 0,
+        "resolved_failures": [],
+        "run": {
+          "config": {
+            "job": {
+              "job_id": "run-stalled"
+            },
+            "owner": "alice@example.test"
+          },
+          "config_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "graph_id": "graph-run-stalled",
+          "id": "run-stalled",
+          "priority_band": "interactive",
+          "status": "queued"
+        },
+        "task_counts": [
+          {
+            "completed_at": null,
+            "count": 2,
+            "progress": null,
+            "ready": 0,
+            "stage": "compact_document",
+            "started_at": null,
+            "status": "queued"
+          },
+          {
+            "completed_at": null,
+            "count": 2,
+            "progress": null,
+            "ready": 2,
+            "stage": "prepare_document",
+            "started_at": null,
+            "status": "queued"
+          }
+        ],
+        "total_tasks": 4,
+        "updated_at": "2026-12-07T06:14:11.090818+01:00"
+      }
+    },
+    "run-silent": {
+      "rows": {
+        "run": {
+          "id": "run-silent",
+          "graph_id": "graph-run-silent",
+          "config_json": {
+            "job": {
+              "job_id": "run-silent"
+            },
+            "owner": "alice@example.test"
+          },
+          "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "status": "running",
+          "priority_band": "bulk",
+          "error_json": null,
+          "created_at": "2026-12-07 07:14:10.887934+01",
+          "updated_at": "2026-12-07 06:14:11.090818+01"
+        },
+        "counts": [
+          {
+            "stage": "compact_document",
+            "status": "queued",
+            "task_count": 1,
+            "ready_count": 0,
+            "started_at": null,
+            "completed_at": null,
+            "updated_at": "2026-12-07 06:14:11.090818+01",
+            "progress_json": null
+          },
+          {
+            "stage": "prepare_document",
+            "status": "running",
+            "task_count": 1,
+            "ready_count": 0,
+            "started_at": "2026-12-07 07:14:10.895923+01",
+            "completed_at": null,
+            "updated_at": "2026-12-07 06:14:11.090818+01",
+            "progress_json": null
+          }
+        ],
+        "fleet": [
+          {
+            "stage": "compact_document",
+            "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          {
+            "stage": "prepare_document",
+            "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          {
+            "stage": "extract_entity_window",
+            "config_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        ],
+        "failedDocuments": 0,
+        "resolved": []
+      },
+      "now": "2026-12-07T06:14:38.097Z",
+      "cli": {
+        "created_at": "2026-12-07T07:14:10.887934+01:00",
+        "diagnostics": {
+          "config_digest": {
+            "local": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+            "matches": true,
+            "run": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          "queued_tasks": 1,
+          "running_tasks": 1,
+          "seconds_since_update": 3627.007,
+          "state": "attention_required",
+          "warnings": [
+            {
+              "code": "ACTIVE_WORK_NOT_ADVANCING",
+              "message": "1 running tasks have not reported progress or a heartbeat for 3627 seconds.",
+              "remediation": "Check worker and node health. The durable lease is reclaimed automatically after it expires; completed prerequisites are not repeated."
+            }
+          ]
+        },
+        "documents_failed": 0,
+        "error": null,
+        "fleet_config_digests": {
+          "compact_document": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "extract_entity_window": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "prepare_document": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+        },
+        "resolved_failure_count": 0,
+        "resolved_failures": [],
+        "run": {
+          "config": {
+            "job": {
+              "job_id": "run-silent"
+            },
+            "owner": "alice@example.test"
+          },
+          "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "graph_id": "graph-run-silent",
+          "id": "run-silent",
+          "priority_band": "bulk",
+          "status": "running"
+        },
+        "task_counts": [
+          {
+            "completed_at": null,
+            "count": 1,
+            "progress": null,
+            "ready": 0,
+            "stage": "compact_document",
+            "started_at": null,
+            "status": "queued"
+          },
+          {
+            "completed_at": null,
+            "count": 1,
+            "progress": null,
+            "ready": 0,
+            "stage": "prepare_document",
+            "started_at": "2026-12-07T07:14:10.895923+01:00",
+            "status": "running"
+          }
+        ],
+        "total_tasks": 2,
+        "updated_at": "2026-12-07T06:14:11.090818+01:00"
+      }
+    },
+    "run-failed": {
+      "rows": {
+        "run": {
+          "id": "run-failed",
+          "graph_id": "graph-run-failed",
+          "config_json": {
+            "job": {
+              "job_id": "run-failed"
+            },
+            "owner": "alice@example.test"
+          },
+          "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "status": "failed",
+          "priority_band": "bulk",
+          "error_json": {
+            "task_id": "run-failed-p1",
+            "error_type": "Boom",
+            "error_message": "again"
+          },
+          "created_at": "2026-12-07 07:14:10.899441+01",
+          "updated_at": "2026-12-07 07:14:11.078658+01"
+        },
+        "counts": [
+          {
+            "stage": "compact_document",
+            "status": "queued",
+            "task_count": 2,
+            "ready_count": 1,
+            "started_at": null,
+            "completed_at": null,
+            "updated_at": "2026-12-07 07:14:10.913022+01",
+            "progress_json": null
+          },
+          {
+            "stage": "prepare_document",
+            "status": "failed",
+            "task_count": 1,
+            "ready_count": 0,
+            "started_at": "2026-12-07 07:14:10.94053+01",
+            "completed_at": "2026-12-07 07:14:11.078658+01",
+            "updated_at": "2026-12-07 07:14:11.078658+01",
+            "progress_json": null
+          },
+          {
+            "stage": "prepare_document",
+            "status": "succeeded",
+            "task_count": 1,
+            "ready_count": 0,
+            "started_at": "2026-12-07 07:14:10.905704+01",
+            "completed_at": "2026-12-07 07:14:10.913022+01",
+            "updated_at": "2026-12-07 07:14:10.913022+01",
+            "progress_json": null
+          }
+        ],
+        "fleet": [
+          {
+            "stage": "compact_document",
+            "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          {
+            "stage": "prepare_document",
+            "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          {
+            "stage": "extract_entity_window",
+            "config_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        ],
+        "failedDocuments": 1,
+        "resolved": [
+          {
+            "task_id": "run-failed-p1",
+            "stage": "prepare_document",
+            "scope_id": "doc-1",
+            "attempts": 3,
+            "error_json": {
+              "error_type": "Boom",
+              "error_message": "try 2\ntrace"
+            },
+            "failed_at": "2026-12-07 07:14:10.931448+01",
+            "retried_at": "2026-12-07 07:14:10.933831+01",
+            "total": 1
+          }
+        ]
+      },
+      "now": "2026-12-07T06:14:43.568Z",
+      "cli": {
+        "created_at": "2026-12-07T07:14:10.899441+01:00",
+        "diagnostics": {
+          "config_digest": {
+            "local": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+            "matches": true,
+            "run": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          "queued_tasks": 2,
+          "running_tasks": 0,
+          "seconds_since_update": 32.49,
+          "state": "terminal",
+          "warnings": []
+        },
+        "documents_failed": 1,
+        "error": {
+          "error_message": "again",
+          "error_type": "Boom",
+          "task_id": "run-failed-p1"
+        },
+        "fleet_config_digests": {
+          "compact_document": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "extract_entity_window": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "prepare_document": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+        },
+        "resolved_failure_count": 1,
+        "resolved_failures": [
+          {
+            "attempts": 3,
+            "error": {
+              "error_message": "try 2\ntrace",
+              "error_type": "Boom"
+            },
+            "failed_at": "2026-12-07T07:14:10.931448+01:00",
+            "retried_at": "2026-12-07T07:14:10.933831+01:00",
+            "scope_id": "doc-1",
+            "stage": "prepare_document",
+            "task_id": "run-failed-p1"
+          }
+        ],
+        "run": {
+          "config": {
+            "job": {
+              "job_id": "run-failed"
+            },
+            "owner": "alice@example.test"
+          },
+          "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "graph_id": "graph-run-failed",
+          "id": "run-failed",
+          "priority_band": "bulk",
+          "status": "failed"
+        },
+        "task_counts": [
+          {
+            "completed_at": null,
+            "count": 2,
+            "progress": null,
+            "ready": 1,
+            "stage": "compact_document",
+            "started_at": null,
+            "status": "queued"
+          },
+          {
+            "completed_at": "2026-12-07T07:14:11.078658+01:00",
+            "count": 1,
+            "progress": null,
+            "ready": 0,
+            "stage": "prepare_document",
+            "started_at": "2026-12-07T07:14:10.940530+01:00",
+            "status": "failed"
+          },
+          {
+            "completed_at": "2026-12-07T07:14:10.913022+01:00",
+            "count": 1,
+            "progress": null,
+            "ready": 0,
+            "stage": "prepare_document",
+            "started_at": "2026-12-07T07:14:10.905704+01:00",
+            "status": "succeeded"
+          }
+        ],
+        "total_tasks": 4,
+        "updated_at": "2026-12-07T07:14:11.078658+01:00"
+      }
+    },
+    "run-cancelled": {
+      "rows": {
+        "run": {
+          "id": "run-cancelled",
+          "graph_id": "graph-run-cancelled",
+          "config_json": {
+            "job": {
+              "job_id": "run-cancelled"
+            },
+            "owner": "alice@example.test"
+          },
+          "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "status": "cancelled",
+          "priority_band": "bulk",
+          "error_json": null,
+          "created_at": "2026-12-07 07:14:11.082165+01",
+          "updated_at": "2026-12-07 07:14:11.088819+01"
+        },
+        "counts": [
+          {
+            "stage": "compact_document",
+            "status": "cancelled",
+            "task_count": 1,
+            "ready_count": 0,
+            "started_at": null,
+            "completed_at": "2026-12-07 07:14:11.088819+01",
+            "updated_at": "2026-12-07 07:14:11.088819+01",
+            "progress_json": null
+          },
+          {
+            "stage": "prepare_document",
+            "status": "cancelled",
+            "task_count": 1,
+            "ready_count": 0,
+            "started_at": null,
+            "completed_at": "2026-12-07 07:14:11.088819+01",
+            "updated_at": "2026-12-07 07:14:11.088819+01",
+            "progress_json": null
+          }
+        ],
+        "fleet": [
+          {
+            "stage": "compact_document",
+            "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          {
+            "stage": "prepare_document",
+            "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          {
+            "stage": "extract_entity_window",
+            "config_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        ],
+        "failedDocuments": 0,
+        "resolved": []
+      },
+      "now": "2026-12-07T06:14:52.031Z",
+      "cli": {
+        "created_at": "2026-12-07T07:14:11.082165+01:00",
+        "diagnostics": {
+          "config_digest": {
+            "local": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+            "matches": true,
+            "run": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+          },
+          "queued_tasks": 0,
+          "running_tasks": 0,
+          "seconds_since_update": 40.943,
+          "state": "terminal",
+          "warnings": []
+        },
+        "documents_failed": 0,
+        "error": null,
+        "fleet_config_digests": {
+          "compact_document": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "extract_entity_window": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "prepare_document": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb"
+        },
+        "resolved_failure_count": 0,
+        "resolved_failures": [],
+        "run": {
+          "config": {
+            "job": {
+              "job_id": "run-cancelled"
+            },
+            "owner": "alice@example.test"
+          },
+          "config_digest": "7a9e3c49c4f0c222e7b3934fbaf19a683a7b583df184205f3d1f316606a103fb",
+          "graph_id": "graph-run-cancelled",
+          "id": "run-cancelled",
+          "priority_band": "bulk",
+          "status": "cancelled"
+        },
+        "task_counts": [
+          {
+            "completed_at": "2026-12-07T07:14:11.088819+01:00",
+            "count": 1,
+            "progress": null,
+            "ready": 0,
+            "stage": "compact_document",
+            "started_at": null,
+            "status": "cancelled"
+          },
+          {
+            "completed_at": "2026-12-07T07:14:11.088819+01:00",
+            "count": 1,
+            "progress": null,
+            "ready": 0,
+            "stage": "prepare_document",
+            "started_at": null,
+            "status": "cancelled"
+          }
+        ],
+        "total_tasks": 2,
+        "updated_at": "2026-12-07T07:14:11.088819+01:00"
+      }
+    }
+  }
+}

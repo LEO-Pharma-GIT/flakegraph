@@ -56,6 +56,7 @@ import { LocalRuntime } from "./local";
 import { graphArtifactsExist, loadLocalGraph } from "../graph";
 import { readFleetProfile, type FleetProfile } from "../fleet";
 import { snapshotFromStatus } from "../fleet-status";
+import { fleetRunStatus } from "../fleet-run-status";
 
 
 export type { SnowflakePublishTarget } from "../protocol/runtime";
@@ -349,13 +350,8 @@ export class KubernetesRuntime implements ControlPlane {
   }
 
   /** `distributed status` for one run, read with the run's own configuration when the console has it. */
-  private async status(runId: string, configPath: string | null | undefined): Promise<Record<string, unknown> | null> {
-    const args = ["distributed", "status", "--run-id", runId];
-    if (configPath) {
-      args.push("--config", configPath);
-    }
-    const result = await runFlakegraph(args, { cwd: this.repositoryRoot });
-    return lastJsonObject(result.stdout);
+  private status(runId: string, configPath: string | null | undefined): Promise<Record<string, unknown> | null> {
+    return fleetRunStatus(runId, configPath, this.repositoryRoot);
   }
 
   getRun(runId: string): Effect.Effect<RunSnapshot, ControlPlaneError> {

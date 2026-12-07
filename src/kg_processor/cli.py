@@ -616,6 +616,27 @@ def distributed_status(
     _echo_json(payload)
 
 
+@distributed_app.command("digest")
+def distributed_digest(
+    config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+) -> None:
+    """Print the settings ``status`` judges a run against, without opening the store.
+
+    A console that reads run status from the store itself asks for these once
+    per configuration rather than starting the CLI for every poll.
+    """
+
+    from kg_processor.application.distributed_planner import distributed_processing_config_digest
+
+    settings = Settings.load(config)
+    _echo_json(
+        {
+            "config_digest": distributed_processing_config_digest(settings),
+            "lease_seconds": settings.distributed.lease_seconds,
+        }
+    )
+
+
 @distributed_app.command("list")
 def distributed_list(
     config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
