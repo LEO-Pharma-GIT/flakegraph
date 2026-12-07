@@ -1,4 +1,5 @@
-import { isActiveStatus, isSuccessStatus, type RunSnapshot } from "@/server/protocol/schema";
+import { isActiveStatus, isSuccessStatus } from "@/server/protocol/constants";
+import type { RunSnapshot } from "@/server/protocol/schema";
 
 /** One graph in the catalog: the run its row shows, and every run it has. */
 export interface CatalogGraph {

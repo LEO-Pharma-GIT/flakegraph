@@ -49,7 +49,7 @@ async function graphVersion(directory: string): Promise<string> {
   ];
   const stamps = await Promise.all(
     files.map(async (file) => {
-      const found = await stat(path.join(directory, file)).catch(() => null);
+      const found = await stat(path.join(/*turbopackIgnore: true*/ directory, file)).catch(() => null);
       return found ? `${found.mtimeMs}:${found.size}` : "-";
     }),
   );

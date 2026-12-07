@@ -43,7 +43,7 @@ async function openingText(object: SourceObject): Promise<string | null> {
     return null;
   }
   try {
-    const file = await open(filePath, "r");
+    const file = await open(/*turbopackIgnore: true*/ filePath, "r");
     try {
       const buffer = Buffer.alloc(SCANNED_BYTES);
       const { bytesRead } = await file.read(buffer, 0, SCANNED_BYTES, 0);

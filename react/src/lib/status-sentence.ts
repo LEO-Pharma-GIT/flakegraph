@@ -2,9 +2,8 @@ import {
   ARTIFACTS_UNAVAILABLE_STATUS,
   isActiveStatus,
   isSuccessStatus,
-  type RunSnapshot,
-  type StageProgress,
-} from "@/server/protocol/schema";
+} from "@/server/protocol/constants";
+import type { RunSnapshot, StageProgress } from "@/server/protocol/schema";
 
 export function blockingStage(stages: readonly StageProgress[]): StageProgress | null {
   const active = stages.find((stage) => {

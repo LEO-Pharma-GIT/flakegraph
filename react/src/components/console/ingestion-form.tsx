@@ -16,16 +16,16 @@ import { GuideCard } from "@/components/console/guide-card";
 import { OntologyEditor, ontologyProblem } from "@/components/console/ontology-editor";
 import { PageHeader } from "@/components/console/page-header";
 import { SnowflakePreflightCard } from "@/components/console/operator-tools";
-import {
-  DEFAULT_PROVIDER_PARALLELISM,
-  type Capability,
-  type IngestionRequest,
-  type OntologySelection,
-  type ProviderSelection,
-  type RunPriority,
-  type RuntimeMode,
-  type SourceKind,
-  type StorageKind,
+import { DEFAULT_PROVIDER_PARALLELISM } from "@/server/protocol/constants";
+import type {
+  Capability,
+  IngestionRequest,
+  OntologySelection,
+  ProviderSelection,
+  RunPriority,
+  RuntimeMode,
+  SourceKind,
+  StorageKind,
 } from "@/server/protocol/schema";
 import {
   CORTEX_EMBEDDING_MODELS_BY_WIDTH,

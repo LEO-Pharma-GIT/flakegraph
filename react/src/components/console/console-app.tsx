@@ -1,16 +1,13 @@
 "use client";
 
 import { Suspense, useCallback, useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import { Menu } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { AppProviders, trpc } from "@/components/providers";
 import { Sidebar } from "@/components/console/sidebar";
 import { IngestionForm } from "@/components/console/ingestion-form";
 import { RunWorkspace } from "@/components/console/run-workspace";
-import { FleetView } from "@/components/console/fleet-view";
-import { CommandPalette } from "@/components/console/command-palette";
-import { StaffIncidentPage } from "@/components/console/operator-tools";
-import { SdkKeysPage } from "@/components/console/sdk-keys";
 import { AnalystHome, WelcomeBack } from "@/components/console/workspace-panels";
 import { PageHeader } from "@/components/console/page-header";
 import type { RuntimeMode } from "@/server/protocol/schema";
@@ -19,7 +16,34 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
-const runtimeParser = parseAsStringLiteral(["local", "kubernetes", "snowflake"] as const);
+// New and run are where people land, so they load with the console; the rest
+// load when opened, behind their real page header so nothing moves when they
+// arrive. The palette has nothing on screen until summoned.
+function PageSkeleton({ kicker, title }: { kicker: string; title: string }) {
+  return (
+    <div className="space-y-6" aria-busy="true">
+      <PageHeader kicker={kicker} title={title} />
+      <Skeleton className="h-64 w-full" />
+    </div>
+  );
+}
+const FleetView = dynamic(() => import("@/components/console/fleet-view").then((m) => m.FleetView), {
+  ssr: false,
+  loading: () => <PageSkeleton kicker="Infrastructure" title="Compute fleet" />,
+});
+const StaffIncidentPage = dynamic(() => import("@/components/console/operator-tools").then((m) => m.StaffIncidentPage), {
+  ssr: false,
+  loading: () => <PageSkeleton kicker="Staff" title="Staff incident" />,
+});
+const SdkKeysPage = dynamic(() => import("@/components/console/sdk-keys").then((m) => m.SdkKeysPage), {
+  ssr: false,
+  loading: () => <PageSkeleton kicker="Access" title="SDK keys" />,
+});
+const CommandPalette = dynamic(() => import("@/components/console/command-palette").then((m) => m.CommandPalette), {
+  ssr: false,
+});
+
+const runtimeParser =parseAsStringLiteral(["local", "kubernetes", "snowflake"] as const);
 const pageParser = parseAsStringLiteral(["new", "run", "fleet", "staff", "keys"] as const);
 
 export function ConsoleApp() {

@@ -8,11 +8,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ShowMore } from "@/components/console/show-more";
-import {
-  DEFAULT_FOLDER_RELATION,
-  type FolderEntitySelection,
-  type OntologySelection,
-} from "@/server/protocol/schema";
+import { DEFAULT_FOLDER_RELATION } from "@/server/protocol/constants";
+import type { FolderEntitySelection, OntologySelection } from "@/server/protocol/schema";
 import {
   folderCounts,
   folderEntityProblem,

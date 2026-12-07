@@ -7,7 +7,7 @@ import { cliEnvironment, runFlakegraph } from "./cli";
 import { operatorProviderProfiles, sourceSettings } from "./config";
 import { assertAzureSourceDestination, assertNoRequestInterpolation } from "./provider-credentials";
 import type { SourceKind, SourceObject, SourceSummary } from "./protocol/schema";
-import { isReadableFileName } from "./providers";
+import { isReadableFileName } from "./readable-files";
 
 /**
  * List a bucket or container the way the pipeline itself would read it.

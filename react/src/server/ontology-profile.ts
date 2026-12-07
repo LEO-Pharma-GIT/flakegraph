@@ -1,4 +1,5 @@
-import { DEFAULT_FOLDER_RELATION, type FolderEntitySelection, type OntologySelection, type OntologyTerm } from "./protocol/schema";
+import { DEFAULT_FOLDER_RELATION } from "./protocol/constants";
+import type { FolderEntitySelection, OntologySelection, OntologyTerm } from "./protocol/schema";
 
 type Profile = Record<string, unknown>;
 
