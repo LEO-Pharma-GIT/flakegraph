@@ -15,9 +15,11 @@ import {
   ARTIFACTS_UNAVAILABLE_STATUS,
   isActiveStatus,
   isSuccessStatus,
-  type Capability,
-  type RuntimeMode,
-  type RunSnapshot,
+} from "@/server/protocol/constants";
+import type {
+  Capability,
+  RuntimeMode,
+  RunSnapshot,
 } from "@/server/protocol/schema";
 import { useClientValue } from "@/lib/browser-storage";
 import { cn, formatRelativeTime } from "@/lib/utils";

@@ -1,6 +1,9 @@
 import { Either, Schema } from "effect";
+import { DEFAULT_FOLDER_RELATION, DEFAULT_PROVIDER_PARALLELISM } from "./constants";
 
-export const DEFAULT_PROVIDER_PARALLELISM = 12;
+// Browser-safe constants and helpers live apart from the schemas; see ./constants.
+export * from "./constants";
+
 export const MAX_GRAPH_NAME_LENGTH = 120;
 /**
  * How much of a graph the console carries to the browser for review.
@@ -48,19 +51,6 @@ export const PIPELINE_STAGE_ORDER = [
 export const RUN_STAGE_ORDER = [
   ...DISTRIBUTED_STAGE_ORDER,
   ...PIPELINE_STAGE_ORDER,
-] as const;
-
-export const ARTIFACTS_UNAVAILABLE_STATUS = "unavailable";
-export const SUCCESS_STATUSES = ["succeeded", "completed", "done", "success"] as const;
-export const ACTIVE_STATUSES = [
-  "pending",
-  "planning",
-  "queued",
-  "running",
-  "processing",
-  "claimed",
-  "submitted",
-  "cancelling",
 ] as const;
 
 export const RuntimeMode = Schema.Literal("local", "kubernetes", "snowflake");
@@ -215,9 +205,6 @@ export type OntologyTerm = Schema.Schema.Type<typeof OntologyTerm>;
  * the list (closed); "open" declares no list and lets the extractor name what
  * the text states.
  */
-/** The relation a folder entity links every entity of its documents with, unless named. */
-export const DEFAULT_FOLDER_RELATION = "APPEARS_IN";
-
 /**
  * Tie every document to one entity of `entityType` named by the folder it is
  * filed in, `level` folders below the source root (1 is the top folder), and
@@ -514,43 +501,6 @@ export function formatParseError(error: unknown): string {
     return String((error as { message: unknown }).message);
   }
   return String(error);
-}
-
-export function isActiveStatus(status: string): boolean {
-  return (ACTIVE_STATUSES as readonly string[]).includes(status.toLowerCase());
-}
-
-export function isSuccessStatus(status: string): boolean {
-  return (SUCCESS_STATUSES as readonly string[]).includes(status.toLowerCase());
-}
-
-export function displayName(snapshot: Pick<RunSnapshot, "graphName" | "graphId">): string {
-  return snapshot.graphName || snapshot.graphId;
-}
-
-export function graphCounts(dataset: GraphDataset): GraphCounts {
-  const full = dataset.runReport.app_full_counts;
-  if (full && typeof full === "object") {
-    const counts = full as Record<string, unknown>;
-    return {
-      documents: numberOr(counts.document, dataset.documents.length),
-      nodes: numberOr(counts.node, dataset.nodes.length),
-      edges: numberOr(counts.edge, dataset.edges.length),
-      communities: numberOr(counts.community, dataset.communities.length),
-      evidence: numberOr(counts.evidence, dataset.evidence.length),
-    };
-  }
-  return {
-    documents: dataset.documents.length,
-    nodes: dataset.nodes.length,
-    edges: dataset.edges.length,
-    communities: dataset.communities.length,
-    evidence: dataset.evidence.length,
-  };
-}
-
-function numberOr(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
 export function writerProvider(kind: StorageKind): string {
