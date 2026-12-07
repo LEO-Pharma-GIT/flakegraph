@@ -98,7 +98,7 @@ export async function defaultOntologySelection(baseConfigPath: string): Promise<
   const profile = inline && typeof inline === "object"
     ? (inline as Record<string, unknown>)
     : profilePath
-      ? ((parseYaml(await readFile(profilePath, "utf8")) ?? {}) as Record<string, unknown>)
+      ? ((parseYaml(await readFile(/*turbopackIgnore: true*/ profilePath, "utf8")) ?? {}) as Record<string, unknown>)
       : {};
   return ontologySelectionFromProfile(profile, asRecord(config.graph));
 }

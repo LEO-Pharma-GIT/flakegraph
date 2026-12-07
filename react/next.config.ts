@@ -1,4 +1,25 @@
+import { readdirSync } from "node:fs";
 import type { NextConfig } from "next";
+
+/**
+ * Whether this Linux host uses musl rather than glibc. The server runs on the
+ * libc it is built on (the image's build stage and runtime are both Debian;
+ * App Runtime builds where it runs), and the package manager installs native
+ * packages for both, so the other libc's binaries are dead weight: about 80 MB
+ * of DuckDB and libvips per image. Checked as detect-libc does: Node's report
+ * names a glibc runtime, else a musl loader is present.
+ */
+function hostIsMusl(): boolean {
+  if (process.platform !== "linux") return false;
+  const report = process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined;
+  if (report?.header?.glibcVersionRuntime) return false;
+  try {
+    return readdirSync("/lib").some((name) => name.startsWith("ld-musl-"));
+  } catch {
+    return false;
+  }
+}
+const musl = hostIsMusl();
 
 /**
  * Headers every response carries. The console is an operator tool served
@@ -43,13 +64,24 @@ const nextConfig: NextConfig = {
   // Data SQL runs DuckDB in a process of its own, started from a script the
   // server does not import, so file tracing follows neither: the script and
   // DuckDB's packages - its binding loads a shared library beside it - are
-  // copied whole.
+  // copied whole, the binding only for this platform and libc.
   outputFileTracingIncludes: {
     "/**": [
       "./src/server/ask/data-sql-worker.mjs",
       "./node_modules/@duckdb/node-api/**",
       "./node_modules/@duckdb/node-bindings/**",
-      "./node_modules/@duckdb/node-bindings-*/**",
+      `./node_modules/@duckdb/node-bindings-${process.platform}-${process.arch}${musl ? "-musl" : ""}/**`,
+    ],
+  },
+  outputFileTracingExcludes: {
+    "/**": [
+      // The other libc's sharp (Next's image optimizer); the trace takes both.
+      musl ? "./node_modules/@img/sharp-*linux-*/**" : "./node_modules/@img/sharp-*linuxmusl-*/**",
+      // Server code is bundled, yet the trace still copies sources, tests and
+      // fixtures from beside the files the server reads at run time.
+      "./src/**/*.{ts,tsx,json}",
+      "./src/**/__fixtures__/**",
+      "./{components,tsconfig}.json",
     ],
   },
   async headers() {

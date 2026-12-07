@@ -24,7 +24,7 @@ export async function scanPii(objects: readonly SourceObject[]): Promise<PiiHit[
       continue;
     }
     try {
-      const text = await readFile(filePath, "utf8");
+      const text = await readFile(/*turbopackIgnore: true*/ filePath, "utf8");
       collectHits(text.slice(0, 4000), object.uri, hits);
     } catch {
       // Object listing is enough when the file is not on this host.

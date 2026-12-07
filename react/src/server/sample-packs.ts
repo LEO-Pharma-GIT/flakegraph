@@ -50,7 +50,7 @@ export async function availableSamplePacks(repositoryRoot: string): Promise<Samp
   const packs = await Promise.all(
     SAMPLE_PACKS.map(async (pack) => {
       try {
-        if (!(await stat(path.join(repositoryRoot, pack.path))).isDirectory()) {
+        if (!(await stat(path.join(/*turbopackIgnore: true*/ repositoryRoot, pack.path))).isDirectory()) {
           return null;
         }
       } catch {
