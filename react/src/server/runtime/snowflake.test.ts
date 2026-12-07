@@ -8,7 +8,7 @@ import { resetAppEnv, type SnowflakeConnectionEnv } from "../env";
 import { ControlPlaneError } from "../protocol/errors";
 import type { IngestionRequest, Viewer } from "../protocol/schema";
 import { claimUploadFolder, NO_ACCESS } from "../access/controlled-plane";
-import { GRAPH_DATA_TABLES, REQUIRED_TABLES } from "../snowflake/graph-tables";
+import { GRAPH_DATA_TABLES, REQUIRED_TABLES, RETRIEVAL_VERSION_TABLES } from "../snowflake/graph-tables";
 import { RecordingSql } from "../snowflake/recording-sql";
 import { retrievalSource } from "../graph-retrieval";
 import { buildSpcsLaunch, serviceNameForJob } from "../snowflake/spcs";
@@ -1095,5 +1095,93 @@ describe("Snowflake graph for answering", () => {
       blocks: [{ id: "b1", file_id: "f1", page_number: 2, kind: "table", metadata: { table: { rows: [] } } }],
     });
     expect(sql.texts.find((text) => text.includes("FROM KG_BLOCK"))).toContain("KIND IN ('table', 'chart', 'figure')");
+  });
+
+  describe("kept between questions", () => {
+    // When each table last changed, as INFORMATION_SCHEMA.TABLES answers.
+    const altered = () =>
+      Object.fromEntries(RETRIEVAL_VERSION_TABLES.map((table) => [table, { at: "2026-01-01T00:00:00.000Z", rows: 1 }]));
+    function graphTables(state: ReturnType<typeof altered>, owner = { value: "ALICE" }, content = { value: "Share 12%" }) {
+      return new RecordingSql([
+        ["FROM INFORMATION_SCHEMA.TABLES", () => Object.entries(state).map(([table, { at, rows }]) => ({ table_name: table, last_altered: new Date(at), row_count: rows }))],
+        ["SELECT OWNER FROM KG_GRAPH", () => [{ owner: owner.value }]],
+        ["FROM KG_CHUNK WHERE GRAPH_ID", () => [{ id: "c1", document_id: "d1", content: content.value }]],
+        ["FROM KG_NODE WHERE GRAPH_ID", [{ id: "n1", name: "Kelp" }]],
+      ]);
+    }
+    const load = (sql: RecordingSql, who = viewer("ALICE")) =>
+      Effect.runPromise(runtime(sql, who).loadGraph("current", "graph-kept", { purpose: "retrieval" }));
+    const reads = (sql: RecordingSql, from: number) => sql.texts.slice(from).filter((text) => text.includes("CONTENT, START_OFFSET")).length;
+
+    it("reads a graph once, checks the viewer and one version statement on every later question", async () => {
+      const sql = graphTables(altered());
+      const first = await load(sql);
+      const firstStatements = sql.texts.length;
+      const second = await load(sql);
+      expect(second).toBe(first);
+      // The viewer check and the version statement go out together, in either order.
+      expect(sql.texts.slice(firstStatements)).toHaveLength(3);
+      expect(sql.texts.slice(firstStatements)).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("SELECT OWNER FROM KG_GRAPH"),
+          expect.stringContaining("FROM INFORMATION_SCHEMA.TABLES"),
+          expect.stringContaining("FROM KG_GRAPH_ACL"),
+        ]),
+      );
+      // Every statement of the first read went out together, and none read the review's sample of nodes.
+      expect(sql.texts.filter((text) => text.startsWith("SELECT") && /FROM KG_NODE WHERE GRAPH_ID = \? ORDER BY DEGREE DESC NULLS LAST, ID LIMIT/.test(text))).toEqual([]);
+    });
+
+    it.each([
+      ["a re-ingestion rewrites its chunks", "KG_CHUNK"],
+      ["a publication replaces its edges", "KG_EDGE"],
+      ["a publication's generation is promoted", "KG_GRAPH_PUBLICATION_FENCE"],
+      ["a data file's values are written again", "KG_DATA_VALUE"],
+    ])("reads it again when %s", async (_, table) => {
+      const state = altered();
+      const content = { value: "Share 12%" };
+      const sql = graphTables(state, undefined, content);
+      const first = await load(sql);
+      content.value = "Share 14%";
+      state[table] = { at: "2026-01-02T00:00:00.000Z", rows: 1 };
+      const before = sql.texts.length;
+      const second = await load(sql);
+      expect(second).not.toBe(first);
+      expect(second.chunks[0]?.content).toBe("Share 14%");
+      expect(reads(sql, before)).toBe(1);
+    });
+
+    it("reads it again when only a table's row count changed", async () => {
+      const state = altered();
+      const sql = graphTables(state);
+      const first = await load(sql);
+      state.KG_NODE = { ...state.KG_NODE!, rows: 2 };
+      expect(await load(sql)).not.toBe(first);
+    });
+
+    it("still refuses a viewer who may no longer read the graph", async () => {
+      const owner = { value: "ALICE" };
+      const sql = graphTables(altered(), owner);
+      await load(sql);
+      owner.value = "BOB";
+      expect((await failure(runtime(sql).loadGraph("current", "graph-kept", { purpose: "retrieval" }))).code).toBe("forbidden");
+    });
+
+    it("keeps nothing when the schema cannot say when its tables changed", async () => {
+      const sql = new RecordingSql([OWNED_BY_ALICE, ["FROM KG_CHUNK WHERE GRAPH_ID", [{ id: "c1", document_id: "d1", content: "x" }]]]);
+      await load(sql);
+      const before = sql.texts.length;
+      await load(sql);
+      expect(reads(sql, before)).toBe(1);
+    });
+
+    it("versions every table a graph is read from for answering", async () => {
+      const sql = graphTables(altered());
+      await load(sql);
+      const read = new Set(sql.texts.flatMap((text) => [...text.matchAll(/\bFROM (KG_[A-Z_]+)/g)].map((match) => match[1]!)));
+      read.delete("KG_GRAPH");
+      read.delete("KG_GRAPH_ACL");
+      expect([...read].filter((table) => !(RETRIEVAL_VERSION_TABLES as readonly string[]).includes(table))).toEqual([]);
+    });
   });
 });

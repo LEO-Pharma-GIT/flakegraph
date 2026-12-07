@@ -109,18 +109,85 @@ export function dedupeKeywords(keywords: string[]): string[] {
  * repeating one. Terms match whole tokens, never inside a word: "art" does not
  * match "start". `terms` are what `tokenize` returns.
  */
-export function scoreHaystack(text: string, queryTerms: string[]): number {
+export function scoreHaystack(text: string, queryTerms: readonly string[]): number {
   if (queryTerms.length === 0 || !text) {
     return 0;
   }
+  return scoreCounts(termCounts(text), queryTerms);
+}
+
+/** How often each search term occurs in a text: what scoreHaystack reads of it, kept to score it again. */
+export function termCounts(text: string): Map<string, number> {
   const counts = new Map<string, number>();
   for (const term of terms(text)) {
     counts.set(term, (counts.get(term) ?? 0) + 1);
   }
+  return counts;
+}
+
+/** scoreHaystack of the text these are the term counts of. */
+export function scoreCounts(counts: ReadonlyMap<string, number>, queryTerms: readonly string[]): number {
   return queryTerms.reduce((sum, term) => {
     const occurrences = counts.get(term) ?? 0;
     return occurrences > 0 ? sum + occurrences + MATCHED_TERM_BONUS : sum;
   }, 0);
+}
+
+/**
+ * scoreHaystack over a fixed list of texts, each tokenised once: their term
+ * counts are held by term, so a query touches only the texts that hold one of
+ * its terms. `score` gives every text it returns exactly scoreHaystack's score
+ * - both add whole numbers - and every text it leaves out scores 0.
+ */
+export class TermIndex {
+  private readonly vocabulary = new Map<string, number>();
+  private readonly start: Uint32Array;
+  private readonly texts: Uint32Array;
+  private readonly counts: Uint32Array;
+
+  constructor(texts: readonly string[]) {
+    const forwardTerms: number[] = [];
+    const forwardCounts: number[] = [];
+    const forwardTexts: number[] = [];
+    texts.forEach((text, position) => {
+      for (const [term, count] of termCounts(text)) {
+        let id = this.vocabulary.get(term);
+        if (id === undefined) {
+          id = this.vocabulary.size;
+          this.vocabulary.set(term, id);
+        }
+        forwardTerms.push(id);
+        forwardCounts.push(count);
+        forwardTexts.push(position);
+      }
+    });
+    this.start = new Uint32Array(this.vocabulary.size + 1);
+    for (const id of forwardTerms) this.start[id + 1] = this.start[id + 1]! + 1;
+    for (let id = 0; id < this.vocabulary.size; id += 1) this.start[id + 1] = this.start[id + 1]! + this.start[id]!;
+    this.texts = new Uint32Array(forwardTerms.length);
+    this.counts = new Uint32Array(forwardTerms.length);
+    const cursor = this.start.slice(0, this.vocabulary.size);
+    forwardTerms.forEach((id, slot) => {
+      const at = cursor[id]!;
+      this.texts[at] = forwardTexts[slot]!;
+      this.counts[at] = forwardCounts[slot]!;
+      cursor[id] = at + 1;
+    });
+  }
+
+  /** Each text that holds a query term, by position, with its score. */
+  score(queryTerms: readonly string[]): Map<number, number> {
+    const scores = new Map<number, number>();
+    for (const term of queryTerms) {
+      const id = this.vocabulary.get(term);
+      if (id === undefined) continue;
+      for (let slot = this.start[id]!; slot < this.start[id + 1]!; slot += 1) {
+        const position = this.texts[slot]!;
+        scores.set(position, (scores.get(position) ?? 0) + this.counts[slot]! + MATCHED_TERM_BONUS);
+      }
+    }
+    return scores;
+  }
 }
 
 export function distanceFromScore(score: number): number {

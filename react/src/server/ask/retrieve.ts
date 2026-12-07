@@ -23,7 +23,8 @@ import {
   RELATION_BLEND_TOPOLOGY_WEIGHT,
   RRF_K,
 } from "./constants";
-import { asNumber, asString, asStringArray, distanceFromScore, scoreHaystack, tokenize } from "./score";
+import { asNumber, asString, asStringArray, distanceFromScore, scoreCounts, termCounts, TermIndex, tokenize } from "./score";
+import { TopK } from "./ranking";
 import type { CommunityHit, EntityHit, EvidenceHit, GraphDocument, RelationHit } from "./types";
 import { Bm25Index } from "./bm25";
 import { chunkText, passageIndex } from "./passages";
@@ -70,25 +71,76 @@ export function searchEntities(
   if (terms.length === 0) {
     return [];
   }
-  return dataset.nodes
-    .map((node) => {
-      const name = nodeName(node);
-      const description = asString(node.description);
-      const aliases = asStringArray(node.aliases).join(" ");
-      const score =
-        scoreHaystack(`${name} ${aliases}`, terms) * 3 + scoreHaystack(description, terms);
-      return {
-        id: asString(node.id),
-        name,
-        type: nodeType(node),
-        description,
-        score,
-        distance: distanceFromScore(score),
-      };
-    })
-    .filter((hit) => hit.id && hit.score > 0)
-    .sort((left, right) => right.score - left.score)
-    .slice(0, topK);
+  const index = graphIndexes(dataset);
+  // A name or alias match counts three times a description's.
+  index.entityNames ??= new TermIndex(dataset.nodes.map((node) => `${nodeName(node)} ${asStringArray(node.aliases).join(" ")}`));
+  index.entityDescriptions ??= new TermIndex(dataset.nodes.map((node) => asString(node.description)));
+  const names = index.entityNames.score(terms);
+  const descriptions = index.entityDescriptions.score(terms);
+  const top = new TopK(Math.floor(topK));
+  for (const position of new Set([...names.keys(), ...descriptions.keys()])) {
+    const score = (names.get(position) ?? 0) * 3 + (descriptions.get(position) ?? 0);
+    if (score > 0 && asString(dataset.nodes[position]!.id)) top.offer(position, score);
+  }
+  return top.ranked().map(({ position, score }) => {
+    const node = dataset.nodes[position]!;
+    return {
+      id: asString(node.id),
+      name: nodeName(node),
+      type: nodeType(node),
+      description: asString(node.description),
+      score,
+      distance: distanceFromScore(score),
+    };
+  });
+}
+
+/**
+ * What the graph tools search, tokenised once per loaded graph rather than on
+ * every call, built as each is first needed and dropped with the graph.
+ */
+interface GraphIndexes {
+  names?: Map<string, string>;
+  entityNames?: TermIndex;
+  entityDescriptions?: TermIndex;
+  relations?: TermIndex;
+  communities?: CommunityTerms[];
+  evidence?: EvidenceIndex;
+}
+
+interface CommunityTerms {
+  title: Map<string, number>;
+  summary: Map<string, number>;
+  members: Map<string, number>;
+  findings: Map<string, number>[];
+}
+
+interface EvidenceIndex {
+  quotes: string[];
+  lowered: string[];
+  terms: TermIndex;
+  /** The quotes about each entity, by position. */
+  byEntity: Map<string, number[]>;
+  /** The quotes each entity name occurs in, by position, as names are asked for. */
+  mentions: Map<string, number[]>;
+  /** Every lowered quote in one text, and where each starts in it, built when a name is first looked for. */
+  joined?: string;
+  starts?: Int32Array;
+}
+
+/** Names whose quotes are kept per graph; past it the list starts again. */
+const MENTIONS_KEPT = 20_000;
+const QUOTE_SEPARATOR = "\u0000";
+
+const indexes = new WeakMap<GraphDataset, GraphIndexes>();
+
+function graphIndexes(dataset: GraphDataset): GraphIndexes {
+  let index = indexes.get(dataset);
+  if (!index) {
+    index = {};
+    indexes.set(dataset, index);
+  }
+  return index;
 }
 
 export function searchCommunities(
@@ -104,8 +156,10 @@ export function searchCommunities(
     return [];
   }
   const nameById = entityNameIndex(dataset);
+  const index = graphIndexes(dataset);
+  const counted = terms.length === 0 ? undefined : (index.communities ??= dataset.communities.map((community) => communityTerms(community, nameById)));
   const hits = dataset.communities
-    .map((community) => toCommunityHit(community, nameById, terms))
+    .map((community, position) => toCommunityHit(community, nameById, terms, counted?.[position]))
     .filter((hit) => hit.id && hit.level === level)
     .filter((hit) => scanAll || hit.score > 0)
     .sort((left, right) => {
@@ -138,33 +192,44 @@ export function searchRelations(
     return [];
   }
   const nameById = entityNameIndex(dataset);
-  return dataset.edges
-    .map((edge) => {
-      const ends = edgeEnds(edge);
-      const sourceName = nameById.get(ends.source) ?? ends.source;
-      const targetName = nameById.get(ends.target) ?? ends.target;
-      const relationType = asString(edge.relation_type ?? "RELATED");
-      const description = asString(edge.description);
-      const score =
-        scoreHaystack(`${sourceName} ${targetName} ${relationType} ${description}`, terms);
-      const weight = asNumber(edge.weight ?? edge.confidence, 1);
-      return {
-        id: asString(edge.id),
-        sourceId: ends.source,
-        targetId: ends.target,
-        sourceName,
-        targetName,
-        relationType,
-        description,
-        weight,
-        score,
-        distance: distanceFromScore(score),
-        ...claimedMark(edge),
-      };
-    })
-    .filter((hit) => hit.id && hit.score > 0)
-    .sort((left, right) => right.score - left.score)
-    .slice(0, topK);
+  const relationText = (edge: Record<string, unknown>) => {
+    const ends = edgeEnds(edge);
+    return {
+      ends,
+      sourceName: nameById.get(ends.source) ?? ends.source,
+      targetName: nameById.get(ends.target) ?? ends.target,
+      relationType: asString(edge.relation_type ?? "RELATED"),
+      description: asString(edge.description),
+    };
+  };
+  const index = graphIndexes(dataset);
+  index.relations ??= new TermIndex(
+    dataset.edges.map((edge) => {
+      const { sourceName, targetName, relationType, description } = relationText(edge);
+      return `${sourceName} ${targetName} ${relationType} ${description}`;
+    }),
+  );
+  const top = new TopK(Math.floor(topK));
+  for (const [position, score] of index.relations.score(terms)) {
+    if (score > 0 && asString(dataset.edges[position]!.id)) top.offer(position, score);
+  }
+  return top.ranked().map(({ position, score }) => {
+    const edge = dataset.edges[position]!;
+    const { ends, sourceName, targetName, relationType, description } = relationText(edge);
+    return {
+      id: asString(edge.id),
+      sourceId: ends.source,
+      targetId: ends.target,
+      sourceName,
+      targetName,
+      relationType,
+      description,
+      weight: asNumber(edge.weight ?? edge.confidence, 1),
+      score,
+      distance: distanceFromScore(score),
+      ...claimedMark(edge),
+    };
+  });
 }
 
 /**
@@ -319,33 +384,92 @@ export function evidenceForEntities(
   const nameById = entityNameIndex(dataset);
   const terms = tokenize(query);
   const names = [...allowed].map((id) => (nameById.get(id) ?? "").toLowerCase()).filter(Boolean);
-  return dataset.evidence
-    .map((row, index) => {
-      const quote = asString(row.quote ?? row.sentence ?? row.content);
+  const index = evidenceIndex(dataset);
+  // A quote counts when it is about one of the entities, names one, or holds a query term.
+  const matched = index.terms.score(terms);
+  const mentioning = new Set(names.flatMap((name) => mentionsOf(index, name)));
+  const related = new Set([...allowed].flatMap((id) => index.byEntity.get(id) ?? []));
+  const top = new TopK(Math.floor(topK * GRAPH_LOCAL_ENTITY_EVIDENCE_MULTIPLIER));
+  for (const position of new Set([...matched.keys(), ...mentioning, ...related])) {
+    if (!index.quotes[position]) continue;
+    top.offer(position, (related.has(position) ? 2 : 0) + (mentioning.has(position) ? 2 : 0) + (matched.get(position) ?? 0));
+  }
+  return top.ranked().map(({ position, score }) => {
+    const row = dataset.evidence[position]!;
+    const entityId = evidenceEntityId(row);
+    return {
+      id: asString(row.id) || `evidence_${position}`,
+      quote: index.quotes[position]!,
+      documentId: asString(row.document_id ?? row.file_id),
+      entityId,
+      entityName: entityId ? nameById.get(entityId) ?? null : null,
+      relationId: evidenceRelationId(row),
+      score,
+      distance: distanceFromScore(score),
+    } satisfies EvidenceHit;
+  });
+}
+
+function evidenceIndex(dataset: GraphDataset): EvidenceIndex {
+  const index = graphIndexes(dataset);
+  if (!index.evidence) {
+    const quotes = dataset.evidence.map((row) => asString(row.quote ?? row.sentence ?? row.content));
+    const byEntity = new Map<string, number[]>();
+    dataset.evidence.forEach((row, position) => {
       const entityId = evidenceEntityId(row);
-      const relationId = evidenceRelationId(row);
-      const haystack = quote.toLowerCase();
-      const mentions = names.some((name) => name && haystack.includes(name));
-      const relatedEntity = entityId ? allowed.has(entityId) : false;
-      if (!quote || (!mentions && !relatedEntity && scoreHaystack(quote, terms) === 0)) {
-        return null;
-      }
-      const score =
-        (relatedEntity ? 2 : 0) + (mentions ? 2 : 0) + scoreHaystack(quote, terms);
-      return {
-        id: asString(row.id) || `evidence_${index}`,
-        quote,
-        documentId: asString(row.document_id ?? row.file_id),
-        entityId,
-        entityName: entityId ? nameById.get(entityId) ?? null : null,
-        relationId,
-        score,
-        distance: distanceFromScore(score),
-      } satisfies EvidenceHit;
-    })
-    .filter((hit): hit is EvidenceHit => Boolean(hit))
-    .sort((left, right) => right.score - left.score)
-    .slice(0, topK * GRAPH_LOCAL_ENTITY_EVIDENCE_MULTIPLIER);
+      if (!entityId) return;
+      const positions = byEntity.get(entityId);
+      if (positions) positions.push(position);
+      else byEntity.set(entityId, [position]);
+    });
+    index.evidence = { quotes, lowered: quotes.map((quote) => quote.toLowerCase()), terms: new TermIndex(quotes), byEntity, mentions: new Map() };
+  }
+  return index.evidence;
+}
+
+/** The quotes an entity's lower-cased name occurs in, anywhere in their text, as a substring. */
+function mentionsOf(index: EvidenceIndex, name: string): number[] {
+  let found = index.mentions.get(name);
+  if (!found) {
+    found = name.includes(QUOTE_SEPARATOR)
+      ? index.lowered.flatMap((quote, position) => (quote.includes(name) ? [position] : []))
+      : occurrences(index, name);
+    if (index.mentions.size >= MENTIONS_KEPT) index.mentions.clear();
+    index.mentions.set(name, found);
+  }
+  return found;
+}
+
+/**
+ * The quotes a name occurs in, found by searching every quote at once: one
+ * native search over their joined text, rather than one call per quote. A
+ * name without the separator cannot match across two quotes.
+ */
+function occurrences(index: EvidenceIndex, name: string): number[] {
+  if (index.joined === undefined) {
+    index.joined = index.lowered.join(QUOTE_SEPARATOR);
+    index.starts = new Int32Array(index.lowered.length);
+    let offset = 0;
+    index.lowered.forEach((quote, position) => {
+      index.starts![position] = offset;
+      offset += quote.length + QUOTE_SEPARATOR.length;
+    });
+  }
+  const { joined, starts } = index as Required<EvidenceIndex>;
+  const found: number[] = [];
+  for (let at = joined.indexOf(name); at !== -1; ) {
+    // The quote the match starts in: the last whose start is at or before it.
+    let low = 0;
+    let high = starts.length - 1;
+    while (low < high) {
+      const middle = (low + high + 1) >> 1;
+      if (starts[middle]! <= at) low = middle;
+      else high = middle - 1;
+    }
+    found.push(low);
+    at = low + 1 < starts.length ? joined.indexOf(name, starts[low + 1]) : -1;
+  }
+  return found;
 }
 
 export function contributingEntities(
@@ -470,8 +594,11 @@ export function localTopK(topK: number): { entityTopK: number; relationTopK: num
   };
 }
 
+/** Each entity's name by id, built once per loaded graph; read it, never change it. */
 export function entityNameIndex(dataset: GraphDataset): Map<string, string> {
-  return new Map(dataset.nodes.map((node) => [asString(node.id), nodeName(node)]));
+  const index = graphIndexes(dataset);
+  index.names ??= new Map(dataset.nodes.map((node) => [asString(node.id), nodeName(node)]));
+  return index.names;
 }
 
 export function listGraphDocuments(dataset: GraphDataset): GraphDocument[] {
@@ -568,24 +695,34 @@ export function documentIdOf(row: Record<string, unknown>): string {
   return evidenceDocumentId(row);
 }
 
+/** A community's searchable texts, tokenised: its title, summary, members' names and findings. */
+function communityTerms(community: Record<string, unknown>, nameById: Map<string, string>): CommunityTerms {
+  return {
+    title: termCounts(asString(community.title ?? community.name ?? community.id)),
+    summary: termCounts(asString(community.summary ?? community.report)),
+    members: termCounts(communityMemberIds(community).map((id) => nameById.get(id) ?? "").join(" ")),
+    findings: asFindings(community).map((finding) => termCounts(`${finding.summary} ${finding.explanation}`)),
+  };
+}
+
 function toCommunityHit(
   community: Record<string, unknown>,
   nameById: Map<string, string>,
   terms: string[],
+  counted?: CommunityTerms,
 ): CommunityHit {
   const memberIds = communityMemberIds(community);
-  const memberNames = memberIds.map((id) => nameById.get(id) ?? "").join(" ");
   const title = asString(community.title ?? community.name ?? community.id);
   const summary = asString(community.summary ?? community.report);
   const findings = asFindings(community);
   const ratingValue = asNumber(community.rating, Number.NaN);
-  const score =
-    terms.length === 0
-      ? 0
-      : scoreHaystack(title, terms) * 3 +
-        scoreHaystack(summary, terms) * 2 +
-        scoreHaystack(memberNames, terms) +
-        findings.reduce((sum, finding) => sum + scoreHaystack(`${finding.summary} ${finding.explanation}`, terms), 0);
+  const parts = terms.length === 0 ? null : (counted ?? communityTerms(community, nameById));
+  const score = !parts
+    ? 0
+    : scoreCounts(parts.title, terms) * 3 +
+      scoreCounts(parts.summary, terms) * 2 +
+      scoreCounts(parts.members, terms) +
+      parts.findings.reduce((sum, finding) => sum + scoreCounts(finding, terms), 0);
   return {
     id: asString(community.id),
     title,

@@ -12,7 +12,8 @@ vi.mock("./model", () => ({
 }));
 
 vi.mock("./load", () => ({
-  loadAskRunGraph: async () => ({ dataset: mixedCorpus, snapshot: { graphId: "mixed-corpus" } }),
+  resolveAskRun: async () => ({ ctx: {}, snapshot: { graphId: "mixed-corpus" } }),
+  loadAskDataset: async () => mixedCorpus,
   perspectiveScope: async () => undefined,
 }));
 vi.mock("../auth", () => ({
@@ -45,6 +46,13 @@ describe("Ask retrieval boundaries", () => {
     expect(scoped.chunks.map((c) => c.id)).toEqual(["chunk-kept"]);
     expect(scoped.evidence.map((e) => e.id)).toEqual(["ev-kept"]);
     expect(scoped.documents.map((d) => d.id)).toEqual(["doc-kept"]);
+  });
+
+  it("scopes a graph once per scope, however often a question asks", () => {
+    const scoped = scopeDataset(dataset, { search: "Albatross" });
+    expect(scopeDataset(dataset, { search: "Albatross", communityIds: undefined })).toBe(scoped);
+    expect(scopeDataset(dataset, { search: "Zirconquasar" })).not.toBe(scoped);
+    expect(scopeDataset(dataset, { documentIds: ["doc-kept"] }).chunks.map((c) => c.id)).toEqual(["chunk-kept"]);
   });
 
   it.each([{ documentIds: ["doc-kept"] }, { search: "Albatross" }])("limits every direct tool to the selected scope %j", async (scope) => {

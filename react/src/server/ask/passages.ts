@@ -283,18 +283,29 @@ function admission(
       if (wanted.has(id)) documentAllowed![ordinal] = 1;
     });
   }
-  let chunkAllowed: Uint8Array | null = null;
-  if (options.chunkIds !== undefined) {
-    chunkAllowed = new Uint8Array(index.chunkIds.length);
-    index.chunkIds.forEach((id, position) => {
-      if (options.chunkIds!.has(id)) chunkAllowed![position] = 1;
-    });
-  }
+  const chunkAllowed = options.chunkIds === undefined ? null : chunkMask(index, options.chunkIds);
   if (!documentAllowed && !chunkAllowed) {
     return undefined;
   }
   return (chunk) =>
     (!documentAllowed || documentAllowed[index.documentOf[chunk]!] === 1) && (!chunkAllowed || chunkAllowed[chunk] === 1);
+}
+
+// A scope's chunks as a mask over a graph's chunks, made once per scope: a
+// question's scope is one set, searched with hundreds of times.
+const masks = new WeakMap<ReadonlySet<string>, { index: PassageIndex; mask: Uint8Array }>();
+
+function chunkMask(index: PassageIndex, chunkIds: ReadonlySet<string>): Uint8Array {
+  const known = masks.get(chunkIds);
+  if (known?.index === index) {
+    return known.mask;
+  }
+  const mask = new Uint8Array(index.chunkIds.length);
+  index.chunkIds.forEach((id, position) => {
+    if (chunkIds.has(id)) mask[position] = 1;
+  });
+  masks.set(chunkIds, { index, mask });
+  return mask;
 }
 
 function buildPassages(

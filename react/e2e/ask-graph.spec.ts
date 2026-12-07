@@ -192,7 +192,14 @@ test.describe("ask HTTP contract", () => {
       headers: HEADERS,
       data: { runId: "run_missing_artifacts", question: "Who developed judo?" },
     });
-    expect(response.status()).toBe(409);
+    // Without a model the graph's own text answers, so the graph is read first
+    // and a missing one is refused; with one, the answer starts while the graph
+    // is read, and says in its stream that it could not be.
+    if (response.status() === 200) {
+      expect(await response.text()).toMatch(/"type":"error","errorText":"[^"]+"/);
+    } else {
+      expect(response.status()).toBe(409);
+    }
   });
 
   test("returns 401 for a presented but invalid API key", async ({ request }) => {

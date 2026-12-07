@@ -37,6 +37,7 @@ const FollowUpsSchema = z.object({
 export async function generateDriftFollowUps(
   query: string,
   primerCommunities: CommunityHit[],
+  signal?: AbortSignal,
 ): Promise<DriftFollowUp[]> {
   if (primerCommunities.length === 0) {
     return [];
@@ -58,7 +59,7 @@ export async function generateDriftFollowUps(
       output: Output.object({ schema: FollowUpsSchema }),
       ...model.structuredOptions,
       maxOutputTokens: DRIFT_MAX_OUTPUT_TOKENS,
-      abortSignal: AbortSignal.timeout(HELPER_LLM_CALL_TIMEOUT_MS),
+      abortSignal: signal ? AbortSignal.any([signal, AbortSignal.timeout(HELPER_LLM_CALL_TIMEOUT_MS)]) : AbortSignal.timeout(HELPER_LLM_CALL_TIMEOUT_MS),
       instructions: `You plan multi-hop retrieval for a graph RAG system. Given a user question and community-level primers, generate ${DRIFT_FOLLOWUP_COUNT} targeted sub-questions whose answers together cover the user's question.
 
 Rules:
@@ -70,6 +71,7 @@ Rules:
     });
     return result.output?.followUps.slice(0, DRIFT_FOLLOWUP_COUNT) ?? [];
   } catch (error) {
+    signal?.throwIfAborted();
     // Without follow-ups the pass answers from the primers alone; say why.
     console.error(`DRIFT: the model did not write follow-up questions: ${errorMessage(error)}`);
     return [];
