@@ -150,4 +150,47 @@ describe("graph-geometry", () => {
     expect(Math.hypot(a.x - c.x, a.y - c.y)).toBeGreaterThan(20);
     expect(clustered.every((node) => Number.isFinite(node.x) && Number.isFinite(node.y))).toBe(true);
   });
+
+  describe("layout seeding", () => {
+    const ring = Array.from({ length: 120 }, (_, index) => ({ id: `n${index}`, name: `n${index}` }));
+    const links = ring.map((_, index) => ({
+      id: `e${index}`,
+      source_node_id: `n${index}`,
+      target_node_id: `n${(index * 7 + 3) % ring.length}`,
+    }));
+    const graph = normalizeGraph(ring, links);
+    const first = layoutGraph(graph.nodes, graph.edges, "force");
+    const positions = new Map(first.map((node) => [node.id, { x: node.x, y: node.y }]));
+    const spread = Math.max(...first.map((node) => Math.hypot(node.x, node.y)));
+
+    it("lays out the same input the same way every time", () => {
+      expect(layoutGraph(graph.nodes, graph.edges, "force")).toEqual(first);
+    });
+
+    it("keeps nodes near where they stood when most of them stay", () => {
+      // Drop a tenth of the nodes, as a filter would.
+      const kept = normalizeGraph(ring.slice(12), links);
+      const next = layoutGraph(kept.nodes, kept.edges, "force", positions);
+      const moved = next.map((node) => {
+        const before = positions.get(node.id)!;
+        return Math.hypot(node.x - before.x, node.y - before.y);
+      });
+      expect(Math.max(...moved)).toBeLessThan(spread / 3);
+      expect(next.every((node) => Number.isFinite(node.x) && Number.isFinite(node.y))).toBe(true);
+    });
+
+    it("places a newcomer beside its neighbours on screen", () => {
+      const [newcomer] = normalizeGraph([{ id: "new", name: "new" }], []).nodes;
+      const edge = { id: "x", source: "new", target: "n0", relationType: "R", weight: 1, description: "", confidence: 1, claimed: false };
+      const next = layoutGraph([...graph.nodes, newcomer!], [...graph.edges, edge], "force", positions);
+      const placed = next.find((node) => node.id === "new")!;
+      const anchor = next.find((node) => node.id === "n0")!;
+      expect(Math.hypot(placed.x - anchor.x, placed.y - anchor.y)).toBeLessThan(spread / 2);
+    });
+
+    it("starts from scratch when too few nodes were on screen before", () => {
+      const few = new Map([...positions].slice(0, 10));
+      expect(layoutGraph(graph.nodes, graph.edges, "force", few)).toEqual(first);
+    });
+  });
 });
