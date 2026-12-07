@@ -1,6 +1,7 @@
 import "server-only";
 
-import { isStepCount, ToolLoopAgent, wrapLanguageModel, type LanguageModel } from "ai";
+import type { LanguageModelV4, LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import { generateId, isStepCount, ToolLoopAgent, wrapLanguageModel, type LanguageModel } from "ai";
 import { AGENT_MAX_STEPS, ASK_ANSWER_BY_MS, ASK_ANSWER_MAX_OUTPUT_TOKENS } from "./constants";
 import { dataTableOverview, dataTableReminder, dataTablesNamed, graphDataTables } from "./data-tables";
 import { AskModelMissingError } from "./errors";
@@ -114,6 +115,19 @@ Rules:
         // summarises a document, and an answer written from it alone denies
         // what the card leaves out.
         const first = spansDocuments(question.scope) ? "readEachDocument" : question.scope.scope === "one_document" ? "searchPassages" : null;
+        // The first question of a conversation that spans documents is read
+        // without asking a model for the call: with nothing before it to take
+        // documents from, its call is the question as asked, which the tool
+        // reads for whatever wording it is sent. A later question may name
+        // documents an earlier answer gave, so its model still makes the call.
+        const asked = question.asked.trim();
+        if (first === "readEachDocument" && asked && !messages.some((message) => message.role === "assistant")) {
+          return {
+            model: readingFirst(asked),
+            // Kept for the steps after it, as the model's own call would be.
+            ...(note ? { messages: [...messages, { role: "user", content: note }] } : {}),
+          };
+        }
         if (first) {
           return {
             ...only(first, dataTools),
@@ -198,6 +212,38 @@ function oneTool(model: LanguageModel, toolChoice: "required" | "auto") {
       );
     }
     return { toolChoice, model: offering.get(key)! };
+  };
+}
+
+/**
+ * A step that calls readEachDocument for the question as asked and asks no
+ * model: the call a model made to make it would make, without the wait for
+ * its prompt to be read. The call runs, streams and counts as the model's
+ * would.
+ */
+function readingFirst(question: string): LanguageModelV4 {
+  const call = { type: "tool-call" as const, toolCallId: `read-${generateId()}`, toolName: "readEachDocument", input: JSON.stringify({ question }) };
+  const finishReason = { unified: "tool-calls" as const, raw: undefined };
+  const usage = {
+    inputTokens: { total: 0, noCache: 0, cacheRead: undefined, cacheWrite: undefined },
+    outputTokens: { total: 0, text: 0, reasoning: undefined },
+  };
+  return {
+    specificationVersion: "v4",
+    provider: "flakegraph",
+    modelId: "read-each-document",
+    supportedUrls: {},
+    doGenerate: async () => ({ content: [call], finishReason, usage, warnings: [] }),
+    doStream: async () => ({
+      stream: new ReadableStream<LanguageModelV4StreamPart>({
+        start(controller) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          controller.enqueue(call);
+          controller.enqueue({ type: "finish", finishReason, usage });
+          controller.close();
+        },
+      }),
+    }),
   };
 }
 
