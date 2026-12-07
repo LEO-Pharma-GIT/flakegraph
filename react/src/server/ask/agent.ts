@@ -1,7 +1,8 @@
 import "server-only";
 
-import type { LanguageModelV4, LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import type { LanguageModelV4, LanguageModelV4Content, LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import { generateId, isStepCount, ToolLoopAgent, wrapLanguageModel, type LanguageModel } from "ai";
+import { absenceCheck, FOLLOW_UP_CALL, followUpNote, type AbsenceCheck, type FollowUpCall } from "./absence-check";
 import { AGENT_MAX_STEPS, ASK_ANSWER_BY_MS, ASK_ANSWER_MAX_OUTPUT_TOKENS } from "./constants";
 import { dataTableOverview, dataTableReminder, dataTablesNamed, graphDataTables } from "./data-tables";
 import { AskModelMissingError } from "./errors";
@@ -9,7 +10,7 @@ import { budgetedTools, EvidenceBudget } from "./evidence-budget";
 import { answerModel, refusesForcedTool, resolveAskModel } from "./model";
 import { classifyQuestion, scopeNote, spansDocuments, type QuestionScope } from "./question-scope";
 import { repairToolInput } from "./repair-tool-input";
-import { scopedDocumentIds } from "./scope";
+import { scopeDataset, scopedDocumentIds } from "./scope";
 import { createAskTools, type AskQuestionContext, type AskToolSession } from "./tools";
 
 export { AskModelMissingError } from "./errors";
@@ -51,6 +52,10 @@ export function createAskAgent(session: AskToolSession & { classified?: Classifi
   const dataScope = data ? scopedDocumentIds(session.dataset, session.scope) : undefined;
   const dataTables = data ? dataTableOverview(data, dataScope) : "";
   let reminded = false;
+  // The follow-ups an answer that gave up too soon was held back for: each is made once.
+  const followed = { read: false, search: false };
+  let followUp: FollowUpCall | null = null;
+  const documents = scopeDataset(session.dataset, session.scope);
   // A step limited to one tool still offers the data tools when the graph has
   // data tables: a question about a data file's numbers starts by finding its
   // columns as readily as by reading.
@@ -83,6 +88,9 @@ Rules:
 - Call at least one retrieval tool before answering. If a search finds nothing, search again with other words before concluding the graph does not say.
 - If the user names a document, find its exact id with findDocuments or listDocuments and pass it in documentIds. Do not guess ids.
 - For an answer that spans documents, account for every document that bears on it: name each one and what it says. Count by listing, never by estimate.
+- Pass readEachDocument the question as the user asked it, with its rules - what counts, what is included or left out, which dates, places or groups - copied word for word, never restated tighter or looser. The reader is shown the user's own question beside yours, and its words decide.
+- Before you call something not stated, unavailable or nonexistent, or reject the question's premise, read the documents that match what the question names - its wave, period, place or study - when a search, the catalogue or a data table's related documents listed them; and search the whole collection, not only the documents you named: what one table or document lacks, another may hold.
+- Say what you could not find as not shown in what you read, naming what you read - never as not existing, or as absent from a document or the collection. A chart or picture whose values the text does not give (an image placeholder where a chart was) holds values you could not read: say so, rather than that the document gives none.
 - Give numbers exactly as the documents state them, with their units, base and period. A chart value marked as estimated from an image is approximate; say so.
 - If the question assumes something a document states the opposite of - a study, a result, a number, a comparison - say so plainly in your first sentence, then answer only what the documents do support. Never answer as if a false assumption were true. An assumption the documents do not mention is not false: answer with what they do show, and say plainly what they do not cover. An assumption about what the collection holds stands when any document supports it: one document that does not mention it does not contradict it.
 - Read the question in its plain sense, never more narrowly. A study qualifies when the documents show it did or covered what the question names, even as one part of a broader study or for one group among several; add no condition the question does not state. A question about what studies show together or consistently asks for what recurs across them, with their differences - not for identical results, or for one study that measured exactly that.
@@ -183,11 +191,35 @@ Rules:
           return { model: writer, messages: [...messages, { role: "user", content }] };
         }
       }
+      // An answer written after a follow-up is told why its first one was held back.
+      const told =
+        followUp && steps.at(-1)?.toolCalls.some((call) => call.toolCallId.startsWith(FOLLOW_UP_CALL))
+          ? [{ role: "user" as const, content: followUpNote(followUp) }]
+          : [];
       const lastStep = stepNumber >= AGENT_MAX_STEPS - 1;
       if (!lastStep && inTime) {
-        return { model: writer };
+        // An answer that says something is missing while the documents that
+        // would show it went unread, or rejects the question's premise from
+        // documents searched by name alone, is held back once for them - while
+        // there are steps left to read them and write it again.
+        const check =
+          stepNumber < AGENT_MAX_STEPS - 2 && !budget.spent
+            ? absenceCheck({
+                dataset: documents,
+                question: question.asked ?? "",
+                scope: question.scope,
+                results: steps.flatMap((step) => step.toolResults.map((result) => ({ toolName: String(result.toolName), input: result.input, output: result.output }))),
+                made: followed,
+              })
+            : null;
+        const held = (call: FollowUpCall) => {
+          followUp = call;
+          followed[call.toolName === "readEachDocument" ? "read" : "search"] = true;
+        };
+        const model = check && typeof writer !== "string" ? holdingAnswer(writer, check, held) : writer;
+        return { model, ...(told.length ? { messages: [...messages, ...told] } : {}) };
       }
-      return { model: writer, toolChoice: "none", messages: [...messages, { role: "user", content: ANSWER_NOW }] };
+      return { model: writer, toolChoice: "none", messages: [...messages, ...told, { role: "user", content: ANSWER_NOW }] };
     },
   });
 }
@@ -228,6 +260,76 @@ function oneTool(model: LanguageModel, toolChoice: "required" | "auto") {
     }
     return { toolChoice, model: offering.get(key)! };
   };
+}
+
+/**
+ * The writer, with an answer that gave up too soon held back (absence-check.ts).
+ * A step that writes text and calls no tool is the answer: its text is held
+ * until it ends and, when the check finds it gave up on what is still to be
+ * read or searched, replaced with that call, which runs as the model's own
+ * would; the next step writes the answer again. A step that calls a tool
+ * streams as written. Only a step that could be held back holds its text: the
+ * check is made only where there is somewhere to send it.
+ */
+function holdingAnswer(model: Exclude<LanguageModel, string>, check: AbsenceCheck, onFollowUp: (call: FollowUpCall) => void): LanguageModel {
+  const replace = (text: string) => {
+    const call = check.check(text);
+    if (!call) return null;
+    onFollowUp(call);
+    return { type: "tool-call" as const, toolCallId: `${FOLLOW_UP_CALL}${generateId()}`, toolName: call.toolName, input: JSON.stringify(call.input) };
+  };
+  return wrapLanguageModel({
+    model,
+    middleware: {
+      wrapGenerate: async ({ doGenerate }) => {
+        const result = await doGenerate();
+        if (result.content.some((part) => part.type === "tool-call")) return result;
+        const call = replace(result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""));
+        if (!call) return result;
+        const content: LanguageModelV4Content[] = [...result.content.filter((part) => part.type === "reasoning"), call];
+        return { ...result, content, finishReason: { unified: "tool-calls", raw: result.finishReason.raw } };
+      },
+      wrapStream: async ({ doStream }) => {
+        const result = await doStream();
+        const held: LanguageModelV4StreamPart[] = [];
+        let text = "";
+        let calling = false;
+        const release = (controller: TransformStreamDefaultController<LanguageModelV4StreamPart>) => {
+          for (const part of held.splice(0)) controller.enqueue(part);
+        };
+        const stream = result.stream.pipeThrough(
+          new TransformStream<LanguageModelV4StreamPart, LanguageModelV4StreamPart>({
+            transform(part, controller) {
+              if (calling) {
+                controller.enqueue(part);
+              } else if (part.type === "text-start" || part.type === "text-delta" || part.type === "text-end") {
+                held.push(part);
+                if (part.type === "text-delta") text += part.delta;
+              } else if (part.type === "tool-input-start" || part.type === "tool-call") {
+                calling = true;
+                release(controller);
+                controller.enqueue(part);
+              } else if (part.type === "finish") {
+                const call = replace(text);
+                if (call) {
+                  held.length = 0;
+                  controller.enqueue(call);
+                  controller.enqueue({ ...part, finishReason: { unified: "tool-calls", raw: part.finishReason.raw } });
+                } else {
+                  release(controller);
+                  controller.enqueue(part);
+                }
+              } else {
+                controller.enqueue(part);
+              }
+            },
+            flush: release,
+          }),
+        );
+        return { ...result, stream };
+      },
+    },
+  });
 }
 
 /**

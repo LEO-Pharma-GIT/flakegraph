@@ -3,6 +3,7 @@ import type { GraphDataset } from "../protocol/schema";
 import { attachDataTableRows } from "../graph-retrieval";
 import { dataTableLinks, nameWords } from "./data-links";
 import { dataTableOverview, dataTableReminder, dataTablesNamed, findDataColumns, graphDataTables } from "./data-tables";
+import { createAskTools } from "./tools";
 
 /** An invented graph: a raw data export, the reports of its study, and others. */
 function dataset(): GraphDataset {
@@ -62,6 +63,12 @@ describe("data table links", () => {
     expect(text).toContain("Documents of the same study or subject (2)");
     expect(text).toContain("Graph entities its values or columns name:");
     expect(dataTableOverview(data)).toContain("Linked to 2 documents of the same study or subject and 2 graph entities its values name (findDataColumns names them).");
+  });
+
+  it("gives the caller the ids of its study's documents where the table is listed", async () => {
+    const options = { toolCallId: "t", messages: [], context: {} };
+    const listed = (await createAskTools({ dataset: dataset() }).findDataColumns.execute!({ query: "country" }, options)) as { linkedDocumentIds?: string[] };
+    expect([...(listed.linkedDocumentIds ?? [])].sort()).toEqual(["fr", "uk"]);
   });
 
   it("names no linked document outside the asker's scope, and no entity", () => {

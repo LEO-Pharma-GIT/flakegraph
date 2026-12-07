@@ -3,7 +3,7 @@ import { completeAsk } from "./complete";
 import { POST } from "@/app/api/ask/route";
 import { lexicalAsk } from "./lexical";
 import { mergeAskScope, scopeDataset } from "./scope";
-import { createAskTools, readingQuestion } from "./tools";
+import { createAskTools, readingQuestion, readingWords } from "./tools";
 import type { GraphDataset } from "../protocol/schema";
 
 vi.mock("./model", () => ({
@@ -247,14 +247,20 @@ it("keeps document scope through the authorized HTTP Ask route", async () => {
 });
 
 describe("the question documents are read for", () => {
-  it("keeps what the asker said when the model rewords it", () => {
-    expect(readingQuestion("Across our surveys and interviews, what do buyers value?", "What do buyers value?")).toBe(
-      "Across our surveys and interviews, what do buyers value?\n(What do buyers value?)",
-    );
+  it("keeps what the asker said when the model rewords it, and the asker's rules decide", () => {
+    const asked = "How many reports have findings for Region North? Leave out reports that name it only in a sample table.";
+    const worded = "Is this a report on Region North alone?";
+    const question = readingQuestion(asked, worded);
+    expect(question.startsWith(`${asked}\n\n`)).toBe(true);
+    expect(question).toContain(`The agent's focus for each document: ${worded}`);
+    expect(question).toContain("where the agent's wording states one of those rules otherwise, follow the question as asked");
+    // Passages are searched with both wordings, not with the note between them.
+    expect(readingWords(asked, worded)).toBe(`${asked}\n${worded}`);
   });
 
   it("is the model's wording when it is the asked question or nothing was asked", () => {
     expect(readingQuestion("What do buyers value?", " What do buyers value? ")).toBe(" What do buyers value? ");
     expect(readingQuestion(undefined, "What do buyers value?")).toBe("What do buyers value?");
+    expect(readingWords(undefined, "What do buyers value?")).toBe("What do buyers value?");
   });
 });
