@@ -1,7 +1,8 @@
 import { mayReadStagePath } from "../access/snowflake-access";
 import type { ModelChoices, StageChoice, StageFolder } from "../protocol/runtime";
 import type { Viewer } from "../protocol/schema";
-import { EMBEDDING_MODEL_DIMENSIONS, isReadableFileName } from "../providers";
+import { EMBEDDING_MODEL_DIMENSIONS } from "../providers";
+import { isReadableFileName } from "../readable-files";
 import type { SqlRow } from "./client";
 import { qualifiedStage, relativeStageName, UPLOAD_STAGE } from "./stage";
 
