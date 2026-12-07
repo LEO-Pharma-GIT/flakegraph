@@ -22,11 +22,12 @@ vi.mock("./cli", async (original) => ({
 }));
 
 const { fleetRunStatus } = await import("./fleet-run-status");
-const runs = status.runs as unknown as Record<string, { rows: RunSummaryRows }>;
+const runs = status.runs as unknown as Record<string, { rows: RunSummaryRows; now: string }>;
 
 describe("fleet run status", () => {
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"] });
+    // The moment the recorded run was read, so its verdict is the recorded one.
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(runs["run-processing"]!.now) });
     store.present = true;
     store.reads = 0;
     store.rows = runs["run-processing"]!.rows;
