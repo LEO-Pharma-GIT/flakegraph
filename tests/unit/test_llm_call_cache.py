@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
+from llm_fakes import CountingLlm
+from test_distributed_execution import _settings
 
 from kg_processor.adapters.cache.snowflake import (
     SnowflakeCache,
     build_enrichment_cache_insert_statement,
 )
+from kg_processor.adapters.files.local import LocalFileSource
 from kg_processor.adapters.llm.fake import FakeLlmProvider
 from kg_processor.application.cache_keys import llm_adapter_options
 from kg_processor.application.enrichment_cache import CachedEnrichmentLlmProvider
-from kg_processor.config.settings import LlmSettings
+from kg_processor.application.progress import NullProgressSink
+from kg_processor.config.settings import CacheSettings, LlmSettings
+from kg_processor.domain.distributed import TaskStage
+from kg_processor.domain.extraction import ExtractionObservations
+from kg_processor.domain.stages import ExtractedDocumentShard
+from kg_processor.factories import build_distributed_pipeline
 from kg_processor.ports.cache import EnrichmentCacheKey
 from kg_processor.ports.llm import StructuredCompletionRequest, StructuredCompletionResult
 
@@ -168,3 +177,58 @@ def test_snowflake_stores_a_response_with_an_insert_that_skips_known_keys(
     assert sql.startswith("INSERT INTO KG_ENRICHMENT_CACHE")
     assert "MERGE" not in sql
     assert params == ["k1", "g1", "entity_extraction", "p", "m", "h", '{"entities":[]}', "k1"]
+
+
+def test_distributed_windows_and_local_finalize_replay_paid_calls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A retried extraction window or finalize answers from the per-call cache."""
+
+    settings = _settings(tmp_path).model_copy(
+        update={"cache": CacheSettings(provider="local", path=tmp_path / "cache")}
+    )
+    inputs = tmp_path / "input"
+    inputs.mkdir()
+    (inputs / "source.txt").write_text(
+        "Alpha Corp partners with Beta Ltd. Alpha Corporation acquired Gamma Labs."
+    )
+    llm = CountingLlm()
+    monkeypatch.setattr("kg_processor.factories.build_llm_provider", lambda *_args: llm)
+    stages = {
+        TaskStage.PREPARE_DOCUMENT,
+        TaskStage.EXTRACT_ENTITY_WINDOW,
+        TaskStage.EXTRACT_RELATION_WINDOW,
+        TaskStage.FINALIZE_GRAPH,
+    }
+    pipeline = build_distributed_pipeline(settings, stages, progress_sink=NullProgressSink())
+    try:
+        prepared = pipeline.prepare_documents(LocalFileSource(inputs).list_files())
+
+        def attempt() -> tuple[int, Any, Any, Any]:
+            before = llm.structured_calls
+            entities = pipeline.extract_window_entities(prepared)
+            relations = pipeline.extract_window_relations(prepared, entities.entities)
+            shard = ExtractedDocumentShard(
+                prepared=prepared,
+                observations=ExtractionObservations(
+                    entities=entities.entities,
+                    relations=relations.relations,
+                    chunk_count=len(prepared.chunks),
+                    window_count=1,
+                ),
+            )
+            batch = pipeline.finalize_document_shards([shard], write=False)
+            return llm.structured_calls - before, entities, relations, batch
+
+        first_calls, *first = attempt()
+        retry_calls, *retry = attempt()
+    finally:
+        pipeline.close()
+
+    assert first_calls > 0
+    assert retry_calls == 0
+    assert retry[:2] == first[:2]
+    # The run report differs only in timings and in the calls metered.
+    assert retry[2].model_dump(exclude={"run_report"}) == first[2].model_dump(
+        exclude={"run_report"}
+    )

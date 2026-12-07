@@ -4153,12 +4153,16 @@ def _adjudicate_partition(
     rows: Any,
     settings_payload: dict[str, Any],
 ) -> Any:
-    """Adjudicate uncertain identity rows in bounded executor-local LLM calls."""
+    """Adjudicate uncertain identity rows in bounded executor-local LLM calls.
+
+    Calls go through the durable per-call cache, so a finalize retried after
+    resolution replays the answers it already paid for.
+    """
 
     from kg_processor.ports.llm import StructuredCompletionProvider
 
     settings = Settings.model_validate(settings_payload)
-    llm = _executor_llm_provider(settings)
+    llm = _executor_enrichment_llm_provider(settings)
     if not isinstance(llm, StructuredCompletionProvider):
         raise ValueError("Spark entity resolution requires structured LLM completion")
     yield from _map_provider_batches(
@@ -4402,8 +4406,13 @@ def _executor_consumption_events(
 
 
 def _executor_enrichment_llm_provider(settings: Settings) -> Any:
-    """Reuse an LLM wrapped in the durable pipeline cache for Spark enrichment."""
+    """Reuse an LLM wrapped in the durable pipeline cache for Spark enrichment.
 
+    The key carries the adapter options, as the queue workers' does, so a
+    changed endpoint or thinking budget does not replay an earlier answer.
+    """
+
+    from kg_processor.application.cache_keys import llm_adapter_options
     from kg_processor.application.enrichment_cache import CachedEnrichmentLlmProvider
     from kg_processor.factories import build_cache
 
@@ -4421,6 +4430,7 @@ def _executor_enrichment_llm_provider(settings: Settings) -> Any:
             graph_id=settings.job.graph_id,
             provider=settings.llm.provider,
             model=settings.llm.model,
+            adapter_options=llm_adapter_options(settings.llm.provider, settings.llm),
         )
         if cache is not None
         else llm

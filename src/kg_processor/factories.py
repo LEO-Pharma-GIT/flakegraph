@@ -179,7 +179,8 @@ def build_distributed_pipeline(
 
     Preparation needs OCR/cache, and the LLM too when it reads pictures
     (``ocr.read_figures``); extraction needs LLM/extractors, and local
-    finalization needs LLM/embeddings/writer. Spark finalization runs through
+    finalization needs LLM/embeddings/writer. Extraction and local finalization
+    also open the cache, which replays their model calls on a retry. Spark finalization runs through
     its executor composition and therefore does not require those providers in the
     lightweight queue worker process.
     """
@@ -224,7 +225,13 @@ def build_distributed_pipeline(
             else cast(EmbeddingProvider, unused)
         ),
         writer=build_writer(settings) if needs_local_finalize else cast(GraphWriter, unused),
-        cache=build_cache(settings) if needs_prepare else None,
+        # Extraction and local finalization replay paid model calls from the
+        # durable per-call cache when a window or finalize is retried.
+        cache=(
+            build_cache(settings)
+            if needs_prepare or needs_extract or needs_local_finalize
+            else None
+        ),
         progress_sink=progress_sink or JsonLineProgressSink(),
         entity_extractor=build_entity_extractor(settings, llm) if needs_extract else None,
         relation_extractor=build_relation_extractor(settings, llm) if needs_extract else None,
