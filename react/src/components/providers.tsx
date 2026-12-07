@@ -53,13 +53,14 @@ export function useWorkspaceCache() {
  * How long an answer stays fresh before a new observer reads it again. The
  * session and fleet profile change only through actions the console
  * reconciles itself; the workspace is kept current by each mutation's
- * answer, so another tab's edits show within half a minute.
+ * answer. The session and workspace are read again when the tab regains
+ * focus, so a change made in another tab shows on return.
  */
 function withFreshness(client: QueryClient): QueryClient {
-  client.setQueryDefaults(getQueryKey(trpc.auth.session), { staleTime: Infinity });
+  client.setQueryDefaults(getQueryKey(trpc.auth.session), { staleTime: 30_000, refetchOnWindowFocus: true });
   client.setQueryDefaults(getQueryKey(trpc.auth.samplePacks), { staleTime: Infinity });
   client.setQueryDefaults(getQueryKey(trpc.fleet.profile), { staleTime: Infinity });
-  client.setQueryDefaults(getQueryKey(trpc.workspace.get), { staleTime: 30_000 });
+  client.setQueryDefaults(getQueryKey(trpc.workspace.get), { staleTime: 30_000, refetchOnWindowFocus: true });
   return client;
 }
 
