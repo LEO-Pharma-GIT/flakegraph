@@ -4,10 +4,34 @@ import type { GraphDataset } from "../protocol/schema";
 import { documentIdOf, edgeEnds, listGraphDocuments, nodeName } from "./retrieve";
 import type { AskScope } from "./types";
 
+/** Scoped copies kept per graph, the latest few: a question scopes its graph the same way several times. */
+const SCOPES_KEPT = 8;
+const scoped = new WeakMap<GraphDataset, Map<string, GraphDataset>>();
+
+/**
+ * The graph as a scope leaves it. The copy is made once per graph and scope
+ * and shared, as the graph is: read it, never change it.
+ */
 export function scopeDataset(dataset: GraphDataset, scope?: AskScope): GraphDataset {
   if (!isScoped(scope)) {
     return dataset;
   }
+  const key = JSON.stringify([scope?.search ?? null, scope?.communityIds ?? null, scope?.documentIds ?? null]);
+  let copies = scoped.get(dataset);
+  const known = copies?.get(key);
+  if (known) {
+    copies!.delete(key);
+    copies!.set(key, known);
+    return known;
+  }
+  const copy = scopeAnew(dataset, scope);
+  if (!copies) scoped.set(dataset, (copies = new Map()));
+  copies.set(key, copy);
+  if (copies.size > SCOPES_KEPT) copies.delete(copies.keys().next().value!);
+  return copy;
+}
+
+function scopeAnew(dataset: GraphDataset, scope?: AskScope): GraphDataset {
   let next = dataset;
   if (scope?.documentIds !== undefined) {
     next = restrictToDocuments(next, scope.documentIds);
