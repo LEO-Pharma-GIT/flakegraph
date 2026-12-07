@@ -349,7 +349,13 @@ export function findDataColumns(data: DataTables, search: ColumnSearch): { text:
     const lines = columns.filter((column) => column.tableId === table.id).map((column) => `- ${describeColumn(column, table.rowCount)}`);
     return [tableHeading(table, data, { scope: search.documentIds, names: true }), ...lines].join("\n");
   });
-  return { text: sections.join("\n\n"), tables };
+  // Two files may code the same thing differently, or one leave its codes
+  // unlabelled: a label read under one table's heading decodes nothing in another.
+  const apart =
+    tables.length > 1
+      ? [`Columns of ${tables.length} tables, each under its own heading. A code's label holds only in its own table: never read one table's codes with another's labels.`]
+      : [];
+  return { text: [...apart, ...sections].join("\n\n"), tables };
 }
 
 /** Every data table a scope allows, as a short list for the model's instructions. */
@@ -389,7 +395,7 @@ function tableHeading(table: DataTable, data?: DataTables, options: HeadingOptio
   return (
     `## Data table "${table.name}" (${file}table ${table.id}, document ${table.documentId}${sqlName ? `, SQL name ${sqlName}` : ""}): ` +
     `${table.rowCount.toLocaleString("en-US")} rows, ${table.columns.length.toLocaleString("en-US")} columns` +
-    (table.codebook ? `, labels from codebook "${table.codebook}"` : ", no codebook: codes are unlabelled") +
+    (table.codebook ? `, labels from codebook "${table.codebook}"` : ", no codebook: codes are unlabelled, and other tables' labels do not apply") +
     (weight ? `, weight column ${weight.name}` : "") +
     modelLine(table) +
     (table.measures.length
@@ -462,7 +468,7 @@ function describeColumn(column: DataColumn, rowCount: number): string {
   } else if (column.type === "number" && profile.numbers > 0) {
     if (profile.distinct <= profile.top.length) {
       const codes = profile.top.map(([value]) => value).sort((a, b) => Number(a) - Number(b));
-      parts.push(`values: ${codes.join(", ")}`);
+      parts.push(`values: ${codes.join(", ")}${column.role === "dimension" ? " (no labels)" : ""}`);
     } else {
       parts.push(`min ${round(profile.min ?? 0)}, max ${round(profile.max ?? 0)}, mean ${round(profile.mean ?? 0)}`);
     }
@@ -509,7 +515,7 @@ export function dataTableReminder(tables: readonly DataTable[], data?: DataTable
   const listed = tables.map((table) => `- ${tableHeading(table, data, { scope: documentIds }).replace(/^## /, "")}`).join("\n");
   return `The documents read are, or belong with, data tables - raw data of the same study or subject - whose values a reading does not show:
 ${listed}
-When a document read states a figure such a table holds (a sample size, a share, an average), compute it from the table too and give both, each with its source.
+When a document read states a figure such a table holds (a sample size, a share, an average), compute it from the table too and give both, each with its source. Compute the figure as the document defines it: find its definition first - a definitions, methodology or base page, or a footnote - and use the item, codes or threshold and base it names, not the nearest-sounding column.
 If the question asks for a number they hold - a count, share, average, total or comparison across their rows (respondents, records, samples, transactions) - compute it with queryDataTable, finding its columns with findDataColumns first if you have not. A table's description and codebook give no counts: never say a number cannot be given because they do not state it.`;
 }
 
@@ -571,6 +577,12 @@ export interface DataResultRow {
   /** For a share: the rows counted, and their weighted total. */
   count?: number;
   weightedCount?: number;
+  /**
+   * For a share over fewer rows than its group holds - some rows were not
+   * asked the question or skipped it - the same count as a share of every row
+   * in the group, and how many rows that is.
+   */
+  ofAll?: { result: number | null; n: number; weightedN?: number };
 }
 
 export interface DataQueryResult {
@@ -630,18 +642,24 @@ export async function queryDataTable(
       (candidate.id === query.table || sameText(candidate.name, query.table) || sqlNames.get(candidate.id) === query.table.trim().toLowerCase()),
   );
   if (!table) {
-    throw new DataQueryError(`No data table "${query.table}" here. Find one with findDataColumns.`);
+    throw new DataQueryError(unknownTable(data, allowed, query.table));
   }
+  // A call that gives neither a measure nor a named one counts rows: the
+  // count is a number the question can use, where a refusal ended data work.
+  const counted = !query.use && !query.measure;
   query = withNamedMeasure(table, query);
   const notes = new Notes();
   const column = (name: string) => resolveColumn(table, name);
   const measured = (query.columns ?? []).map(column);
+  if (counted) {
+    notes.add(`No measure was given, so rows${measured.length ? " that answered each column" : ""} are counted; give measure for a share, mean or distribution.`);
+  }
   if (query.measure !== "count" && measured.length === 0) {
-    throw new DataQueryError(`A ${query.measure} needs the columns it measures.`);
+    throw malformed(table, `A ${query.measure} needs the columns it measures.`);
   }
   if (query.measure === "share" && !query.values?.length) {
     const unflagged = measured.find((target) => target.role !== "flag");
-    if (unflagged) throw new DataQueryError(`A share of ${unflagged.name} needs the values that count (codes or labels).`);
+    if (unflagged) throw malformed(table, `A share of ${unflagged.name} needs the values that count (codes or labels).`);
   }
   const groups = (query.groupBy ?? []).slice(0, MAX_GROUP_BY).map(column);
   for (const target of groups) checkGroupable(target, query);
@@ -748,20 +766,17 @@ export async function queryDataTable(
  * query's own filters added and its groups, base and weighting kept.
  */
 function withNamedMeasure(table: DataTable, query: DataQuery): DataQuery & { measure: Measure } {
-  if (!query.use) {
-    if (!query.measure) throw new DataQueryError("Give a measure, or use one the table names.");
-    return query as DataQuery & { measure: Measure };
-  }
+  if (!query.use) return { ...query, measure: query.measure ?? "count" };
   const named = table.measures.find((item) => sameText(item.name, query.use!));
   if (!named) {
     const known = table.measures.map((item) => `"${item.name}"`).join(", ");
-    throw new DataQueryError(`Table "${table.name}" names no measure "${query.use}".${known ? ` It names ${known}.` : ""}`);
+    throw malformed(table, `Table "${table.name}" names no measure "${clip(query.use, 80)}".${known ? ` It names ${known}.` : ""} To compute anything else, give measure instead of use.`);
   }
   if (query.measure && query.measure !== named.measure) {
-    throw new DataQueryError(`"${named.name}" is a ${named.measure}; ask for a ${query.measure} without use, or use it as it is.`);
+    throw malformed(table, `"${named.name}" is a ${named.measure}; ask for a ${query.measure} without use, or use it as it is.`);
   }
   if (query.columns?.length && named.measure === "share" && named.values?.length && !query.values?.length) {
-    throw new DataQueryError(`"${named.name}" counts values of ${named.columns.join(", ")}; to share other columns, give the values that count without use.`);
+    throw malformed(table, `"${named.name}" counts values of ${named.columns.join(", ")}; to share other columns, give the values that count without use.`);
   }
   // A filter the query gives on a column replaces the measure's filter on it.
   const own = new Set((query.filters ?? []).map((filter) => filter.column.toLowerCase()));
@@ -773,6 +788,48 @@ function withNamedMeasure(table: DataTable, query: DataQuery): DataQuery & { mea
     filters: [...(named.filters ?? []).filter((filter) => !own.has(filter.column.toLowerCase())), ...(query.filters ?? [])],
     base: query.base ?? named.base,
   };
+}
+
+/**
+ * A call refused for its form, with what a valid call on its table looks
+ * like: a model shown only what was wrong tends to give up on the data and
+ * answer from reports instead, where one shown a call it can copy retries.
+ */
+function malformed(table: DataTable, message: string): DataQueryError {
+  return new DataQueryError(`${message} ${callHelp(table)}`);
+}
+
+/** An example call on a table, built from its own columns, with what each field takes. */
+function callHelp(table: DataTable): string {
+  const by =
+    table.columns.find((column) => column.name === table.timeColumn) ??
+    table.columns.find((column) => column.role === "dimension" && column.profile.distinct <= MAX_GROUP_VALUES);
+  const measured =
+    table.columns.find((column) => column !== by && column.role === "dimension" && Object.keys(column.valueLabels).length > 0) ??
+    table.columns.find((column) => column !== by && (column.role === "dimension" || column.role === "flag" || column.role === "measure"));
+  const example = {
+    table: table.id,
+    measure: !measured ? "count" : measured.role === "measure" ? "mean" : "distribution",
+    ...(measured ? { columns: [measured.name] } : {}),
+    ...(by ? { groupBy: [by.name] } : {}),
+  };
+  const named = table.measures.length ? ` Or run a measure the table names with use: ${table.measures.slice(0, 6).map((item) => `"${item.name}"`).join(", ")}.` : "";
+  return (
+    `A valid call: ${JSON.stringify(example)}. measure is one of ${MEASURES.join(", ")} (a share also takes values, the codes that count; without a measure rows are counted); ` +
+    `columns, groupBy and filters name this table's columns as findDataColumns with tableId "${table.id}" lists them.${named}`
+  );
+}
+
+/** Why a query's table is not found, with the tables it could have named. */
+function unknownTable(data: DataTables, allowed: ReadonlySet<string>, given: string): string {
+  const tables = data.tables.filter((table) => allowed.has(table.id));
+  const refused = `No data table "${clip(given, 80)}" here`;
+  if (tables.length === 0) return `${refused}, and none in this question's scope.`;
+  const listed = tables.slice(0, 8).map((table) => `${table.id} ("${table.name}")`).join("; ");
+  return (
+    `${refused}: table takes a table's id or name, not a description of what to compute. Tables here: ${listed}${tables.length > 8 ? "; ..." : ""}. ` +
+    (tables.length === 1 ? callHelp(tables[0]!) : `A call looks like {"table":"<id>","measure":"distribution","columns":["<column>"],"groupBy":["<column>"]}; findDataColumns lists a table's columns.`)
+  );
 }
 
 /** Whether rows can be grouped by a column: by categories, a date's periods, or a quantity's ranges. */
@@ -857,11 +914,27 @@ function measure(
     const base = query.base ?? defaultBase(table, target);
     const over = base === "all" ? rows : base === "asked" ? (asked ?? rows) : answered;
     if (base === "answered") {
-      notes.count(`unanswered:${target.name}`, rows.length - answered.length, (count) => `${target.name}: ${count} rows have no value (not asked or skipped) and are outside the base.`);
+      notes.count(
+        `unanswered:${target.name}`,
+        rows.length - answered.length,
+        (count) => `${target.name}: ${count} rows have no value (not asked - routed past the question - or skipped) and are outside the base; each share is over the rows that answered, then over all rows in its group. Report both.`,
+      );
     } else if (base === "asked" && asked) {
-      notes.count(`unasked:${target.question ?? target.name}`, rows.length - asked.length, (count) => `${count} rows ticked none of the options of ${target.name}'s question (not asked it) and are outside the base.`);
+      notes.count(
+        `unasked:${target.question ?? target.name}`,
+        rows.length - asked.length,
+        (count) => `${count} rows ticked none of the options of ${target.name}'s question (not asked it) and are outside the base; each share is over the rows asked, then over all rows in its group. Report both.`,
+      );
     }
     const denominator = total(over);
+    // A base smaller than its group - a question routed past some rows -
+    // gives a share over the rows that answered; the question may name the whole
+    // group, so the share of every row in it is given beside it.
+    const everyRow = total(rows);
+    const ofAll = (counted: number) =>
+      base !== "all" && over.length > 0 && over.length < rows.length
+        ? { ofAll: { result: everyRow > 0 ? counted / everyRow : null, n: rows.length, ...(weighted ? { weightedN: round(everyRow) } : {}) } }
+        : {};
     if (query.measure === "share") {
       const hit = (value: DataValue) =>
         value !== null && (wanted ? wanted.includes(matchKey(value)) : value !== 0 && value !== "0");
@@ -891,6 +964,7 @@ function measure(
           count: yes.length,
           n: over.length,
           ...(weighted ? { weightedCount: round(total(yes)), weightedN: round(denominator) } : {}),
+          ...ofAll(total(yes)),
         },
       ];
     }
@@ -923,6 +997,7 @@ function measure(
       count: entry.count,
       n: over.length,
       ...(weighted ? { weightedCount: round(entry.weight), weightedN: round(denominator) } : {}),
+      ...ofAll(entry.weight),
     }));
   }
   if (target.type === "date" && (query.measure === "min" || query.measure === "max")) {
@@ -1014,7 +1089,7 @@ function resolveColumn(table: DataTable, name: string): DataColumn {
     table.columns.find((column) => sameText(column.name, name)) ??
     table.columns.find((column) => column.label !== null && sameText(column.label, name));
   if (!found) {
-    throw new DataQueryError(`Table "${table.name}" has no column "${name}". Find its columns with findDataColumns.`);
+    throw malformed(table, `Table "${table.name}" has no column "${clip(name, 80)}".`);
   }
   return found;
 }
@@ -1108,10 +1183,15 @@ export function renderDataResult(result: DataQueryResult): string {
     const group = Object.entries(row.group).map(([name, value]) => `${name} = ${value}`).join(", ");
     const subject = [group, row.column, row.value].filter(Boolean).join(" | ");
     let shown: string;
+    const all = row.ofAll;
+    const ofAll =
+      all && all.result !== null
+        ? `; ${percent(all.result)} of all ${all.weightedN !== undefined ? `weighted ${round(all.weightedN)}, ${all.n} rows` : all.n}`
+        : "";
     if (row.result === null) shown = "no values";
     else if (typeof row.result === "string") shown = `${row.result} (n = ${row.n})`;
-    else if (row.share && row.weightedN !== undefined) shown = `${percent(row.result)} (weighted ${round(row.weightedCount ?? 0)} of ${round(row.weightedN)}; ${row.count ?? "?"} of n = ${row.n} rows)`;
-    else if (row.share) shown = `${percent(row.result)} (${row.count ?? "?"} of n = ${row.n})`;
+    else if (row.share && row.weightedN !== undefined) shown = `${percent(row.result)} (weighted ${round(row.weightedCount ?? 0)} of ${round(row.weightedN)}; ${row.count ?? "?"} of n = ${row.n} rows${ofAll})`;
+    else if (row.share) shown = `${percent(row.result)} (${row.count ?? "?"} of n = ${row.n}${ofAll})`;
     else shown = `${round(row.result)} (n = ${row.n}${row.weightedN !== undefined ? `, weighted n = ${round(row.weightedN)}` : ""})`;
     return `- ${subject || "all rows"}: ${shown}`;
   });

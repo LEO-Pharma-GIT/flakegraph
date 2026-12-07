@@ -31,6 +31,7 @@ const graph = dataset([
     summary: "Title: Orchard trial",
     card: card({
       date: "2020-09",
+      date_source: "document",
       places: ["North valley"],
       organizations: [
         { name: "Field Lab Ltd", role: "author" },
@@ -59,7 +60,7 @@ const graph = dataset([
     source_uri: "s3://bucket/farms/review.pdf",
     folder: "farms/review",
     summary: "Title: Review",
-    card: card({ date: "2020-03-01", organizations: [{ name: "Seed Bank", role: "author" }] }),
+    card: card({ date: "2020-03-01", date_source: "file_name", organizations: [{ name: "Seed Bank", role: "author" }] }),
   },
   { id: "doc_old", source_uri: "s3://bucket/misc/notes.txt", summary: "Title: Notes from Field Lab" },
 ]);
@@ -72,8 +73,12 @@ describe("parseRecord", () => {
       { name: "Field Lab", role: "author" },
       { name: "Old Style", role: "other" },
     ]);
-    expect(renderRecord(record!)).toBe("dated 2020-09-14; prepared by Field Lab; sample: farmers (4)");
+    // A card written before dates recorded their source has a date of unknown source.
+    expect(record?.dateSource).toBe("unknown");
+    expect(renderRecord(record!)).toBe("dated 2020-09-14 (source not recorded); prepared by Field Lab; sample: farmers (4)");
     expect(parseRecord({ date: "September 2020" })?.date).toBe("");
+    expect(parseRecord({ date: "2024", date_source: "period_label" })?.dateSource).toBe("period_label");
+    expect(parseRecord({ date: "", date_source: "document" })?.dateSource).toBe("");
     expect(parseRecord("not json")).toBeNull();
     expect(parseRecord(null)).toBeNull();
   });
@@ -84,9 +89,69 @@ describe("queryCatalogue", () => {
     const named = (id: string, name: string) => ({ id, source_uri: `s3://bucket/${id}.pdf`, card: card({ organizations: [{ name, role: "author" }] }) });
     const byAuthor = queryCatalogue(dataset([named("a", "Acme"), named("b", "Acme Research"), named("c", "Acme Research"), named("d", "Bolt")]), {}, "author");
     expect(byAuthor.groups?.map((group) => [group.value, group.documents.length])).toEqual([
-      ["Acme Research / Acme", 3],
+      ["Acme Research", 3],
       ["Bolt", 1],
     ]);
+    expect(byAuthor.groups?.[0]?.variants).toEqual([
+      { value: "Acme Research", documents: 2 },
+      { value: "Acme", documents: 1 },
+    ]);
+  });
+
+  it("counts every variant of one organization's name together and shows each", () => {
+    const named = (id: string, ...names: string[]) => ({
+      id,
+      source_uri: `s3://bucket/${id}.pdf`,
+      card: card({ organizations: names.map((name) => ({ name, role: "author" })) }),
+    });
+    const result = queryCatalogue(
+      dataset([
+        named("a", "Acme"),
+        named("b", "Acme"),
+        named("c", "Acme UK"),
+        named("d", "Acme Research Ltd"),
+        named("e", "Acme (Data team)"),
+        named("f", "Acme Health \u2013 Panel team"),
+        named("g", "Acme Field Services", "Acme"),
+        named("h", "Delta Health"),
+        named("i", "Delta Research"),
+        named("j", "Global Health"),
+        named("k", "Global Research"),
+        named("l", "Bolt"),
+      ]),
+      {},
+      "author",
+    );
+    expect(result.groups?.map((group) => [group.value, group.documents.length])).toEqual([
+      ["Acme", 7],
+      ["Delta Health", 2],
+      ["Bolt", 1],
+      ["Global Health", 1],
+      ["Global Research", 1],
+    ]);
+    expect(result.groups?.[0]?.variants.map((variant) => `${variant.value} (${variant.documents})`)).toEqual([
+      "Acme (3)",
+      "Acme UK (1)",
+      "Acme Research Ltd (1)",
+      "Acme (Data team) (1)",
+      "Acme Health \u2013 Panel team (1)",
+      "Acme Field Services (1)",
+    ]);
+    const text = renderCatalogueQuery(result, "author");
+    expect(text).toContain("- Acme: 7 (a.pdf; b.pdf; c.pdf; d.pdf; e.pdf; f.pdf; g.pdf)");
+    expect(text).toContain("  counted together as Delta Health (1); Delta Research (1)");
+    expect(text).not.toContain("counted together as Bolt");
+  });
+
+  it("keeps to dates the documents state when asked, and says how many records do not say", () => {
+    const stated = queryCatalogue(graph, { fromYear: 2020, toYear: 2021, statedDate: true });
+    expect(stated.matches.map((match) => match.card.documentId)).toEqual(["doc_orchard"]);
+    // doc_soil's record gives no source for its date; doc_review's date is from its file name.
+    expect(stated.unknownDateSource).toBe(1);
+    expect(renderCatalogueQuery(stated).split("\n")[0]).toBe(
+      "1 of 4 documents match, in 1 folder. 1 documents have no record and match only by text. 1 more match all else but their records do not say where their date comes from; read them to see whether they state it.",
+    );
+    expect(queryCatalogue(graph, { fromYear: 2020, toYear: 2021 }).matches).toHaveLength(3);
   });
 
   it("counts the documents an organization prepared, not those that only cite it", () => {
@@ -112,7 +177,10 @@ describe("queryCatalogue", () => {
     const text = renderCatalogueQuery(queryCatalogue(graph, { fromYear: 2020, toYear: 2020 }, "author"), "author");
     expect(text.split("\n")[0]).toBe("2 of 4 documents match, in 2 folders. 1 documents have no record and match only by text.");
     expect(text).toContain("- Field Lab Ltd: 1 (orchard-trial.pdf)");
-    expect(text).toContain("dated 2020-09; report; prepared by Field Lab Ltd; for Valley Growers; covers North valley; sample: orchard owners (12)");
+    expect(text).toContain(
+      "dated 2020-09 (stated in the document); report; prepared by Field Lab Ltd; for Valley Growers; covers North valley; sample: orchard owners (12)",
+    );
+    expect(text).toContain("dated 2020-03-01 (from the file name); report; prepared by Seed Bank");
   });
 });
 

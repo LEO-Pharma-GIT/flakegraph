@@ -253,15 +253,19 @@ Use it for questions about the documents themselves - which of them cover someth
       },
     }),
     countDocuments: tool({
-      description: `Filter and count the graph's documents by the typed fields of their catalogue cards: who prepared each one (author) and for whom (commissioner), which organizations it discusses (subject) or cites (source), the places it covers, the year it is dated, the groups it sampled, its type.
+      description: `Filter and count the graph's documents by the typed fields of their catalogue cards: who prepared each one (author) and for whom (commissioner), which organizations it discusses (subject) or cites (source), the places it covers, the year it is dated and where that date comes from, the groups it sampled, its type.
 
-Use it whenever a question counts, lists or ranks documents by such a field - how many reports an agency prepared, which date from a year, which cover a market or surveyed a group, which agency prepared the most - and give the number it returns, naming the documents. Group by a field to count per value. An organization only cited as a source did not prepare the document; the client a document was made for is its commissioner, not its author. Read the matching documents with readEachDocument when the question also asks what they found.`,
+Use it whenever a question counts, lists or ranks documents by such a field - how many reports an agency prepared, which date from a year, which cover a market or surveyed a group, which agency prepared the most - and give the number it returns, naming the documents. Group by a field to count per value; a grouped count covers every matching document, and spellings of one organization are counted together, each shown. An organization only cited as a source did not prepare the document; the client a document was made for is its commissioner, not its author. A date is stated in the document, or taken from its file name or a wave or period label; pass statedDate when the question asks for a date the document itself gives. Read the matching documents with readEachDocument when the question also asks what they found.`,
       inputSchema: z.object({
         organizations: z.array(z.string().min(1)).max(10).optional().describe("Any of these organizations."),
         role: z.enum(ORGANIZATION_ROLES).optional().describe("The part the organization plays in the document."),
         places: z.array(z.string().min(1)).max(10).optional().describe("Any of these countries, regions or markets."),
         fromYear: z.number().int().optional(),
         toYear: z.number().int().optional(),
+        statedDate: z
+          .boolean()
+          .optional()
+          .describe("Only documents whose date the document itself states, not one taken from its file name or a wave or period label."),
         samples: z.array(z.string().min(1)).max(10).optional().describe("A sampled group holding any of these words, such as growers or patients."),
         documentType: z.string().optional(),
         text: z.string().optional().describe("Words the document's name or card must match."),
@@ -729,7 +733,7 @@ Use this as the first action when the user refers to "the file", a document name
     findDataColumns: tool({
       description: `Find the columns of the graph's data tables - spreadsheets and CSV files kept as data: one row per respondent, sample or record, one column per variable - that a question is about.
 
-Each column comes with its table id, role (dimension, flag, measure, weight, identifier, text), label, the question it answers, its codes and labels or its range. Use it before queryDataTable, and whenever a question asks for a share, count, average or comparison across respondents or records that a data file can answer. Search with the words the question uses; pass tableId to list a table's columns.`,
+Each column comes with its table id, role (dimension, flag, measure, weight, identifier, text), label, the question it answers, its codes and labels or its range, under its table's heading. A code's label holds only in its own table: never decode one table's codes with another's labels. Use it before queryDataTable, and whenever a question asks for a share, count, average or comparison across respondents or records that a data file can answer. Search with the words the question uses; when the question names a file, pass its documentIds, and pass tableId to list a table's columns.`,
       inputSchema: z.object({
         query: z.string().optional().describe("Words for what the columns hold, such as 'prescribe oral JAK' or 'country'."),
         tableId: z.string().optional().describe("Only this table's columns (an id or name findDataColumns returned)."),
@@ -762,11 +766,11 @@ Each column comes with its table id, role (dimension, flag, measure, weight, ide
     queryDataTable: tool({
       description: `Compute a number from a data table's values: a count of rows, the share of rows with a value, a mean, median, sum, minimum or maximum (the earliest or latest of a date column), or a column's distribution - over rows that pass filters, and per group when grouped.
 
-Name the table and columns exactly as findDataColumns returned them; give values as codes or their labels. When the table lists named measures, pass one as use to run it, adding filters or groups as the question needs. A share counts the values you give among the rows that answered the column; a ticked option recorded only as 1 or blank (no 0s) is a share of those asked its question - the rows that ticked any of its options (base asked) - or, an option alone, of every row. Leave base out unless the question names one. The result says which base it used and how many rows had no value - say so when you report it. Rows are weighted by the table's weight column when it has one. Group a date column by period (year, quarter, month, week, day) and a numeric measure by bins; filter dates with between and ISO dates ("2024-03"). Report the result with its base (n) and what was counted, as the tool states it; several columns at once compare the options of one question.`,
+Name the table and columns exactly as findDataColumns returned them; give values as codes or their labels. When the table lists named measures, pass one as use to run it, adding filters or groups as the question needs. A share counts the values you give among the rows that answered the column; a ticked option recorded only as 1 or blank (no 0s) is a share of those asked its question - the rows that ticked any of its options (base asked) - or, an option alone, of every row. Leave base out unless the question names one. The result says which base it used and how many rows had no value; when some rows of a group were not asked or skipped, it gives each share over the rows that answered and over all the group's rows - report both. Rows are weighted by the table's weight column when it has one. Group a date column by period (year, quarter, month, week, day) and a numeric measure by bins; filter dates with between and ISO dates ("2024-03"). Report the result with its base (n) and what was counted, as the tool states it; several columns at once compare the options of one question. A refused call's message shows a valid call for the table: correct yours and run it again.`,
       inputSchema: z.object({
-        table: z.string().min(1).describe("The table's id or name."),
+        table: z.string().min(1).describe("The table's id or name, as findDataColumns gives it - not a description of what to compute."),
         use: z.string().optional().describe("A named measure the table lists, run with any filters and groups you add."),
-        measure: z.enum(MEASURES).optional().describe("What to compute; omit when you use a named measure."),
+        measure: z.enum(MEASURES).optional().describe("What to compute; omit when you use a named measure. Without either, rows are counted."),
         columns: z.array(z.string().min(1)).max(40).optional().describe("The columns measured; each gets its own result."),
         values: z.array(z.union([z.string(), z.number()])).max(40).optional().describe("For a share: the codes or labels that count."),
         filters: z

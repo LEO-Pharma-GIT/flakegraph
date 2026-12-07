@@ -114,6 +114,8 @@ export interface CatalogueFilter {
   /** Dated in these years, inclusive. */
   fromYear?: number;
   toYear?: number;
+  /** Only documents whose date the document itself states, not one from its file name or a wave or period label. */
+  statedDate?: boolean;
   /** A sampled group whose name holds any of these words. */
   samples?: readonly string[];
   /** Words the document's type must hold. */
@@ -131,12 +133,22 @@ export interface CatalogueMatch {
   record: DocumentRecord | null;
 }
 
+export interface CatalogueGroupCount {
+  /** The group's name: its most frequent spelling. */
+  value: string;
+  documents: CatalogueMatch[];
+  /** Each spelling counted under the group, with its documents, most frequent first. */
+  variants: { value: string; documents: number }[];
+}
+
 export interface CatalogueQueryResult {
   matches: CatalogueMatch[];
   total: number;
   /** Documents without a record: they can match only on text and document ids. */
   withoutRecord: number;
-  groups: { value: string; documents: CatalogueMatch[] }[] | null;
+  /** Documents left out by a stated-date filter only because their records do not say where their date comes from. */
+  unknownDateSource: number;
+  groups: CatalogueGroupCount[] | null;
 }
 
 /** A name as compared: lower case, accents and punctuation gone, spaces single. */
@@ -177,12 +189,14 @@ export function queryCatalogue(
     Boolean(filter.samples?.length) ||
     filter.fromYear != null ||
     filter.toYear != null ||
+    Boolean(filter.statedDate) ||
     Boolean(filter.documentType?.trim()) ||
     Boolean(filter.role);
   const text = filter.text?.trim();
   const textHits = text ? new Set(index.search(text, cards.length).map((hit) => hit.position)) : null;
   const matches: CatalogueMatch[] = [];
   let withoutRecord = 0;
+  let unknownDateSource = 0;
   cards.forEach((card, position) => {
     const record = recordsById.get(card.documentId) ?? null;
     if (!record) withoutRecord += 1;
@@ -202,10 +216,14 @@ export function queryCatalogue(
       if ((filter.fromYear != null || filter.toYear != null) && year == null) return;
       if (filter.fromYear != null && year! < filter.fromYear) return;
       if (filter.toYear != null && year! > filter.toYear) return;
+      if (filter.statedDate && record.dateSource !== "document") {
+        if (record.dateSource === "unknown") unknownDateSource += 1;
+        return;
+      }
     }
     matches.push({ card, record });
   });
-  return { matches, total: cards.length, withoutRecord, groups: groupBy ? groupMatches(matches, groupBy) : null };
+  return { matches, total: cards.length, withoutRecord, unknownDateSource, groups: groupBy ? groupMatches(matches, groupBy) : null };
 }
 
 function groupValues(match: CatalogueMatch, groupBy: CatalogueGroup): string[] {
@@ -224,38 +242,91 @@ function groupValues(match: CatalogueMatch, groupBy: CatalogueGroup): string[] {
   }
 }
 
-function groupMatches(matches: CatalogueMatch[], groupBy: CatalogueGroup) {
-  // Spellings of one name - case, punctuation, a trailing legal form - fall together under the first seen.
-  const groups = new Map<string, { value: string; documents: CatalogueMatch[] }>();
+const LEGAL_FORMS = /\b(ltd|limited|inc|gmbh|llc|plc|ag|sa|a s)\b/g;
+
+/**
+ * Words that qualify an organization's name rather than tell it apart: the
+ * kind of company, the line of work, a country or region office. "Acme UK",
+ * "Acme Research Ltd" and "Acme Health" are one organization's spellings.
+ */
+const NAME_QUALIFIERS = new Set([
+  ...["co", "corp", "corporation", "company", "group", "holdings"],
+  ...["research", "health", "healthcare", "insight", "insights", "consulting", "consultancy", "consultants", "analytics", "pharma"],
+  ...["international", "global", "worldwide", "uk", "us", "usa", "eu", "europe", "emea", "apac", "latam", "team", "agency"],
+]);
+
+/**
+ * The part of an organization's name that tells it apart: without a bracketed
+ * note ("Acme (data team)"), a dash or colon heading a unit ("Acme Health -
+ * survey team"), or trailing qualifiers. A name made only of qualifiers - "Global
+ * Health" - is kept whole.
+ */
+export function organizationKey(value: string): string {
+  const head = value.replace(/\([^)]*\)|\[[^\]]*\]/g, " ").split(/\s[-\u2013\u2014:|]\s|:\s/)[0] ?? value;
+  const words = normalName(head).replace(LEGAL_FORMS, " ").split(" ").filter(Boolean);
+  if (!words.length) return normalName(value);
+  if (!NAME_QUALIFIERS.has(words[0]!)) {
+    while (words.length > 1 && NAME_QUALIFIERS.has(words[words.length - 1]!)) words.pop();
+  }
+  return words.join(" ");
+}
+
+interface GroupBuild {
+  documents: CatalogueMatch[];
+  /** Each spelling's documents, in the order first seen. */
+  spellings: Map<string, Set<CatalogueMatch>>;
+}
+
+function groupMatches(matches: CatalogueMatch[], groupBy: CatalogueGroup): CatalogueGroupCount[] {
+  const organizations = groupBy !== "folder" && groupBy !== "year" && groupBy !== "type" && groupBy !== "place";
+  // Spellings of one name fall together: case, punctuation and a trailing legal form for any field, and an
+  // organization's qualifiers - its office, line of work or unit - for an organization.
+  const groups = new Map<string, GroupBuild>();
   for (const match of matches) {
     for (const value of new Set(groupValues(match, groupBy))) {
-      const key = normalName(value).replace(/\b(ltd|limited|inc|gmbh|llc|plc|ag|sa|a s)\b/g, "").trim() || value;
-      const group = groups.get(key) ?? { value, documents: [] };
+      const key = (organizations ? organizationKey(value) : normalName(value).replace(LEGAL_FORMS, "").trim()) || value;
+      const group: GroupBuild = groups.get(key) ?? { documents: [], spellings: new Map() };
       if (!group.documents.includes(match)) group.documents.push(match);
+      const spelling = group.spellings.get(value) ?? new Set<CatalogueMatch>();
+      group.spellings.set(value, spelling.add(match));
       groups.set(key, group);
     }
   }
-  if (groupBy !== "folder" && groupBy !== "year" && groupBy !== "type" && groupBy !== "place") {
+  if (organizations) {
     mergeShortNames(groups);
   }
-  return [...groups.values()].sort((a, b) => b.documents.length - a.documents.length || a.value.localeCompare(b.value));
+  return [...groups.values()]
+    .map((group) => {
+      // Most documents first; a tie keeps the order first seen, which a stable sort leaves.
+      const variants = [...group.spellings]
+        .map(([value, documents]) => ({ value, documents: documents.size }))
+        .sort((a, b) => b.documents - a.documents);
+      return { value: variants[0]!.value, documents: group.documents, variants };
+    })
+    .sort((a, b) => b.documents.length - a.documents.length || a.value.localeCompare(b.value));
 }
 
 /**
- * An organization named with and without its descriptor - "Acme" and "Acme
- * Research" - is one organization: a name whose words begin exactly one longer
- * name is counted under it, both spellings shown.
+ * An organization named with and without more words - "Acme" and "Acme
+ * Field Services" - is one organization: a name whose words begin longer names
+ * takes them in, every spelling shown.
  */
-function mergeShortNames(groups: Map<string, { value: string; documents: CatalogueMatch[] }>): void {
+function mergeShortNames(groups: Map<string, GroupBuild>): void {
   const keys = [...groups.keys()].sort((a, b) => a.length - b.length);
   for (const key of keys) {
-    const longer = keys.filter((other) => other !== key && other.startsWith(`${key} `) && groups.has(other));
-    if (longer.length !== 1) continue;
-    const into = groups.get(longer[0]!)!;
-    const from = groups.get(key)!;
-    for (const document of from.documents) if (!into.documents.includes(document)) into.documents.push(document);
-    into.value = `${into.value} / ${from.value}`;
-    groups.delete(key);
+    if (!groups.has(key)) continue;
+    for (const other of keys) {
+      if (other === key || !other.startsWith(`${key} `) || !groups.has(other)) continue;
+      const into = groups.get(key)!;
+      const from = groups.get(other)!;
+      for (const document of from.documents) if (!into.documents.includes(document)) into.documents.push(document);
+      for (const [value, documents] of from.spellings) {
+        const spelling = into.spellings.get(value) ?? new Set<CatalogueMatch>();
+        for (const document of documents) spelling.add(document);
+        into.spellings.set(value, spelling);
+      }
+      groups.delete(other);
+    }
   }
 }
 
@@ -288,7 +359,10 @@ export function renderCatalogueQuery(result: CatalogueQueryResult, groupBy?: Cat
   const folders = new Set(result.matches.map((match) => match.card.folder ?? match.card.documentId));
   const lines = [
     `${result.matches.length} of ${result.total} documents match, in ${folders.size} folder${folders.size === 1 ? "" : "s"}.` +
-      (result.withoutRecord ? ` ${result.withoutRecord} documents have no record and match only by text.` : ""),
+      (result.withoutRecord ? ` ${result.withoutRecord} documents have no record and match only by text.` : "") +
+      (result.unknownDateSource
+        ? ` ${result.unknownDateSource} more match all else but their records do not say where their date comes from; read them to see whether they state it.`
+        : ""),
   ];
   if (result.groups && groupBy) {
     lines.push(
@@ -297,6 +371,9 @@ export function renderCatalogueQuery(result: CatalogueQueryResult, groupBy?: Cat
     );
     for (const group of result.groups) {
       lines.push(`- ${group.value}: ${group.documents.length} (${group.documents.map((match) => match.card.name).join("; ")})`);
+      if (group.variants.length > 1) {
+        lines.push(`  counted together as ${group.variants.map((variant) => `${variant.value} (${variant.documents})`).join("; ")}`);
+      }
     }
   }
   lines.push("", "Documents:");

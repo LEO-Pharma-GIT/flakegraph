@@ -763,8 +763,10 @@ to twelve key findings that keep the document's numbers. A document that fits
 `graph.document_card_characters` is read whole; a longer one by every page's
 opening, so its later sections still reach the card. The card becomes the
 document's `summary`, one labelled line per field. Its typed fields - the
-document's date, each organization with the part it plays, the groups its work
-sampled with their counts - are kept as a record (`documents.card`,
+document's date and where it comes from (stated in the document, taken from its
+file name, or from a wave or period label), each organization with the part it
+plays (only an organization the document credits as its maker is its author),
+the groups its work sampled with their counts - are kept as a record (`documents.card`,
 `KG_DOCUMENT.CARD`), so questions about the documents themselves can be answered
 by filtering and counting. A dataset keeps the summary
 its profile wrote, and a card that cannot be written leaves the document

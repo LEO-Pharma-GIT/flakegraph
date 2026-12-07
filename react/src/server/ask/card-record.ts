@@ -8,7 +8,9 @@
  * counting records rather than by reading every document.
  *
  * A graph built before cards carried a record has no `card` column; its
- * documents have no record and are matched by their summary text alone.
+ * documents have no record and are matched by their summary text alone. A
+ * record written before the date said where it came from has a date of unknown
+ * source.
  */
 
 import type { GraphDataset } from "../protocol/schema";
@@ -16,6 +18,23 @@ import { asString } from "./score";
 
 export const ORGANIZATION_ROLES = ["author", "commissioner", "subject", "source", "other"] as const;
 export type OrganizationRole = (typeof ORGANIZATION_ROLES)[number];
+
+/**
+ * Where a record's date comes from: the document's own text (its cover, title
+ * page, header or footer), only its file name or location, or only a wave or
+ * period label. A file name's digits or a survey wave can pass for a date the
+ * document never gives itself, so a question about documents that state a
+ * date counts only the first.
+ */
+export const DATE_SOURCES = ["document", "file_name", "period_label", "unknown"] as const;
+export type DateSource = (typeof DATE_SOURCES)[number];
+
+const DATE_SOURCE_WORDS: Record<DateSource, string> = {
+  document: "stated in the document",
+  file_name: "from the file name",
+  period_label: "from a wave or period label",
+  unknown: "source not recorded",
+};
 
 export interface RecordOrganization {
   name: string;
@@ -32,6 +51,8 @@ export interface DocumentRecord {
   documentType: string;
   /** When the document itself was written, issued or presented: YYYY, YYYY-MM or YYYY-MM-DD, or "". */
   date: string;
+  /** Where the date comes from; "unknown" on a card that did not record it, "" when there is no date. */
+  dateSource: DateSource | "";
   period: string;
   places: string[];
   organizations: RecordOrganization[];
@@ -96,10 +117,13 @@ export function parseRecord(value: unknown): DocumentRecord | null {
         return group ? [{ group, count }] : [];
       })
     : [];
+  const date = normalDate(asString(card.date));
+  const dateSource = asString(card.date_source) as DateSource;
   return {
     title: asString(card.title).trim(),
     documentType: asString(card.document_type).trim(),
-    date: normalDate(asString(card.date)),
+    date,
+    dateSource: !date ? "" : DATE_SOURCES.includes(dateSource) ? dateSource : "unknown",
     period: asString(card.period).trim(),
     places: strings(card.places),
     organizations,
@@ -131,7 +155,7 @@ export function organizationsIn(record: DocumentRecord, role: OrganizationRole):
 /** A record's fields on one line, for a listing or a reader's notes. */
 export function renderRecord(record: DocumentRecord): string {
   const parts: string[] = [];
-  if (record.date) parts.push(`dated ${record.date}`);
+  if (record.date) parts.push(`dated ${record.date} (${DATE_SOURCE_WORDS[record.dateSource || "unknown"]})`);
   if (record.documentType) parts.push(record.documentType);
   const authors = organizationsIn(record, "author");
   if (authors.length) parts.push(`prepared by ${authors.join(", ")}`);
