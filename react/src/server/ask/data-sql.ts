@@ -52,7 +52,8 @@ const KILL_GRACE_MS = 5_000;
 const PROCESS_MEMORY_BYTES = Number(process.env.FLAKEGRAPH_ASK_SQL_MEMORY_MB ?? 1_536) * 1024 * 1024;
 const DUCKDB_MEMORY_LIMIT = "768MB";
 const WATCH_INTERVAL_MS = 50;
-// Sandboxes at once; more queries wait for one.
+// Sandboxes at once; more queries wait for one. One more, holding nothing,
+// waits started for the next query (takeSandbox).
 const MAX_SANDBOXES = 2;
 // A column's labels, as a column of its own the query may name.
 const LABEL_SUFFIX = " (label)";
@@ -338,18 +339,7 @@ async function withSandbox<T>(signal: AbortSignal | undefined, work: (sandbox: S
   const abort = () => sandbox?.kill("The question was stopped.");
   signal?.addEventListener("abort", abort, { once: true });
   try {
-    const child = fork(workerPath(), [], {
-      // Nothing of the console's environment: no secrets, and no home to name.
-      env: {
-        NODE_ENV: process.env.NODE_ENV,
-        HOME: "/nonexistent",
-        FLAKEGRAPH_SQL_SANDBOX: JSON.stringify({ threads: 2, memoryLimit: DUCKDB_MEMORY_LIMIT }),
-      },
-      execArgv: ["--max-old-space-size=512"],
-      serialization: "advanced",
-      stdio: ["ignore", "ignore", "pipe", "ipc"],
-    });
-    sandbox = watch(child);
+    sandbox = takeSandbox();
     await sandbox.ready;
     return await work(sandbox);
   } finally {
@@ -357,6 +347,47 @@ async function withSandbox<T>(signal: AbortSignal | undefined, work: (sandbox: S
     sandbox?.end();
     release();
   }
+}
+
+// One sandbox started ahead of the query that will take it, so a query does
+// not wait for a process and DuckDB to start. It is still used once and
+// ended; the next is started as it is taken, and none is kept idle for long.
+const SPARE_IDLE_MS = 5 * 60_000;
+let spare: { sandbox: ReturnType<typeof watch>; expiry: NodeJS.Timeout } | undefined;
+
+function startSandbox(): ReturnType<typeof watch> {
+  const child = fork(workerPath(), [], {
+    // Nothing of the console's environment: no secrets, and no home to name.
+    env: {
+      NODE_ENV: process.env.NODE_ENV,
+      HOME: "/nonexistent",
+      FLAKEGRAPH_SQL_SANDBOX: JSON.stringify({ threads: 2, memoryLimit: DUCKDB_MEMORY_LIMIT }),
+    },
+    execArgv: ["--max-old-space-size=512"],
+    serialization: "advanced",
+    stdio: ["ignore", "ignore", "pipe", "ipc"],
+  });
+  return watch(child);
+}
+
+/** The spare sandbox when it is still alive, else a new one; a spare is started for the next query. */
+function takeSandbox(): ReturnType<typeof watch> {
+  const taken = spare;
+  spare = undefined;
+  if (taken) clearTimeout(taken.expiry);
+  const sandbox = taken?.sandbox.alive() ? taken.sandbox : (taken?.sandbox.end(), startSandbox());
+  sandbox.take();
+  const next = startSandbox();
+  // Waited for by no one until taken, and keeping nothing running meanwhile.
+  next.ready.catch(() => undefined);
+  next.idle();
+  const expiry = setTimeout(() => {
+    if (spare?.sandbox === next) spare = undefined;
+    next.end();
+  }, SPARE_IDLE_MS);
+  expiry.unref();
+  spare = { sandbox: next, expiry };
+  return sandbox;
 }
 
 /**
@@ -431,7 +462,9 @@ function watch(child: ChildProcess) {
   });
   child.on("error", (error) => kill(`The query sandbox could not run: ${error.message}`));
   let measuring = false;
-  const meter = setInterval(() => {
+  // Measured from when a query takes the sandbox: a spare holds nothing yet.
+  let meter: NodeJS.Timeout | undefined;
+  const measure = () => {
     if (measuring || exited) return;
     measuring = true;
     void residentBytes(child.pid).then((bytes) => {
@@ -444,11 +477,25 @@ function watch(child: ChildProcess) {
         );
       }
     });
-  }, WATCH_INTERVAL_MS);
-  meter.unref();
+  };
+  // What keeps the console's event loop running while the process lives.
+  const handles = () => [child, child.channel, child.stderr as { ref?: () => void; unref?: () => void } | null];
   return {
     ready,
     kill,
+    alive: () => !exited && reason === null,
+    /** Waiting as a spare: nothing of it keeps the console running. */
+    idle() {
+      for (const handle of handles()) handle?.unref?.();
+    },
+    /** Taken by a query: watched, and waited for. */
+    take() {
+      for (const handle of handles()) handle?.ref?.();
+      if (meter === undefined && !exited) {
+        meter = setInterval(measure, WATCH_INTERVAL_MS);
+        meter.unref();
+      }
+    },
     phase(next: "loading" | "running") {
       phase = next;
     },
