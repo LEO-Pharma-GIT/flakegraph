@@ -56,7 +56,7 @@ PROMPT_REVISIONS = {
     "community_report_batch": "community-report-batch-v2",
     "figure_reading": "figure-reading-v1",
     "heading_picture": "heading-picture-v1",
-    "document_card": "document-card-v2",
+    "document_card": "document-card-v3",
 }
 
 
