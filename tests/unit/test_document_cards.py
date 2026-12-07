@@ -7,6 +7,7 @@ import json
 from kg_processor.application.content_kinds import annotate_documents
 from kg_processor.application.document_cards import (
     DOCUMENT_CARD_STAGE,
+    DOCUMENT_CARD_TASK,
     DocumentCard,
     card_event,
     card_outline,
@@ -15,6 +16,7 @@ from kg_processor.application.document_cards import (
     document_pages,
     render_card,
 )
+from kg_processor.application.prompt_registry import get_prompt_template
 from kg_processor.domain.graph import Chunk
 
 
@@ -157,3 +159,34 @@ def test_a_card_that_says_nothing_is_no_record() -> None:
     trace = [card_event("doc", DocumentCard())]
 
     assert annotate_documents([{"file_id": "doc"}], trace)[0]["card"] is None
+
+
+def test_a_card_records_where_its_date_comes_from() -> None:
+    def dated(date: str, source: str) -> str:
+        card = DocumentCard.model_validate(
+            {"title": "Study 7", "date": date, "date_source": source}
+        )
+        return render_card(card).splitlines()[1]
+
+    assert dated("2024-03", "document") == "Date: 2024-03 (stated in the document)"
+    assert dated("2024-03-15", "file_name") == "Date: 2024-03-15 (from the file name)"
+    assert dated("2024", "period_label") == "Date: 2024 (from a wave or period label)"
+    # A card written before dates recorded their source reads as it did.
+    assert render_card(DocumentCard(title="Study 7", date="2024")).splitlines()[1] == "Date: 2024"
+    assert (
+        json.loads(
+            card_event("doc", DocumentCard(date="2024", date_source="file_name"))["card_json"]
+        )["date_source"]
+        == "file_name"
+    )
+    source = document_card_schema()["properties"]["date_source"]
+    assert source["enum"] == ["document", "file_name", "period_label", ""]
+
+
+def test_the_prompt_asks_for_every_field_of_the_card() -> None:
+    prompt = get_prompt_template(DOCUMENT_CARD_TASK).text
+
+    for field in document_card_schema()["properties"]:
+        assert f"\n{field} - " in prompt, field
+    # Only a credit makes an author; norms and benchmarks an organization supplies make it a source.
+    assert "Only a credit makes an author" in prompt

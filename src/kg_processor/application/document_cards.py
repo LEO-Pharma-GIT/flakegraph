@@ -4,11 +4,12 @@
 A graph answers questions about the things documents mention, but many
 questions are about the documents themselves: which ones cover a market, how
 many surveyed a population, what each concluded. A card per document answers
-those directly - title, type, subject, date, period, places, organizations and
-the part each played, topics, samples, method and key findings - written once
-from the document's own text. The card is kept twice on the document's row: as
-its summary text, where search and the readers see it, and as a record of typed
-fields, where a question can be answered by filtering and counting documents -
+those directly - title, type, subject, date and where the date comes from,
+period, places, organizations and the part each played, topics, samples,
+method and key findings - written once from the document's own text. The card
+is kept twice on the document's row: as its summary text, where search and the
+readers see it, and as a record of typed fields, where a question can be
+answered by filtering and counting documents -
 which ones a given agency prepared, how many date from a year, which surveyed a
 group - rather than by reading every one.
 
@@ -44,6 +45,8 @@ _MAX_SAMPLES = 12
 _MAX_DATE_CHARACTERS = 10
 DOCUMENT_CARD_MAX_OUTPUT_TOKENS = 2560
 
+DateSource = Literal["document", "file_name", "period_label", ""]
+DATE_SOURCES: tuple[DateSource, ...] = ("document", "file_name", "period_label", "")
 OrganizationRole = Literal["author", "commissioner", "subject", "source", "other"]
 ORGANIZATION_ROLES: tuple[OrganizationRole, ...] = (
     "author",
@@ -57,10 +60,14 @@ ORGANIZATION_ROLES: tuple[OrganizationRole, ...] = (
 class CardOrganization(BaseModel):
     """An organization the document names, and the part it plays in the document.
 
-    author - it prepared, wrote or produced the document; commissioner - the
-    document was made for it, or it paid for the work; subject - the document
-    discusses or evaluates it; source - the document cites it, or a work of
-    it, as where information came from; other - any other mention.
+    author - the document credits it with preparing, writing or producing the
+    document; commissioner - the document was made for it, or it paid for the
+    work; subject - the document discusses or evaluates it; source - the
+    document cites it, or a work of it - its data, norms or benchmarks - as
+    where information came from; other - any other mention. Only a credit makes
+    an author: an organization whose benchmark a report compares with is named
+    on many of its pages, and counting it as the report's preparer would credit
+    it with work it did not do.
     """
 
     name: str
@@ -82,6 +89,11 @@ class DocumentCard(BaseModel):
     about: str = ""
     # When the document itself was written, issued or presented: YYYY, YYYY-MM or YYYY-MM-DD.
     date: str = ""
+    # Where the date comes from: the document's own text, only its file name or
+    # location, or only a wave or period label - so a question about documents
+    # that state a date can leave out the others. Empty when there is no date,
+    # and on a card written before the date recorded it.
+    date_source: DateSource = ""
     period: str = ""
     places: list[str] = Field(default_factory=list)
     organizations: list[CardOrganization] = Field(default_factory=list)
@@ -196,6 +208,7 @@ def document_card_schema() -> dict[str, Any]:
             "document_type": text(_MAX_ITEM_CHARACTERS),
             "about": text(_MAX_FIELD_CHARACTERS),
             "date": text(_MAX_DATE_CHARACTERS),
+            "date_source": {"type": "string", "enum": list(DATE_SOURCES)},
             "period": text(_MAX_ITEM_CHARACTERS),
             "places": items(_MAX_ITEM_CHARACTERS, _MAX_LIST_ITEMS),
             "organizations": records(
@@ -218,6 +231,13 @@ def document_card_schema() -> dict[str, Any]:
         },
     }
 
+
+_DATE_SOURCE_LABELS: dict[DateSource, str] = {
+    "document": "stated in the document",
+    "file_name": "from the file name",
+    "period_label": "from a wave or period label",
+    "": "",
+}
 
 _ROLE_LABELS: tuple[tuple[OrganizationRole, str], ...] = (
     ("author", "Prepared by"),
@@ -244,7 +264,8 @@ def render_card(card: DocumentCard) -> str:
     line("Title", card.title)
     line("Type", card.document_type)
     line("About", card.about)
-    line("Date", card.date)
+    source = _DATE_SOURCE_LABELS[card.date_source]
+    line("Date", f"{card.date} ({source})" if card.date.strip() and source else card.date)
     line("Period", card.period)
     listed("Places", card.places)
     for role, label in _ROLE_LABELS:

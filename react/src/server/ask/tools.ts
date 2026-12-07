@@ -252,15 +252,19 @@ Use it for questions about the documents themselves - which of them cover someth
       },
     }),
     countDocuments: tool({
-      description: `Filter and count the graph's documents by the typed fields of their catalogue cards: who prepared each one (author) and for whom (commissioner), which organizations it discusses (subject) or cites (source), the places it covers, the year it is dated, the groups it sampled, its type.
+      description: `Filter and count the graph's documents by the typed fields of their catalogue cards: who prepared each one (author) and for whom (commissioner), which organizations it discusses (subject) or cites (source), the places it covers, the year it is dated and where that date comes from, the groups it sampled, its type.
 
-Use it whenever a question counts, lists or ranks documents by such a field - how many reports an agency prepared, which date from a year, which cover a market or surveyed a group, which agency prepared the most - and give the number it returns, naming the documents. Group by a field to count per value. An organization only cited as a source did not prepare the document; the client a document was made for is its commissioner, not its author. Read the matching documents with readEachDocument when the question also asks what they found.`,
+Use it whenever a question counts, lists or ranks documents by such a field - how many reports an agency prepared, which date from a year, which cover a market or surveyed a group, which agency prepared the most - and give the number it returns, naming the documents. Group by a field to count per value; a grouped count covers every matching document, and spellings of one organization are counted together, each shown. An organization only cited as a source did not prepare the document; the client a document was made for is its commissioner, not its author. A date is stated in the document, or taken from its file name or a wave or period label; pass statedDate when the question asks for a date the document itself gives. Read the matching documents with readEachDocument when the question also asks what they found.`,
       inputSchema: z.object({
         organizations: z.array(z.string().min(1)).max(10).optional().describe("Any of these organizations."),
         role: z.enum(ORGANIZATION_ROLES).optional().describe("The part the organization plays in the document."),
         places: z.array(z.string().min(1)).max(10).optional().describe("Any of these countries, regions or markets."),
         fromYear: z.number().int().optional(),
         toYear: z.number().int().optional(),
+        statedDate: z
+          .boolean()
+          .optional()
+          .describe("Only documents whose date the document itself states, not one taken from its file name or a wave or period label."),
         samples: z.array(z.string().min(1)).max(10).optional().describe("A sampled group holding any of these words, such as growers or patients."),
         documentType: z.string().optional(),
         text: z.string().optional().describe("Words the document's name or card must match."),
