@@ -43,6 +43,7 @@ export async function rerankEntities(
   hits: EntityHit[],
   topK: number,
   onProgress?: (update: RerankProgressUpdate) => void,
+  signal?: AbortSignal,
 ): Promise<EntityHit[]> {
   if (hits.length === 0 || hits.length <= topK) {
     return hits;
@@ -55,6 +56,7 @@ export async function rerankEntities(
     }),
     tiebreak: (hit) => hit.distance,
     onProgress,
+    signal,
   });
   return scored.slice(0, topK).map(stripScore);
 }
@@ -64,6 +66,7 @@ export async function rerankEvidence(
   hits: EvidenceHit[],
   topK: number,
   onProgress?: (update: RerankProgressUpdate) => void,
+  signal?: AbortSignal,
 ): Promise<EvidenceHit[]> {
   if (hits.length === 0 || hits.length <= topK) {
     return hits;
@@ -76,6 +79,7 @@ export async function rerankEvidence(
     }),
     tiebreak: (hit) => hit.distance,
     onProgress,
+    signal,
   });
   return scored.slice(0, topK).map(stripScore);
 }
@@ -84,6 +88,7 @@ export async function rerankCommunities(
   query: string,
   hits: CommunityHit[],
   onProgress?: (update: RerankProgressUpdate) => void,
+  signal?: AbortSignal,
 ): Promise<CommunityHit[]> {
   if (hits.length === 0) {
     return hits;
@@ -102,6 +107,7 @@ export async function rerankCommunities(
     },
     tiebreak: (hit) => hit.distance,
     onProgress,
+    signal,
   });
   return scored.map(stripScore);
 }
@@ -133,6 +139,7 @@ async function rerankWithLlm<T>(args: {
   buildPrompt: (item: T) => { system: string; user: string };
   tiebreak: (item: T) => number;
   onProgress?: (update: RerankProgressUpdate) => void;
+  signal?: AbortSignal;
 }): Promise<Reranked<T>[]> {
   const model = resolveAskModel();
   if (!model || args.items.length === 0) {
@@ -143,6 +150,7 @@ async function rerankWithLlm<T>(args: {
   const report = () => args.onProgress?.({ completed, failed, total: args.items.length });
   report();
   const scored = await mapLimit(args.items, LLM_RERANK_CONCURRENCY, async (item) => {
+    args.signal?.throwIfAborted();
     const prompt = args.buildPrompt(item);
     try {
       const result = await generateText({
@@ -151,7 +159,9 @@ async function rerankWithLlm<T>(args: {
         ...model.structuredOptions,
         temperature: 0,
         maxOutputTokens: RERANK_MAX_OUTPUT_TOKENS,
-        abortSignal: AbortSignal.timeout(RERANK_LLM_CALL_TIMEOUT_MS),
+        abortSignal: args.signal
+          ? AbortSignal.any([args.signal, AbortSignal.timeout(RERANK_LLM_CALL_TIMEOUT_MS)])
+          : AbortSignal.timeout(RERANK_LLM_CALL_TIMEOUT_MS),
         instructions: prompt.system,
         prompt: prompt.user,
       });
@@ -159,6 +169,7 @@ async function rerankWithLlm<T>(args: {
       report();
       return { ...item, relevanceScore: result.output?.score };
     } catch (error) {
+      args.signal?.throwIfAborted();
       // The item keeps its vector order. Say why once per batch rather than
       // never: a call the SDK rejects outright (not a timeout) means every
       // item falls back, and that has to be visible in the server log.

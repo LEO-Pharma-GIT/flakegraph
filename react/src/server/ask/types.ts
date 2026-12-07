@@ -147,6 +147,10 @@ export interface GraphSearchOptions {
   /** Visit every community at `communityLevel` before optional rerank (eval-style). */
   communityScanAll?: boolean;
   onProgress?: (update: SearchProgressUpdate) => void;
+  /** Ends the planner's and rerankers' model calls when the question is stopped. */
+  abortSignal?: AbortSignal;
+  /** Plans already made for a query in this question, so a query asked again is not planned again. */
+  plans?: Map<string, Promise<QueryRetrievalPlan>>;
 }
 
 export interface AskAnswer {

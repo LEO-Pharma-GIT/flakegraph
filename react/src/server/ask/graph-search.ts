@@ -29,7 +29,14 @@ import {
   searchRelations,
 } from "./retrieve";
 import { mergeAskScope, scopeDataset } from "./scope";
-import { PROGRESS_LABELS, type GraphSearchOptions, type GraphSearchResult, type LocalSearchResult, type QueryMode } from "./types";
+import {
+  PROGRESS_LABELS,
+  type GraphSearchOptions,
+  type GraphSearchResult,
+  type LocalSearchResult,
+  type QueryMode,
+  type QueryRetrievalPlan,
+} from "./types";
 
 function emit(
   onProgress: GraphSearchOptions["onProgress"],
@@ -54,7 +61,7 @@ export async function graphSearch(
   );
   emit(options.onProgress, "planning", `mode=${options.mode ?? "auto"}`);
 
-  const plan = query ? await planQueryRetrieval(query) : lexicalPlan(query);
+  const plan = query ? await planFor(query, options) : lexicalPlan(query);
   const mode: QueryMode = options.mode ?? plan.mode;
   const entityQuery = entityQueryText(plan, query);
   const communityQuery = communityQueryText(plan, query);
@@ -68,6 +75,7 @@ export async function graphSearch(
     communityLevel,
     communityScanAll,
     onProgress: options.onProgress,
+    signal: options.abortSignal,
   };
 
   if (mode === "local") {
@@ -97,7 +105,7 @@ export async function graphSearch(
         emit(options.onProgress, "searching_evidence");
         const hits = searchEvidence(scoped, entityQuery, rerank ? groundingTopK * CHUNK_RERANK_OVERFETCH_FACTOR : groundingTopK);
         return rerank
-          ? rerankEvidence(query, hits, groundingTopK, emitRerankProgress(options.onProgress, "reranking_evidence", "passages"))
+          ? rerankEvidence(query, hits, groundingTopK, emitRerankProgress(options.onProgress, "reranking_evidence", "passages"), options.abortSignal)
           : hits;
       }),
     ]);
@@ -120,7 +128,7 @@ export async function graphSearch(
       localSearch(ctx),
     ]);
     emit(options.onProgress, "drift_follow_ups", `Generating follow-ups from ${primer.communities.length} communities`);
-    const followUps = await generateDriftFollowUps(query, primer.communities);
+    const followUps = await generateDriftFollowUps(query, primer.communities, options.abortSignal);
     emit(
       options.onProgress,
       "drift_follow_ups",
@@ -178,6 +186,16 @@ interface SearchContext {
   communityLevel?: number;
   communityScanAll: boolean;
   onProgress?: GraphSearchOptions["onProgress"];
+  signal?: AbortSignal;
+}
+
+/** The plan for a query, made once per question when the question keeps its plans. */
+function planFor(query: string, options: GraphSearchOptions): Promise<QueryRetrievalPlan> {
+  const known = options.plans?.get(query);
+  if (known) return known;
+  const plan = planQueryRetrieval(query, options.abortSignal);
+  options.plans?.set(query, plan);
+  return plan;
 }
 
 function mergeLocalAndGlobal(
@@ -206,7 +224,7 @@ function mergeLocalAndGlobal(
 }
 
 async function localSearch(ctx: SearchContext): Promise<LocalSearchResult> {
-  const { dataset, entityQuery, question, topK, rerank, communityLevel, onProgress } = ctx;
+  const { dataset, entityQuery, question, topK, rerank, communityLevel, onProgress, signal } = ctx;
   if (!entityQuery.trim() || dataset.nodes.length === 0) {
     return { entities: [], relations: [], evidence: [], communities: [] };
   }
@@ -215,7 +233,7 @@ async function localSearch(ctx: SearchContext): Promise<LocalSearchResult> {
   const evidenceFetch = rerank ? topK * CHUNK_RERANK_OVERFETCH_FACTOR : topK;
   let entities = searchEntities(dataset, entityQuery, entityFetch);
   if (rerank) {
-    entities = await rerankEntities(question, entities, entityTopK, emitRerankProgress(onProgress, "reranking_entities", "entities"));
+    entities = await rerankEntities(question, entities, entityTopK, emitRerankProgress(onProgress, "reranking_entities", "entities"), signal);
   }
   const semanticRelations = searchRelations(dataset, entityQuery, relationTopK);
   const topology = incidentRelations(
@@ -232,7 +250,7 @@ async function localSearch(ctx: SearchContext): Promise<LocalSearchResult> {
   const directEvidence = searchEvidence(dataset, entityQuery, evidenceFetch);
   let evidence = fuseRrf(directEvidence, entityEvidence, evidenceFetch);
   if (rerank) {
-    evidence = await rerankEvidence(question, evidence, topK, emitRerankProgress(onProgress, "reranking_evidence", "passages"));
+    evidence = await rerankEvidence(question, evidence, topK, emitRerankProgress(onProgress, "reranking_evidence", "passages"), signal);
   } else {
     evidence = evidence.slice(0, topK);
   }
@@ -250,7 +268,7 @@ async function localSearch(ctx: SearchContext): Promise<LocalSearchResult> {
 }
 
 async function globalSearch(ctx: SearchContext, topK: number) {
-  const { dataset, communityQuery, entityQuery, question, rerank, communityLevel, communityScanAll, onProgress } = ctx;
+  const { dataset, communityQuery, entityQuery, question, rerank, communityLevel, communityScanAll, onProgress, signal } = ctx;
   const applyRerank = rerank || communityScanAll;
   const shortlistK = applyRerank
     ? Math.max(topK * RERANK_COMMUNITY_SHORTLIST_OVERSAMPLE_FACTOR, topK + RERANK_COMMUNITY_SHORTLIST_FLOOR_BONUS)
@@ -264,7 +282,7 @@ async function globalSearch(ctx: SearchContext, topK: number) {
   }
   if (applyRerank) {
     communities = (
-      await rerankCommunities(question, communities, emitRerankProgress(onProgress, "reranking_communities", "communities"))
+      await rerankCommunities(question, communities, emitRerankProgress(onProgress, "reranking_communities", "communities"), signal)
     ).slice(0, topK);
   } else {
     communities = communities.slice(0, topK);
