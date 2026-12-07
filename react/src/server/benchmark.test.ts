@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { benchmarkGraph, benchmarkReport, packBaselines } from "./benchmark";
+import { benchmarkGraph, benchmarkReport, goldFile, packBaselines } from "./benchmark";
 import { resetAppEnv } from "./env";
 import { goldToDataset, writeDataset, type GoldGraph } from "./gold";
 import { saveUploadedGold } from "./gold-store";
@@ -106,6 +107,16 @@ describe("the Quality tab's benchmark", () => {
     await writeFile(goldPath, JSON.stringify({ ...GOLD, description: "Revised." }));
     await benchmarkGraph(options);
     expect(await callCount()).toBe(3);
+  });
+
+  it("parses and hashes a gold file once per version", async () => {
+    const goldPath = path.join(root, "gold.json");
+    await writeFile(goldPath, JSON.stringify(GOLD));
+    const first = await goldFile(goldPath);
+    expect(await goldFile(goldPath)).toBe(first);
+    expect(first.hashed.copy().digest("hex")).toBe(createHash("sha256").update(JSON.stringify(GOLD)).digest("hex"));
+    await writeFile(goldPath, JSON.stringify({ ...GOLD, name: "clinic-v2" }));
+    expect(((await goldFile(goldPath)).gold as GoldGraph).name).toBe("clinic-v2");
   });
 
   it("lists as missing exactly the required relations the evaluator missed", async () => {

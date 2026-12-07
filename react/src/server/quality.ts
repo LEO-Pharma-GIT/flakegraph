@@ -1,7 +1,6 @@
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { benchmarkGraph, packBaselines, type BenchmarkBaseline, type BenchmarkReport } from "./benchmark";
+import { benchmarkGraph, goldFile, packBaselines, type BenchmarkBaseline, type BenchmarkReport } from "./benchmark";
 import { failedDocuments, type FailedDocuments } from "./failed-documents";
 import { extractionGaps, type ExtractionGaps } from "./gaps";
 import { rejectedRecords, type RejectedRecords } from "./rejected";
@@ -93,12 +92,12 @@ async function loadGoldForGraph(
 ): Promise<{ gold: GoldGraph; path: string; source: GoldSource } | null> {
   const uploaded = uploadedGoldPath(stateRoot, snapshot.graphId);
   if (existsSync(uploaded)) {
-    return { gold: JSON.parse(await readFile(uploaded, "utf8")) as GoldGraph, path: uploaded, source: "uploaded" };
+    return { gold: (await goldFile(uploaded)).gold as GoldGraph, path: uploaded, source: "uploaded" };
   }
   const sourcePath = snapshot.raw.sourcePath;
   const beside = goldBesideSource(typeof sourcePath === "string" ? sourcePath : null, repositoryRoot);
   if (beside) {
-    return { gold: JSON.parse(await readFile(beside, "utf8")) as GoldGraph, path: beside, source: "beside-source" };
+    return { gold: (await goldFile(beside)).gold as GoldGraph, path: beside, source: "beside-source" };
   }
   return null;
 }
