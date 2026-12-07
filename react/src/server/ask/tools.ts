@@ -192,6 +192,16 @@ Use this first for any factual question: exact facts, numbers, percentages, date
         if (scoped.mismatch) {
           return structuredObservation("GRAPH_DOCUMENT_SCOPE_MISMATCH", scoped.mismatch);
         }
+        if (input.dataset.chunks.length === 0) {
+          // A graph built without its documents' text has nothing to search
+          // here; saying so sends the model to the graph instead of on to an
+          // answer that the graph does not hold what it does.
+          return structuredObservation("GRAPH_EMPTY_RESULT", {
+            query,
+            tool: "searchPassages",
+            reason: "This graph holds no document passages. Search its entities, relations and quotes with searchGraph or searchEvidence instead.",
+          });
+        }
         const result = await searchPassages(input.dataset, {
           query,
           topK: topK ?? PASSAGE_DEFAULT_TOP_K,
