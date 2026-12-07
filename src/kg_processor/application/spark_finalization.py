@@ -2982,18 +2982,25 @@ class SparkGraphFinalizer:
             F.col("id").alias("left_id"),
             F.struct(*[F.col(name).alias(name) for name in _MENTION_FIELDS]).alias("left_mention"),
             F.col("embedding").alias("left_embedding"),
+            _embedding_norm(F.col("embedding")).alias("left_embedding_norm"),
         )
         right_details = candidate_mentions.select(
             F.col("id").alias("right_id"),
             F.struct(*[F.col(name).alias(name) for name in _MENTION_FIELDS]).alias("right_mention"),
             F.col("embedding").alias("right_embedding"),
+            _embedding_norm(F.col("embedding")).alias("right_embedding_norm"),
         )
         pairs = (
             pair_names.join(left_details, "left_id", "inner")
             .join(right_details, "right_id", "inner")
             .withColumn(
                 "embedding_score",
-                _cosine_score(F.col("left_embedding"), F.col("right_embedding")),
+                _cosine_score(
+                    F.col("left_embedding"),
+                    F.col("right_embedding"),
+                    F.col("left_embedding_norm"),
+                    F.col("right_embedding_norm"),
+                ),
             )
             .drop(
                 "left_normalized_name",
@@ -3001,6 +3008,8 @@ class SparkGraphFinalizer:
                 "ambiguous_initialism",
                 "left_embedding",
                 "right_embedding",
+                "left_embedding_norm",
+                "right_embedding_norm",
             )
             .where(
                 (
@@ -4041,17 +4050,30 @@ def _numeric_mismatch(left_name: Column, right_name: Column) -> Column:
     )
 
 
-def _cosine_score(left: Column, right: Column) -> Column:
-    """Return cosine similarity using native higher-order Spark expressions."""
+def _embedding_norm(embedding: Column) -> Column:
+    """Return one vector's Euclidean norm with a native higher-order expression.
+
+    Computed once per mention before the pair join, so a mention that appears in
+    many candidate pairs is not re-reduced for every pair.
+    """
+
+    from pyspark.sql import functions as F
+
+    squared = F.transform(embedding, lambda value: value * value)
+    return F.sqrt(F.aggregate(squared, F.lit(0.0), lambda total, value: total + value))
+
+
+def _cosine_score(left: Column, right: Column, left_norm: Column, right_norm: Column) -> Column:
+    """Return cosine similarity from two vectors and their precomputed ``_embedding_norm``.
+
+    The arithmetic is the same sequential sum as computing the norms per pair,
+    so scores are unchanged.
+    """
 
     from pyspark.sql import functions as F
 
     products = F.zip_with(left, right, lambda x, y: x * y)
     numerator = F.aggregate(products, F.lit(0.0), lambda total, value: total + value)
-    left_squared = F.transform(left, lambda value: value * value)
-    right_squared = F.transform(right, lambda value: value * value)
-    left_norm = F.sqrt(F.aggregate(left_squared, F.lit(0.0), lambda total, value: total + value))
-    right_norm = F.sqrt(F.aggregate(right_squared, F.lit(0.0), lambda total, value: total + value))
     valid = (
         left.isNotNull()
         & right.isNotNull()
