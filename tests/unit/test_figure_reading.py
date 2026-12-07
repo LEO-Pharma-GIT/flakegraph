@@ -131,6 +131,20 @@ def test_small_vector_repeated_and_duplicate_pictures_are_not_read() -> None:
     assert skipped == {"too_small": 2, "unreadable_format": 1, "repeated": 3, "duplicate": 1}
 
 
+def test_a_small_picture_that_may_be_a_charts_legend_is_read() -> None:
+    document = _document(
+        [
+            _asset("key", 1, "k", width_px=140, height_px=80, size_bytes=900, chart_legend=True),
+            _asset("icon", 1, "i", width_px=140, height_px=80, size_bytes=900),
+        ]
+    )
+
+    chosen, skipped = figure_candidates(document, _policy())
+
+    assert [asset.id for asset in chosen] == ["key"]
+    assert skipped == {"too_small": 1}
+
+
 def test_a_reading_is_appended_to_its_page_with_exact_block_offsets() -> None:
     document = _document([_asset("chart", 2, "a")])
     reader = _Reader()

@@ -40,7 +40,12 @@ from pypdf.errors import LimitReachedError
 
 from kg_processor.adapters.ocr.data_files import DATA_FILE_SUFFIXES, read_data_file
 from kg_processor.adapters.ocr.legacy_office import LEGACY_PRESENTATION_SUFFIX, converted_pptx
-from kg_processor.adapters.ocr.office_charts import EmptyChartError, read_chart
+from kg_processor.adapters.ocr.office_charts import (
+    EmptyChartError,
+    PlotArea,
+    read_chart,
+    read_plot_area,
+)
 from kg_processor.adapters.ocr.office_images import (
     content_type_for_member,
     image_facts,
@@ -63,7 +68,13 @@ from kg_processor.domain.documents import (
     ParsedPage,
 )
 from kg_processor.domain.ids import stable_id
-from kg_processor.domain.tables import ChartData, TableData, render_chart, render_table
+from kg_processor.domain.tables import (
+    ChartData,
+    TableData,
+    is_placeholder_series_name,
+    render_chart,
+    render_table,
+)
 from kg_processor.ports.ocr import NoTextReadError, OcrOptions, parse_page_range
 
 MAX_OFFICE_ENTRY_BYTES = 25 * 1024 * 1024
@@ -602,6 +613,8 @@ class _Segment:
     table: TableData | None = None
     chart: ChartData | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Where a chart draws its plot in its frame, when its layout says.
+    plot: PlotArea | None = None
 
 
 # Segments that sit on the page as blocks of their own, set off by blank lines.
@@ -762,6 +775,13 @@ class _DocumentParts:
             if asset.id == asset_id:
                 asset.metadata["heading"] = name
 
+    def mark_legend(self, asset_id: str) -> None:
+        """Note that a picture may be the legend of a chart that colours its points."""
+
+        for asset in self.assets:
+            if asset.id == asset_id:
+                asset.metadata["chart_legend"] = True
+
     def discard_assets(self) -> None:
         """Forget assets from a parse that is being redone another way."""
 
@@ -887,14 +907,16 @@ class _OfficePackage:
             None,
         )
 
-    def chart(self, member: str | None) -> ChartData | None:
-        """Read one chart part, counting it as read or unreadable."""
+    def chart(self, member: str | None) -> tuple[ChartData, PlotArea | None] | None:
+        """Read one chart part and where it plots, counting it as read or unreadable."""
 
         if member is None:
             self.parts.charts_unreadable += 1
             return None
         try:
-            chart = read_chart(self.read_xml_bytes(member))
+            payload = self.read_xml_bytes(member)
+            chart = read_chart(payload)
+            plot = read_plot_area(payload)
         except _OfficeBudgetError:
             raise
         except EmptyChartError:
@@ -905,7 +927,7 @@ class _OfficePackage:
             self.parts.charts_unreadable += 1
             return None
         self.parts.charts += 1
-        return chart
+        return chart, plot
 
     def picture(
         self,
@@ -1109,6 +1131,12 @@ _MAX_STACKED_ITEMS = 2_000
 # its own ("62%") rather than in a name ("V2x").
 _MAX_CHART_LABEL_CHARACTERS = 40
 _NUMBER_RE = re.compile(r"(?<![\w.,])\d")
+# Marks a slide sets beside a value to say it rose or fell significantly.
+_CHANGE_MARKS = frozenset("▲▼△▽↑↓")
+# A mark laid on a chart's bar: the letters of the groups the bar differs from
+# significantly ("BC"), in one case, or arrows and asterisks. A word ("Total")
+# mixes cases and is a label, not a mark.
+_POINT_MARK_RE = re.compile(r"[A-Z]{1,6}|[a-z]{1,6}|[▲▼△▽↑↓*†‡]{1,3}")
 # A full turn in DrawingML's 60,000ths of a degree.
 _FULL_TURN = 21_600_000
 # SmartArt data-model points that hold the diagram's own text.
@@ -1219,6 +1247,9 @@ def _pptx_slide_segments(
         segments.append(_Segment("lines", "(Hidden slide: in the file but not shown.)"))
     for item in _reading_order(items):
         segments.extend(item.segments)
+    for segment in segments:
+        if segment.kind == "table" and segment.table is not None:
+            _tidy_slide_table(segment.table)
     notes = _pptx_notes(package, member)
     if notes:
         package.parts.notes_pages += 1
@@ -1377,7 +1408,8 @@ def _shape_items(
                 items.append(item)
             if item.edges is not None:
                 items.extend(_cell_items(*item.edges))
-    return _labels_into_tables(items, context)
+    items, held = _labels_onto_charts(items, context)
+    return _labels_into_tables(items, context, held)
 
 
 def _cell_items(columns: list[float], rows: list[float]) -> list[_Item]:
@@ -1390,7 +1422,182 @@ def _cell_items(columns: list[float], rows: list[float]) -> list[_Item]:
     ]
 
 
-def _labels_into_tables(items: list[_Item], context: _SlideContext) -> list[_Item]:
+def _labels_onto_charts(items: list[_Item], context: _SlideContext) -> tuple[list[_Item], set[int]]:
+    """What a slide sets above and on a chart, read as part of the chart.
+
+    A slide often names a chart's one series with a logo or a short label set
+    above it, leaving the series Office's placeholder ("Series 1"), and marks
+    its bars with significance letters in text boxes laid over them. Read in
+    reading order, the name comes apart from the chart and the letters from
+    the bars they qualify; laid over a table, both would be read into its
+    cells. A label just above the chart's plot names a series that has no
+    name of its own, and a mark laid over the plot is written beside the value
+    of the category whose band it stands in. Returns the items still to read
+    and the ids of every item a chart took, which are not a table's; a picture
+    that names a series stays to be read.
+    """
+
+    charts = [item for item in items if item.box is not None and _plot_segment(item) is not None]
+    held: set[int] = set()
+    for chart in charts:
+        # A label standing on another chart is that chart's, however near.
+        others = {
+            id(item)
+            for item in items
+            if any(_stands_on(item, other) for other in charts if other is not chart)
+        }
+        skipped = held | others
+        _name_series(chart, items, skipped, context)
+        held.update(skipped - others)
+        _mark_points(chart, items, held)
+        _mark_legends(chart, items, context)
+    taken = {id(item) for item in items if id(item) in held and not _pictures_only(item)}
+    return [item for item in items if id(item) not in taken], held
+
+
+def _plot_segment(item: _Item) -> _Segment | None:
+    """The chart an item draws, when it is a chart and nothing else."""
+
+    if len(item.segments) == 1 and item.segments[0].kind == "chart":
+        return item.segments[0]
+    return None
+
+
+def _pictures_only(item: _Item) -> bool:
+    return bool(item.segments) and all(segment.kind == "figure" for segment in item.segments)
+
+
+def _stands_on(item: _Item, holder: _Item) -> bool:
+    """Whether an item's centre lies on another, smaller item's box."""
+
+    if item is holder or item.box is None or holder.box is None:
+        return False
+    left, top, right, bottom = item.box
+    x, y = (left + right) / 2, (top + bottom) / 2
+    box = holder.box
+    larger = (box[2] - box[0]) * (box[3] - box[1]) > (right - left) * (bottom - top)
+    return larger and box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+
+def _name_series(
+    chart: _Item, items: list[_Item], skipped: set[int], context: _SlideContext
+) -> None:
+    """Name a chart's one unnamed series from the labels set just above its plot.
+
+    A label heads the chart when its centre lies over the chart's width, no
+    higher above the chart than the label is tall and no lower than the top
+    of the plot, and it states no number (a value label stands on a bar).
+    Labels in ``skipped`` (taken by a chart, or standing on another) never do.
+    Several such labels, such as a logo and a letter, read left to right; a
+    picture among them is named as it is when it heads a table's column.
+    """
+
+    segment = _plot_segment(chart)
+    data = segment.chart if segment is not None else None
+    if segment is None or data is None or chart.box is None or len(data.series) != 1:
+        return
+    if not is_placeholder_series_name(data.series[0].name):
+        return
+    left, top, right, bottom = chart.box
+    plot_top = top + (bottom - top) * segment.plot.top if segment.plot is not None else top
+    heads: list[_Item] = []
+    for item in items:
+        if item is chart or item.box is None or id(item) in skipped or not _is_label(item):
+            continue
+        item_left, item_top, item_right, item_bottom = item.box
+        x, y = (item_left + item_right) / 2, (item_top + item_bottom) / 2
+        text = "" if _pictures_only(item) else item.segments[0].text
+        if (
+            left <= x <= right
+            and top - (item_bottom - item_top) <= y <= plot_top
+            and item_right - item_left <= right - left
+            and not _NUMBER_RE.search(text)
+        ):
+            heads.append(item)
+    names: list[str] = []
+    for item in sorted(heads, key=lambda entry: entry.left or 0.0):
+        if not _pictures_only(item):
+            names.append(item.segments[0].text)
+            continue
+        for picture in item.segments:
+            context.heading_pictures += 1
+            name = f"picture {context.heading_pictures}"
+            context.package.parts.name_picture(picture.metadata["asset_id"], name)
+            names.append(f"({name})")
+    if names:
+        data.series[0].name = " ".join(names)
+        skipped.update(id(item) for item in heads)
+
+
+def _mark_points(chart: _Item, items: list[_Item], held: set[int]) -> None:
+    """Write the marks laid over a chart of bars beside the values they stand by.
+
+    A mark is an arrow shape or a short run of letters, arrows or asterisks
+    (``_POINT_MARK_RE``). It belongs to the category whose band across the
+    plot holds its centre; this needs the plot's place in the frame, which
+    only a chart with a manual layout states, and one series.
+    """
+
+    segment = _plot_segment(chart)
+    data = segment.chart if segment is not None else None
+    plot = segment.plot if segment is not None else None
+    if data is None or plot is None or chart.box is None or len(data.series) != 1:
+        return
+    series = data.series[0]
+    count = len(series.values) or len(data.categories)
+    left, top, right, bottom = chart.box
+    if right <= left or bottom <= top:
+        return
+    marks = [""] * count
+    for item in items:
+        if item is chart or item.box is None or id(item) in held:
+            continue
+        mark = item.arrow or (
+            item.segments[0].text.strip()
+            if len(item.segments) == 1 and item.segments[0].kind == "lines"
+            else ""
+        )
+        if not mark or not _POINT_MARK_RE.fullmatch(mark):
+            continue
+        item_left, item_top, item_right, item_bottom = item.box
+        x = ((item_left + item_right) / 2 - left) / (right - left)
+        y = ((item_top + item_bottom) / 2 - top) / (bottom - top)
+        if not plot.top <= y <= plot.top + plot.height:
+            continue
+        at = plot.category_at(x, y, count) if plot.left <= x <= plot.left + plot.width else None
+        if at is None:
+            continue
+        marks[at] = f"{marks[at]} {mark}".strip()
+        held.add(id(item))
+    if any(marks):
+        series.point_marks = marks
+
+
+def _mark_legends(chart: _Item, items: list[_Item], context: _SlideContext) -> None:
+    """Mark the pictures on or beside a chart that colours its points by group.
+
+    Such a chart often keeps its legend as a small picture of coloured squares
+    and names, too small to be read as a figure of its own; without it the
+    points' colours name nothing.
+    """
+
+    segment = _plot_segment(chart)
+    data = segment.chart if segment is not None else None
+    if data is None or chart.box is None:
+        return
+    if not any(series.point_colours and not series.point_groups for series in data.series):
+        return
+    left, top, right, bottom = chart.box
+    for item in items:
+        if item.box is None or not _pictures_only(item):
+            continue
+        item_left, item_top, item_right, item_bottom = item.box
+        if item_left < right and left < item_right and item_top < bottom and top < item_bottom:
+            for picture in item.segments:
+                context.package.parts.mark_legend(picture.metadata["asset_id"])
+
+
+def _labels_into_tables(items: list[_Item], context: _SlideContext, held: set[int]) -> list[_Item]:
     """What is laid over a table's cells, read as part of those cells.
 
     A slide often labels a table's columns or rows with text boxes or pictures
@@ -1401,16 +1608,21 @@ def _labels_into_tables(items: list[_Item], context: _SlideContext) -> list[_Ite
     cell, alone or grouped with an icon, is that cell's text instead; a callout
     laid across several cells stays text. A picture that heads a column or row
     is named in its cell, and an arrow on or beside a value stands in the cell
-    it is on.
+    it is on. What a chart took (``held``) is the chart's, even where the
+    chart itself is laid over a table.
     """
 
     tables = [item for item in items if item.edges is not None and item.segments]
     if not tables:
         return items
+    free = [item for item in items if id(item) not in held]
     for table in tables:
-        _header_band(table, items)
+        _header_band(table, free)
     kept: list[_Item] = []
     for item in items:
+        if id(item) in held:
+            kept.append(item)
+            continue
         pictures = [segment for segment in item.segments if segment.kind == "figure"]
         words = [segment for segment in item.segments if segment.kind != "figure"]
         label = words[0].text if len(words) == 1 and words[0].kind == "lines" else "\n"
@@ -1421,6 +1633,8 @@ def _labels_into_tables(items: list[_Item], context: _SlideContext) -> list[_Ite
             kept.append(item)
     # After the labels: a flag beside a country's name leaves the name its cell.
     for item in kept:
+        if id(item) in held:
+            continue
         for part in (item, *item.parts):
             _mark_cell(tables, part, context)
     return kept
@@ -1469,37 +1683,78 @@ def _is_label(item: _Item) -> bool:
 
 
 def _mark_cell(tables: list[_Item], item: _Item, context: _SlideContext) -> None:
-    """Write an arrow, or the name of a picture that is a heading, into its cell."""
+    """Write an arrow, or the names of pictures that are a heading, into their cell.
 
-    picture = len(item.segments) == 1 and item.segments[0].kind == "figure"
+    A group of pictures in one cell, such as two flags over a column that
+    totals both countries, heads it together: every picture is named there,
+    joined by "+", rather than the first standing for the whole group. A
+    group spread over several cells leaves each of its pictures to be read
+    on its own.
+    """
+
+    pictures = [segment for segment in item.segments if segment.kind == "figure"]
+    picture = bool(pictures) and len(pictures) == len(item.segments)
     if item.box is None or not (item.arrow or picture):
         return
     left, top, right, bottom = item.box
     for table in tables:
         columns, rows = table.edges or ([], [])
         data = table.segments[0].table
-        column = _between(columns, (left + right) / 2)
-        row = _between(rows, (top + bottom) / 2)
+        if len(pictures) > 1:
+            column, row = _holding(columns, left, right), _holding(rows, top, bottom)
+        else:
+            column, row = _between(columns, (left + right) / 2), _between(rows, (top + bottom) / 2)
         if data is None or column is None or row is None or row >= len(data.rows):
             continue
         cells = data.rows[row]
         if column >= len(cells):
             continue
         if item.arrow:
-            # A change is marked on its value or in a narrow column beside it.
-            value = cells[column].strip() or (cells[column - 1] if column else "")
-            if row and _NUMBER_RE.search(value):
-                cells[column] = f"{cells[column]} {item.arrow}".strip()
+            # A change is marked on its value or in a narrow column beside it,
+            # and is the value's: in a column of its own it reads as the next one's.
+            at = column if cells[column].strip() or not column else column - 1
+            if row and _NUMBER_RE.search(cells[at]):
+                cells[at] = f"{cells[at]} {item.arrow}".strip()
             return
         heads = (row == 0 and any(_cell(data, at, column) for at in range(1, len(data.rows)))) or (
             column == 0 and any(cell.strip() for cell in cells[1:])
         )
         if heads and not cells[column].strip():
-            context.heading_pictures += 1
-            name = f"picture {context.heading_pictures}"
-            cells[column] = f"({name})"
-            context.package.parts.name_picture(item.segments[0].metadata["asset_id"], name)
+            names = []
+            for segment in pictures:
+                context.heading_pictures += 1
+                names.append(f"picture {context.heading_pictures}")
+                context.package.parts.name_picture(segment.metadata["asset_id"], names[-1])
+            cells[column] = " + ".join(f"({name})" for name in names)
             return
+
+
+def _tidy_slide_table(data: TableData) -> None:
+    """Put a change typed beside its value into the value's cell; drop empty columns.
+
+    Slides space a table's values with narrow empty columns and often type a
+    significance arrow into the one beside a value. Left there, the arrow
+    reads as the next column's, and the empty columns read as columns of
+    their own between the headings and the values.
+    """
+
+    for cells in data.rows[data.header_rows :]:
+        for column in range(1, len(cells)):
+            mark = cells[column].strip()
+            if mark and all(character in _CHANGE_MARKS for character in mark.replace(" ", "")):
+                value = cells[column - 1].strip()
+                if _NUMBER_RE.search(value):
+                    cells[column - 1], cells[column] = f"{value} {mark}", ""
+    width = data.width
+    kept = [
+        column
+        for column in range(width)
+        if any(column < len(cells) and cells[column].strip() for cells in data.rows)
+    ]
+    if kept and len(kept) < width:
+        data.rows = [
+            [cells[column] if column < len(cells) else "" for column in kept] for cells in data.rows
+        ]
 
 
 def _cell(data: TableData, row: int, column: int) -> str:
@@ -1688,8 +1943,8 @@ def _graphic_data_segments(
             return [_Segment("table", table=table)]
         if name == "chart" and uri.endswith("/chart"):
             relationship_id = _office_document_relationship_id(child)
-            chart = package.chart(package.target(member, relationship_id, "chart"))
-            return [_Segment("chart", chart=chart)] if chart is not None else []
+            read = package.chart(package.target(member, relationship_id, "chart"))
+            return [_Segment("chart", chart=read[0], plot=read[1])] if read is not None else []
         if name == "relIds" and uri.endswith("/diagram"):
             lines = _smartart_lines(package, member, child)
             return [_Segment("lines", "\n".join(lines))] if lines else []

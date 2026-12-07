@@ -79,9 +79,20 @@ class ChartSeries(BaseModel):
     # Scatter and bubble series plot against numbers of their own.
     x_values: list[float | None] | None = None
     number_format: str | None = None
+    # How the x values are shown: a share of respondents plotted along x is
+    # stored as a fraction and shown in percent like any other value.
+    x_number_format: str | None = None
     # What each point is, where the chart labels its points from cells: a
     # scatter of attributes names each one only there.
     point_labels: list[str] = Field(default_factory=list)
+    # What a slide writes on each point beside the chart's own value, such as
+    # the letters of the groups it differs from significantly.
+    point_marks: list[str] = Field(default_factory=list)
+    # The colour of each point, where a scatter or bubble chart colours its
+    # points apart within the series, and the group the chart's legend names
+    # for that colour: the colour may be all that says which group a point is of.
+    point_colours: list[str] = Field(default_factory=list)
+    point_groups: list[str] = Field(default_factory=list)
 
 
 class ChartData(BaseModel):
@@ -118,7 +129,10 @@ class ChartData(BaseModel):
                 [
                     category,
                     *(
-                        format_value(series.values[index], series.number_format)
+                        _marked(
+                            format_value(series.values[index], series.number_format),
+                            series.point_marks[index] if index < len(series.point_marks) else "",
+                        )
                         if index < len(series.values)
                         else ""
                         for series in self.series
@@ -132,20 +146,26 @@ class ChartData(BaseModel):
 
         x_label = self.category_axis_title or "X"
         y_label = self.value_axis_title or "Y"
-        labelled = any(series.point_labels for series in self.series)
-        rows = [["Series", *(["Point"] if labelled else []), x_label, y_label]]
+        extras = [
+            (heading, attribute)
+            for heading, attribute in (
+                ("Point", "point_labels"),
+                ("Legend", "point_groups"),
+                ("Colour", "point_colours"),
+            )
+            if any(getattr(series, attribute) for series in self.series)
+        ]
+        rows = [["Series", *(heading for heading, _ in extras), x_label, y_label]]
         for index, series in enumerate(self.series):
             name = series.name or f"Series {index + 1}"
             xs = series.x_values or []
-            labels = series.point_labels
             for point, value in enumerate(series.values):
                 x_value = xs[point] if point < len(xs) else None
-                label = [labels[point] if point < len(labels) else ""] if labelled else []
                 rows.append(
                     [
                         name,
-                        *label,
-                        format_value(x_value, None),
+                        *(_at(getattr(series, attribute), point) for _, attribute in extras),
+                        format_value(x_value, series.x_number_format),
                         format_value(value, series.number_format),
                     ]
                 )
@@ -178,6 +198,14 @@ def format_value(value: float | None, number_format: str | None) -> str:
         grouping = "," if "," in fmt else ""
         text = f"{shown:{grouping}.{decimals}f}"
     return f"{text}%" if percent else text
+
+
+def _at(texts: list[str], index: int) -> str:
+    return texts[index] if index < len(texts) else ""
+
+
+def _marked(value: str, mark: str) -> str:
+    return f"{value} {mark}" if value and mark else value
 
 
 def _plain_number(value: float) -> str:
@@ -229,6 +257,8 @@ def render_chart(chart: ChartData) -> str:
         details.append("values estimated from an image")
     if _series_unnamed(chart):
         details.append("series unnamed; labels near the chart may list them in another order")
+    if any(series.point_colours and not series.point_groups for series in chart.series):
+        details.append("points coloured by group; a legend near the chart may name the colours")
     if details:
         head += f" ({'; '.join(details)})"
     table = chart.as_table().model_copy(update={"caption": None})
@@ -248,8 +278,14 @@ def _series_unnamed(chart: ChartData) -> bool:
     bottom, the boxes beside a stacked column name its series last first.
     """
 
-    names = [series.name.strip() for series in chart.series]
-    return len(names) > 1 and all(not name or _PLACEHOLDER_SERIES_RE.match(name) for name in names)
+    names = [series.name for series in chart.series]
+    return len(names) > 1 and all(is_placeholder_series_name(name) for name in names)
+
+
+def is_placeholder_series_name(name: str) -> bool:
+    """Whether a series carries no name of its own: none, or one Office made up."""
+
+    return not name.strip() or bool(_PLACEHOLDER_SERIES_RE.match(name.strip()))
 
 
 def _markdown_row(cells: list[str]) -> str:

@@ -726,7 +726,15 @@ cells) or its plotted data (`metadata.chart`: type, title, axis titles,
 categories, series), and writes the same content into the page text in one
 rendering for every format: a table as a markdown table under its caption, a
 chart as a line naming it and its data as a table of categories against
-series. Chunking, extraction, evidence and search read that text as they read
+series. A slide's labels laid over its structures are read into them: text
+over a table's empty cell fills it, an arrow beside a value joins the value's
+cell, and the narrow empty columns that space a slide table's values are
+dropped. Over a chart of bars whose plot the chart places by hand, a short run
+of letters, arrows or asterisks laid on a bar (significance letters) is written
+beside that category's value, and a short label just above the plot names a
+series that has no name of its own. A scatter or bubble chart shows its x values
+in their own number format, and when it colours points of one series apart, each
+point's colour, and the group a same-coloured legend series names. Chunking, extraction, evidence and search read that text as they read
 any other; the blocks are stored with the graph (`blocks`), so a table's rows
 stay queryable as data. A chunk boundary never falls inside a row, and a chunk
 that starts below a table's header carries the table's caption and column
@@ -749,7 +757,12 @@ and legible text, and any chart or table in it as chart and table blocks
 marked `source: vision`. A chart read from a picture says that its values were
 estimated from an image. A picture that heads a column or row of a slide's
 table - a flag, a logo - is read whatever its size, and what it stands for is
-written into its cell. A decoration adds nothing. The document's OCR
+written into its cell; a group of pictures in one cell, such as two flags over
+a column that totals both countries, is named there whole, joined by "+". So is
+a logo set just above a chart of bars whose one series has no name of its own
+(Office's "Series 1"): it names the series. A picture on or beside a scatter or
+bubble chart that colours its points apart is read whatever its size too,
+since it may be the legend that names the colours. A decoration adds nothing. The document's OCR
 metadata records how many pictures were read, cached, failed, and skipped and
 why. A picture that cannot be read never fails its document. When the fallback parser takes a document's text from its secondary parser, the primary's pictures are kept for reading, as long as both paged the document alike.
 

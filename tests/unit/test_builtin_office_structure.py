@@ -395,11 +395,69 @@ def test_pictures_and_arrows_laid_over_a_slide_table_are_read_in_its_cells(tmp_p
     document = parse(path)
     block = next(block for block in document.pages[0].blocks if block.kind == "table")
     assert TableData.model_validate(block.metadata["table"]).rows == [
-        ["", "(picture 1)", "", "South"],
-        ["Yield", "10%", "▲", "12% ▲"],
-        ["Rain", "low", "", "7%"],
+        ["", "(picture 1)", "South"],
+        ["Yield", "10% ▲", "12% ▲"],
+        ["Rain", "low", "7%"],
     ]
     assert [asset.metadata.get("heading") for asset in document.assets] == ["picture 1", None]
+    assert_exact_offsets(document.pages[0])
+
+
+def test_a_group_of_pictures_heads_its_column_together(tmp_path: Path) -> None:
+    def cell(text: str) -> str:
+        return f"<a:tc><a:txBody>{para(text) if text else '<a:p/>'}</a:txBody></a:tc>"
+
+    def row(*texts: str) -> str:
+        return '<a:tr h="200000">' + "".join(cell(text) for text in texts) + "</a:tr>"
+
+    widths = (400000, 400000, 100000, 400000, 100000, 400000)
+    columns = "".join(f'<a:gridCol w="{width}"/>' for width in widths)
+    frame = (
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id='4' name='t'/><p:cNvGraphicFramePr/>"
+        "<p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x='0' y='0'/>"
+        "<a:ext cx='1800000' cy='600000'/></p:xfrm><a:graphic>"
+        f"<a:graphicData uri='{A}/table'><a:tbl><a:tblGrid>{columns}</a:tblGrid>"
+        + row("", "", "", "", "", "")
+        + row("Trust", "46%", "", "49%", "▼", "43%")
+        + row("Reach", "47%", "", "36%", "", "67%")
+        + "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    )
+    # Two flags grouped over the first value column, which totals both regions,
+    # then one flag over each region's own column.
+    flags = picture("rId1", 0, 0) + picture("rId2", 2000, 0)
+    group = (
+        "<p:grpSp><p:nvGrpSpPr><p:cNvPr id='9' name='g'/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"
+        "<p:grpSpPr><a:xfrm><a:off x='450000' y='20000'/><a:ext cx='300000' cy='100000'/>"
+        "<a:chOff x='0' y='0'/><a:chExt cx='3000' cy='1000'/></a:xfrm></p:grpSpPr>"
+        + flags
+        + "</p:grpSp>"
+    )
+    alone = picture("rId1", 1000000, 50000) + picture("rId2", 1500000, 50000)
+    path = tmp_path / "group.pptx"
+    write_pptx(
+        path,
+        [
+            (
+                frame + group + alone,
+                [("rId1", "image", "../media/north.png"), ("rId2", "image", "../media/south.png")],
+            )
+        ],
+        {"ppt/media/north.png": png_bytes(), "ppt/media/south.png": png_bytes(4, 3)},
+    )
+
+    document = parse(path)
+    block = next(block for block in document.pages[0].blocks if block.kind == "table")
+    assert TableData.model_validate(block.metadata["table"]).rows == [
+        ["", "(picture 1) + (picture 2)", "(picture 3)", "(picture 4)"],
+        ["Trust", "46%", "49% ▼", "43%"],
+        ["Reach", "47%", "36%", "67%"],
+    ]
+    assert [asset.metadata.get("heading") for asset in document.assets] == [
+        "picture 1",
+        "picture 2",
+        "picture 3",
+        "picture 4",
+    ]
     assert_exact_offsets(document.pages[0])
 
 
@@ -831,3 +889,207 @@ def test_alternate_content_falls_back_and_smartart_text_is_read(tmp_path: Path) 
     assert document.pages[0].markdown == "Plan\nBuild\nFigure: Hand-drawn arrow"
     assert len(document.assets) == 1
     assert_exact_offsets(document.pages[0])
+
+
+def boxed(shape: str, cx: int, cy: int) -> str:
+    """A shape from the helpers above, resized to ``cx`` by ``cy`` EMU."""
+
+    return shape.replace("cx='1000' cy='1000'", f"cx='{cx}' cy='{cy}'").replace(
+        'cx="1000" cy="1000"', f'cx="{cx}" cy="{cy}"'
+    )
+
+
+def chart_frame(relationship: str, x: int, y: int, cx: int, cy: int) -> str:
+    return (
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id='5' name='c'/><p:cNvGraphicFramePr/>"
+        f"<p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x='{x}' y='{y}'/>"
+        f"<a:ext cx='{cx}' cy='{cy}'/></p:xfrm><a:graphic>"
+        f"<a:graphicData uri='{C}'><c:chart r:id='{relationship}'/></a:graphicData></a:graphic>"
+        "</p:graphicFrame>"
+    )
+
+
+def bar_chart(*values: float) -> str:
+    """One horizontal bar per category, first at the top, its plot placed by hand."""
+
+    categories = "".join(
+        f'<c:pt idx="{index}"><c:v>{name}</c:v></c:pt>'
+        for index, name in enumerate(["Speed", "Cost", "Range"])
+    )
+    points = "".join(
+        f'<c:pt idx="{index}"><c:v>{value}</c:v></c:pt>' for index, value in enumerate(values)
+    )
+    return (
+        f'<c:chartSpace xmlns:c="{C}" xmlns:a="{A}"><c:chart><c:autoTitleDeleted val="1"/>'
+        '<c:plotArea><c:layout><c:manualLayout><c:layoutTarget val="inner"/><c:xMode val="edge"/>'
+        '<c:yMode val="edge"/><c:x val="0.1"/><c:y val="0.1"/><c:w val="0.8"/><c:h val="0.8"/>'
+        '</c:manualLayout></c:layout><c:barChart><c:barDir val="bar"/>'
+        "<c:ser><c:tx><c:strRef><c:strCache><c:ptCount val='1'/><c:pt idx='0'><c:v>Series 1</c:v>"
+        "</c:pt></c:strCache></c:strRef></c:tx>"
+        '<c:cat><c:strRef><c:strCache><c:ptCount val="3"/>'
+        f"{categories}</c:strCache></c:strRef></c:cat>"
+        '<c:val><c:numRef><c:numCache><c:formatCode>0%</c:formatCode><c:ptCount val="3"/>'
+        f"{points}</c:numCache></c:numRef></c:val></c:ser></c:barChart>"
+        '<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="maxMin"/></c:scaling></c:catAx>'
+        "</c:plotArea></c:chart></c:chartSpace>"
+    )
+
+
+def test_labels_above_and_on_a_chart_of_bars_name_its_series_and_mark_its_values(
+    tmp_path: Path,
+) -> None:
+    def row(text: str) -> str:
+        empty = "<a:tc><a:txBody><a:p/></a:txBody></a:tc>"
+        cells = f"<a:tc><a:txBody>{para(text)}</a:txBody></a:tc>{empty}"
+        return f'<a:tr h="800000">{cells}</a:tr>'
+
+    # The category names sit in a table; a chart per product stands on its
+    # wide second column, each with its plot's bands level with the rows.
+    table = (
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id='4' name='t'/><p:cNvGraphicFramePr/>"
+        "<p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x='0' y='1300000'/>"
+        "<a:ext cx='3000000' cy='2400000'/></p:xfrm><a:graphic>"
+        f"<a:graphicData uri='{A}/table'><a:tbl><a:tblGrid><a:gridCol w='1000000'/>"
+        "<a:gridCol w='2000000'/></a:tblGrid>"
+        + row("Speed")
+        + row("Cost")
+        + row("Range")
+        + "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    )
+    charts = chart_frame("rId1", 1000000, 1000000, 1000000, 3000000) + chart_frame(
+        "rId2", 2000000, 1000000, 1000000, 3000000
+    )
+    labels = (
+        # A logo and a letter over the first chart; a name over the second.
+        boxed(picture("rId3", 1100000, 1050000), 300000, 150000)
+        + boxed(sp(para("(A)"), x=1500000, y=1050000), 200000, 150000)
+        + boxed(sp(para("Region North"), x=2200000, y=900000), 600000, 150000)
+        # Significance letters on the second bar of the first chart, an arrow
+        # on the third bar of the second.
+        + boxed(sp(para("BC"), x=1400000, y=2400000), 200000, 200000)
+        + arrow("downArrow", 2500000, 3300000)
+    )
+    path = tmp_path / "bars.pptx"
+    write_pptx(
+        path,
+        [
+            (
+                table + charts + labels,
+                [
+                    ("rId1", "chart", "../charts/chart1.xml"),
+                    ("rId2", "chart", "../charts/chart2.xml"),
+                    ("rId3", "image", "../media/logo.png"),
+                ],
+            )
+        ],
+        {
+            "ppt/charts/chart1.xml": bar_chart(0.4, 0.3, 0.2),
+            "ppt/charts/chart2.xml": bar_chart(0.5, 0.25, 0.1),
+            "ppt/media/logo.png": png_bytes(),
+        },
+    )
+
+    document = parse(path)
+    page = document.pages[0]
+    blocks = page.blocks
+    table_block = next(block for block in blocks if block.kind == "table")
+    assert TableData.model_validate(table_block.metadata["table"]).rows == [
+        ["Speed"],
+        ["Cost"],
+        ["Range"],
+    ]
+    first, second = (
+        ChartData.model_validate(block.metadata["chart"])
+        for block in blocks
+        if block.kind == "chart"
+    )
+    assert first.series[0].name == "(picture 1) (A)"
+    assert first.series[0].point_marks == ["", "BC", ""]
+    assert second.series[0].name == "Region North"
+    assert second.series[0].point_marks == ["", "", "▼"]
+    assert "| Cost | 30% BC |" in render_chart(first)
+    assert "| Range | 10% ▼ |" in render_chart(second)
+    assert [asset.metadata.get("heading") for asset in document.assets] == ["picture 1"]
+    assert "BC\n" not in page.markdown and "Region North\n" not in page.markdown
+    assert_exact_offsets(page)
+
+
+def test_a_picture_beside_a_chart_that_colours_its_points_may_be_its_legend(
+    tmp_path: Path,
+) -> None:
+    fills = "".join(
+        f'<c:dPt><c:idx val="{index}"/><c:spPr><a:solidFill><a:srgbClr val="{colour}"/>'
+        "</a:solidFill></c:spPr></c:dPt>"
+        for index, colour in enumerate(["1F4E79", "70AD47"])
+    )
+    values = '<c:numRef><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>1</c:v></c:pt>'
+    values += '<c:pt idx="1"><c:v>2</c:v></c:pt></c:numCache></c:numRef>'
+    bubble = (
+        f'<c:chartSpace xmlns:c="{C}" xmlns:a="{A}"><c:chart><c:plotArea><c:bubbleChart>'
+        f"<c:ser><c:tx><c:v>Recall</c:v></c:tx>{fills}<c:xVal>{values}</c:xVal>"
+        f"<c:yVal>{values}</c:yVal></c:ser></c:bubbleChart></c:plotArea></c:chart></c:chartSpace>"
+    )
+    slide = (
+        chart_frame("rId1", 0, 0, 2000000, 2000000)
+        # Overlapping the chart's edge, and well away from it.
+        + boxed(picture("rId2", 1900000, 500000), 400000, 200000)
+        + boxed(picture("rId3", 0, 3000000), 400000, 200000)
+    )
+    path = tmp_path / "bubble.pptx"
+    write_pptx(
+        path,
+        [
+            (
+                slide,
+                [
+                    ("rId1", "chart", "../charts/chart1.xml"),
+                    ("rId2", "image", "../media/key.png"),
+                    ("rId3", "image", "../media/photo.png"),
+                ],
+            )
+        ],
+        {
+            "ppt/charts/chart1.xml": bubble,
+            "ppt/media/key.png": png_bytes(),
+            "ppt/media/photo.png": png_bytes(4, 3),
+        },
+    )
+
+    document = parse(path)
+
+    assert [asset.metadata.get("chart_legend") for asset in document.assets] == [True, None]
+
+
+def test_a_label_on_one_chart_does_not_name_the_chart_below_it(tmp_path: Path) -> None:
+    slide = (
+        chart_frame("rId1", 0, 0, 1000000, 1000000)
+        + chart_frame("rId2", 0, 1100000, 1000000, 1000000)
+        # Near the foot of the upper chart, so just above the lower one.
+        + boxed(sp(para("Gamma"), x=300000, y=900000), 400000, 150000)
+    )
+    path = tmp_path / "stacked.pptx"
+    write_pptx(
+        path,
+        [
+            (
+                slide,
+                [
+                    ("rId1", "chart", "../charts/chart1.xml"),
+                    ("rId2", "chart", "../charts/chart2.xml"),
+                ],
+            )
+        ],
+        {
+            "ppt/charts/chart1.xml": bar_chart(0.4, 0.3, 0.2),
+            "ppt/charts/chart2.xml": bar_chart(0.5, 0.25, 0.1),
+        },
+    )
+
+    page = parse(path).pages[0]
+    names = [
+        ChartData.model_validate(block.metadata["chart"]).series[0].name
+        for block in page.blocks
+        if block.kind == "chart"
+    ]
+    assert names == ["Series 1", "Series 1"]
+    assert "Gamma" in page.markdown
