@@ -25,14 +25,19 @@ export interface GraphFootprint {
   outputs: string[];
 }
 
+/** Every runtime's run records, withdrawn ones included: what a graph's cleanup looks through. */
+export async function allRunRecords(stateRoot: string): Promise<CatalogRecord[]> {
+  return (await listRunRecords(stateRoot, Number.MAX_SAFE_INTEGER, { includeWithdrawn: true })).map(({ record }) => record);
+}
+
+/** `catalog` is `allRunRecords` when the caller has already read it. */
 export async function graphFootprint(
   stateRoot: string,
   graphId: string,
   knownRunIds: readonly string[] = [],
+  catalog?: readonly CatalogRecord[],
 ): Promise<GraphFootprint> {
-  const records = (await listRunRecords(stateRoot, Number.MAX_SAFE_INTEGER, { includeWithdrawn: true }))
-    .map(({ record }) => record)
-    .filter((record) => record.graphId === graphId);
+  const records = (catalog ?? (await allRunRecords(stateRoot))).filter((record) => record.graphId === graphId);
   const runIds = [...new Set([...knownRunIds, ...records.map((record) => record.runId)])];
   const uploads = new Set<string>();
   for (const record of records) {
@@ -58,32 +63,33 @@ export async function graphFootprint(
  * Returns the upload folders removed, for the access store to forget.
  */
 export async function removeGraphRecords(stateRoot: string, footprint: GraphFootprint): Promise<string[]> {
+  // Read afresh: another graph may have started reading one of these folders since the footprint was taken.
   const removed = await exclusiveUploads(stateRoot, footprint);
-  for (const runId of footprint.runIds) {
-    await rm(runDirectory(stateRoot, runId), { recursive: true, force: true });
-  }
-  for (const output of footprint.outputs) {
-    if (isWithin(stateRoot, output) && path.resolve(output) !== path.resolve(stateRoot)) {
-      await rm(output, { recursive: true, force: true });
-    }
-  }
+  await Promise.all([
+    ...footprint.runIds.map((runId) => rm(runDirectory(stateRoot, runId), { recursive: true, force: true })),
+    ...footprint.outputs
+      .filter((output) => isWithin(stateRoot, output) && path.resolve(output) !== path.resolve(stateRoot))
+      .map((output) => rm(output, { recursive: true, force: true })),
+  ]);
   await unwithdrawRuns(stateRoot, footprint.runIds);
   await changeGraphNames(stateRoot, (names) => { delete names[footprint.graphId]; });
   await removeUploadedGold(stateRoot, footprint.graphId);
   await forgetGraphItems(footprint.graphId, footprint.runIds, stateRoot);
 
-  for (const jobId of removed) {
-    await rm(path.join(stateRoot, "uploads", jobId), { recursive: true, force: true });
-  }
+  await Promise.all(removed.map((jobId) => rm(path.join(stateRoot, "uploads", jobId), { recursive: true, force: true })));
   return removed;
 }
 
 /** The upload folders only this graph was built from: no other graph's run read them. */
-export async function exclusiveUploads(stateRoot: string, footprint: GraphFootprint): Promise<string[]> {
+export async function exclusiveUploads(
+  stateRoot: string,
+  footprint: GraphFootprint,
+  catalog?: readonly CatalogRecord[],
+): Promise<string[]> {
   const usedElsewhere = new Set(
-    (await listRunRecords(stateRoot, Number.MAX_SAFE_INTEGER, { includeWithdrawn: true }))
-      .filter(({ record }) => record.graphId !== footprint.graphId)
-      .map(({ record }) => uploadFolderOf(stateRoot, record))
+    (catalog ?? (await allRunRecords(stateRoot)))
+      .filter((record) => record.graphId !== footprint.graphId)
+      .map((record) => uploadFolderOf(stateRoot, record))
       .filter((folder): folder is string => Boolean(folder)),
   );
   return footprint.uploads.filter((jobId) => !usedElsewhere.has(jobId));
