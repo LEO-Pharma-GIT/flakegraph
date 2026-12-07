@@ -219,6 +219,8 @@ export function GraphExplorer({
     () => capGraph(canvasSource.nodes, canvasSource.edges, canvasLimit),
     [canvasLimit, canvasSource.edges, canvasSource.nodes],
   );
+  // A redrawn graph moves what was under the pointer; the old tooltip goes.
+  useEffect(() => hoverStore.set(null), [canvas, hoverStore]);
   const pathHighlight = useMemo(() => {
     if (pathEndpoints.length !== 2) {
       return null;

@@ -102,6 +102,14 @@ describe("the graph explorer", () => {
     expect(canvas.renders).toBe(before);
   });
 
+  it("drops the tooltip when the graph is redrawn under it", () => {
+    act(() => canvas.props!.onHover!({ kind: "node", id: "a", x: 10, y: 20 }));
+    expect(container.querySelector('[role="tooltip"]')).not.toBeNull();
+    typeSearch("Birch");
+    act(() => vi.advanceTimersByTime(250));
+    expect(container.querySelector('[role="tooltip"]')).toBeNull();
+  });
+
   it("selects through the canvas and names the selection from the dataset", () => {
     act(() => canvas.props!.onSelect("e1"));
     expect(container.querySelector('[data-testid="explore-selection"]')?.textContent).toContain("HOSTS");
