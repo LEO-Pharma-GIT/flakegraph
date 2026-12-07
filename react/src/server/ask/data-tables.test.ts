@@ -169,7 +169,7 @@ describe("data tables", () => {
     const result = await queryDataTable(survey(), { table: "t1", measure: "distribution", columns: ["region"] });
 
     expect(result.rows.map((row) => row.value)).toEqual(["North (1)", "South (2)", "East (3)"]);
-    expect(renderDataResult(result)).toContain("region | North (1): 42.86% (3 of n = 7)");
+    expect(renderDataResult(result)).toContain("region | North (1): 42.86% (3 of n = 7; 37.5% of all 8)");
   });
 
   it("says what is wrong with a query it cannot run", async () => {
@@ -259,7 +259,113 @@ describe("share bases", () => {
   });
 });
 
+describe("malformed calls", () => {
+  it("counts rows when a call gives no measure, and says so", async () => {
+    const result = await queryDataTable(survey(), { table: "t1", groupBy: ["region"] });
+
+    expect(result.rows.map((row) => [row.group.region, row.result])).toEqual([
+      ["North (1)", 3],
+      ["South (2)", 3],
+      ["East (3)", 1],
+    ]);
+    expect(result.notes.join(" ")).toContain("No measure was given, so rows are counted");
+  });
+
+  it("answers a call it refuses with a valid call on the table", async () => {
+    const sentence = "Share of respondents in the north who recommend Product Alpha, by region";
+    const unknown = queryDataTable(survey(), { table: sentence, measure: "share" });
+    await expect(unknown).rejects.toThrow(/table takes a table's id or name, not a description/);
+    await expect(queryDataTable(survey(), { table: sentence, measure: "share" })).rejects.toThrow(
+      'Tables here: t1 ("Answers"). A valid call: {"table":"t1","measure":"distribution","columns":["Q5_alpha"],"groupBy":["region"]}',
+    );
+
+    // A call on a known table that is wrong in form shows the same call, and the measures the table names.
+    await expect(queryDataTable(survey(), { table: "t1", measure: "mean", columns: ["missing"] })).rejects.toThrow(/no column "missing"\. A valid call: \{"table":"t1"/);
+    await expect(queryDataTable(survey(), { table: "t1", measure: "share", columns: ["region"] })).rejects.toThrow(/needs the values that count .* A valid call/);
+    await expect(queryDataTable(survey(), { table: "t1", use: "anything" })).rejects.toThrow(/give measure instead of use\. A valid call/);
+  });
+});
+
+describe("bases of a routed question", () => {
+  // Rows 2 and 5 were routed past the question: they have no answer.
+  const ROUTED = [1, 2, null, 2, 1, null, 2, 2];
+  const GROUP = [7, 7, 7, 7, 9, 9, 9, 9];
+  const routed = () =>
+    tables(8, [
+      { id: "g", name: "wave", role: "dimension", values: GROUP },
+      { id: "q", name: "Q3", role: "dimension", values: ROUTED, labels: { "1": "Yes", "2": "No" } },
+    ]);
+
+  it("gives a share over the rows that answered and over every row in its group, and says why they differ", async () => {
+    const share = await queryDataTable(routed(), { table: "t1", measure: "share", columns: ["Q3"], values: ["Yes"], groupBy: ["wave"] });
+
+    expect(share.rows.map((row) => [row.group.wave, row.count, row.n, row.ofAll])).toEqual([
+      ["7", 1, 3, { result: 0.25, n: 4 }],
+      ["9", 1, 3, { result: 0.25, n: 4 }],
+    ]);
+    const text = renderDataResult(share);
+    expect(text).toContain("- wave = 7 | Q3 | Yes (1): 33.33% (1 of n = 3; 25% of all 4)");
+    expect(text).toContain("Q3: 2 rows have no value (not asked - routed past the question - or skipped)");
+    expect(text).toContain("each share is over the rows that answered, then over all rows in its group. Report both.");
+
+    const distribution = renderDataResult(await queryDataTable(routed(), { table: "t1", measure: "distribution", columns: ["Q3"] }));
+    expect(distribution).toContain("Q3 | No (2): 66.67% (4 of n = 6; 50% of all 8)");
+  });
+
+  it("gives one base when every row answered, or the share is of every row", async () => {
+    const answered = await queryDataTable(routed(), { table: "t1", measure: "share", columns: ["wave"], values: [7] });
+    expect(answered.rows[0]!.ofAll).toBeUndefined();
+
+    const everyRow = await queryDataTable(routed(), { table: "t1", measure: "share", columns: ["Q3"], values: ["Yes"], base: "all" });
+    expect(everyRow.rows[0]).toMatchObject({ count: 2, n: 8 });
+    expect(everyRow.rows[0]!.ofAll).toBeUndefined();
+  });
+
+  it("weighs the share of every row as it weighs the share", async () => {
+    const data = tables(4, [
+      { id: "q", name: "Q3", role: "dimension", values: [1, 2, null, 1], labels: { "1": "Yes", "2": "No" } },
+      { id: "w", name: "weight", role: "weight", values: [1, 1, 2, 2] },
+    ]);
+
+    const share = await queryDataTable(data, { table: "t1", measure: "share", columns: ["Q3"], values: ["Yes"] });
+
+    expect(share.rows[0]).toMatchObject({ result: 0.75, ofAll: { result: 0.5, n: 4, weightedN: 6 } });
+    expect(renderDataResult(share)).toContain("75% (weighted 3 of 4; 2 of n = 3 rows; 50% of all weighted 6, 4 rows)");
+  });
+});
+
 describe("column search", () => {
+  it("keeps each table's codes under its own heading, and marks codes without labels", () => {
+    const column = (id: string, table: string, labels: Record<string, string>) => ({
+      id,
+      table_id: table,
+      position: 0,
+      name: "country",
+      type: "number",
+      role: "dimension",
+      value_labels_json: JSON.stringify(labels),
+      profile_json: profileOf([1, 2, 2, 3]),
+    });
+    const data = dataTablesFromRows(
+      [
+        { id: "a", file_id: "fa", document_id: "fa", name: "Study 7", row_count: 4, codebook: "Codes" },
+        { id: "b", file_id: "fb", document_id: "fb", name: "Study 8", row_count: 4 },
+      ],
+      [column("ca", "a", { "1": "Region North", "2": "Region South", "3": "Region East" }), column("cb", "b", {})],
+      memorySource({}),
+    )!;
+
+    const { text } = findDataColumns(data, { query: "country" });
+
+    expect(text.split("\n")[0]).toBe(
+      "Columns of 2 tables, each under its own heading. A code's label holds only in its own table: never read one table's codes with another's labels.",
+    );
+    expect(text).toContain("no codebook: codes are unlabelled, and other tables' labels do not apply");
+    expect(text).toContain("values: 1, 2, 3 (no labels)");
+    // One table's columns need no such warning.
+    expect(findDataColumns(data, { query: "country", tableId: "b" }).text).not.toContain("Columns of");
+  });
+
   it("finds a column by a word inside its name", () => {
     const data = tables(1, [{ id: "c", name: "MRK_QCountry", role: "dimension", values: [1] }]);
 
@@ -541,7 +647,6 @@ describe("semantic model", () => {
     ]);
 
     await expect(queryDataTable(modelled(), { table: "t1", use: "nothing" })).rejects.toThrow(/names no measure "nothing". It names "North visits", "Alpha share"/);
-    await expect(queryDataTable(modelled(), { table: "t1" })).rejects.toThrow(/Give a measure/);
     await expect(queryDataTable(modelled(), { table: "t1", use: "North visits", measure: "mean", columns: ["mins"] })).rejects.toThrow(/is a count/);
     // A flag's share moved to a coded column has no values to count.
     await expect(queryDataTable(modelled(), { table: "t1", use: "Alpha share", columns: ["region"] })).rejects.toThrow(/needs the values/);
