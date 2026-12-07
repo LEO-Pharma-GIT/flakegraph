@@ -2,7 +2,14 @@
 
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
-import { trpc } from "@/components/providers";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKeys, trpc, useSession } from "@/components/providers";
+import { applyWorkspaceChanges, pinChanges, type WorkspaceView } from "@/deltas/workspace";
+import { runPlaceholder, upsertRun } from "@/deltas/runs";
+import { renameGraphRuns, renameRun } from "@/deltas/graphs";
+import { prepareQueryFamily, updateQueryFamily } from "@/lib/query-cache";
+import { useQueryCacheUpdate, type QuerySnapshot } from "@/lib/use-query-cache-update";
+import { withSkippedFiles } from "@/server/documents";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -92,50 +99,74 @@ export function RunWorkspace({
   onOpenRun?: (runId: string) => Promise<void> | void;
 }) {
   const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
+  // The catalog's row stands in until the whole snapshot arrives, so the
+  // header renders at once and a finished graph starts loading in this tick.
   const run = trpc.runs.get.useQuery(
     { runId },
-    { refetchInterval: (query) => (isActiveStatus(query.state.data?.status ?? "") ? 3_000 : false) },
+    {
+      refetchInterval: (query) => (isActiveStatus(query.state.data?.status ?? "") ? 3_000 : false),
+      placeholderData: () => runPlaceholder(queryClient.getQueryData<RunSnapshot[]>(queryKeys.runList()), runId),
+    },
   );
   const graph = trpc.graphs.loadRun.useQuery(
     { runId },
     { ...FINISHED_GRAPH_QUERY, enabled: isSuccessStatus(run.data?.status ?? "") },
   );
+  // Quality changes only when gold is uploaded or removed, which reads it again.
   const quality = trpc.graphs.quality.useQuery(
     { runId },
-    { enabled: isSuccessStatus(run.data?.status ?? "") },
+    { ...FINISHED_GRAPH_QUERY, enabled: isSuccessStatus(run.data?.status ?? "") },
   );
-  const session = trpc.auth.session.useQuery();
+  const session = useSession();
+  const runCache = useQueryCacheUpdate<RunSnapshot>(queryKeys.run(runId));
+  const listCache = useQueryCacheUpdate<RunSnapshot[]>(queryKeys.runList());
+  const workspaceCache = useQueryCacheUpdate<WorkspaceView>(queryKeys.workspace());
+  const documentsCache = useQueryCacheUpdate<DocumentStatus[]>(queryKeys.documents(runId));
   // Cancel and retry answer with the run as the control plane now sees it;
-  // that answer goes into the page at once, and the refetch behind it only
-  // confirms. Otherwise the page shows the old state for as long as one
-  // more status read takes, which reads as the click having done nothing.
+  // that answer goes into the page and its catalog row at once. Otherwise the
+  // page shows the old state for as long as one more status read takes,
+  // which reads as the click having done nothing.
+  const runChange = {
+    onMutate: () => ({ run: runCache.prepareUpdate(), list: listCache.prepareUpdate() }),
+    applied: (snapshot: RunSnapshot, revisions: { run: QuerySnapshot; list: QuerySnapshot }) => {
+      void runCache.updateCache(() => snapshot, revisions.run);
+      void listCache.updateCache((list) => upsertRun(list, snapshot), revisions.list);
+    },
+  };
   const cancel = trpc.runs.cancel.useMutation({
-    onSuccess: async (snapshot) => {
+    onMutate: runChange.onMutate,
+    onSuccess: (snapshot, _input, revisions) => {
       toast.success("Cancellation requested");
-      utils.runs.get.setData({ runId }, snapshot);
-      await Promise.all([run.refetch(), utils.runs.list.invalidate()]);
+      runChange.applied(snapshot, revisions);
     },
     onError: (error) => toast.error(error.message),
   });
   const retry = trpc.runs.retry.useMutation({
-    onSuccess: async (snapshot) => {
+    onMutate: runChange.onMutate,
+    onSuccess: (snapshot, _input, revisions) => {
       toast.success(run.data?.status.toLowerCase() === "cancelled" ? "Run resumed" : "Retry submitted");
-      utils.runs.get.setData({ runId }, snapshot);
-      await Promise.all([run.refetch(), utils.runs.list.invalidate()]);
+      runChange.applied(snapshot, revisions);
     },
     onError: (error) => toast.error(error.message),
   });
+  // Recovery restarts workers and says so; the run's own poll shows what follows.
   const recover = trpc.runs.recover.useMutation({
-    onSuccess: async (message) => {
+    onSuccess: (message) => {
       toast.success(message);
-      await Promise.all([run.refetch(), utils.runs.list.invalidate()]);
+      void utils.runs.get.invalidate({ runId });
     },
     onError: (error) => toast.error(error.message),
   });
   const rename = trpc.graphs.rename.useMutation({
-    onSuccess: async (name) => {
+    onMutate: ({ graphId }) => ({
+      runs: prepareQueryFamily<RunSnapshot>(queryClient, queryKeys.runs(), (snapshot) => snapshot.graphId === graphId),
+      list: listCache.prepareUpdate(),
+    }),
+    onSuccess: (name, { graphId }, revisions) => {
       toast.success(`Renamed to ${name}`);
-      await Promise.all([run.refetch(), utils.runs.list.invalidate()]);
+      void updateQueryFamily<RunSnapshot>(queryClient, revisions.runs, (snapshot) => renameRun(snapshot, graphId, name));
+      void listCache.updateCache((list) => renameGraphRuns(list, graphId, name), revisions.list);
     },
     onError: (error) => toast.error(error.message),
   });
@@ -144,22 +175,43 @@ export function RunWorkspace({
     { refetchInterval: isActiveStatus(run.data?.status ?? "") ? 5_000 : false },
   );
   const skipFile = trpc.runs.skipFile.useMutation({
-    onSuccess: async () => {
+    onMutate: () => ({ documents: documentsCache.prepareUpdate(), workspace: workspaceCache.prepareUpdate() }),
+    onSuccess: (changes, input, revisions) => {
       toast.success("File quarantined. Later retries skip it.");
-      await documents.refetch();
+      const skipped = changes.workspacePatch?.skippedFiles?.[input.runId] ?? [input.fileId];
+      void documentsCache.updateCache((items) => withSkippedFiles(items, skipped), revisions.documents);
+      void workspaceCache.updateCache((current) => applyWorkspaceChanges(current, changes), revisions.workspace);
     },
     onError: (error) => toast.error(error.message),
   });
   // The file whose skip is in flight, so only its button shows it.
   const skipping = skipFile.isPending ? (skipFile.variables?.fileId ?? null) : null;
   const workspace = trpc.workspace.get.useQuery();
+  // A pin shows at once; its button waits for the answer, so a double click
+  // pins once, and a refusal takes the pin back off.
   const pin = trpc.graphs.pin.useMutation({
-    onSuccess: async () => {
-      toast.success("Pinned as looks wrong. This is not a delete.");
-      await workspace.refetch();
+    onMutate: async (input) => {
+      const pending = { ...input, id: `pending:${input.targetId}`, createdAt: new Date().toISOString() };
+      await workspaceCache.patchCache((current) => applyWorkspaceChanges(current, pinChanges(pending)));
+      return { pending: pending.id, revision: workspaceCache.prepareUpdate() };
     },
-    onError: (error) => toast.error(error.message),
+    onSuccess: (changes, _input, { pending, revision }) => {
+      toast.success("Pinned as looks wrong. This is not a delete.");
+      void workspaceCache.updateCache((current) => {
+        const settled = applyWorkspaceChanges(current, { workspaceDelta: { pins: { remove: [{ id: pending }] } } });
+        return settled && applyWorkspaceChanges(settled, changes);
+      }, revision);
+    },
+    onError: (error, _input, context) => {
+      toast.error(error.message);
+      if (context) {
+        void workspaceCache.patchCache((current) =>
+          applyWorkspaceChanges(current, { workspaceDelta: { pins: { remove: [{ id: context.pending }] } } }),
+        );
+      }
+    },
   });
+  const pinning = pin.isPending ? (pin.variables?.targetId ?? null) : null;
   const [renameOpen, setRenameOpen] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
   const fleet = trpc.fleet.profile.useQuery(undefined, { enabled: runtime === "kubernetes" });
@@ -450,6 +502,7 @@ export function RunWorkspace({
                     ? (targetId, kind) => pin.mutate({ graphId: snapshot.graphId, targetId, kind, note: "looks wrong" })
                     : undefined
                 }
+                pinning={pinning}
                 onFocusChange={setFocus}
                 jump={jump}
                 neighborhoodJump={neighborhoodJump}
@@ -562,10 +615,7 @@ export function RunWorkspace({
                 graphId={snapshot.graphId}
                 graphName={snapshot.graphName || snapshot.graphId}
                 viewer={session.data?.viewer.userName ?? ""}
-                onLeft={async () => {
-                  await utils.runs.list.invalidate();
-                  await onDeleted?.();
-                }}
+                onLeft={() => onDeleted?.()}
               />
             </TabsContent>
           ) : null}

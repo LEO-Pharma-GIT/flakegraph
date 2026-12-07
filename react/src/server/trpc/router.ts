@@ -25,6 +25,8 @@ import { AskHttpError } from "../ask/errors";
 import { completeAsk } from "../ask/complete";
 import { NO_ASK_MODEL, perspectiveScope } from "../ask/load";
 import { scanPii } from "../pii";
+import { accessRefusal } from "../access/graph-access";
+import { ControlPlaneError, forbidden } from "../protocol/errors";
 import { estimateConsumption } from "../estimate";
 import { withSkippedFiles } from "../documents";
 import {
@@ -50,8 +52,27 @@ import {
   staffIncident,
   toggleWatch,
   upsertPerspective,
+  type WorkspaceCheck,
   type WorkspaceState,
 } from "../workspace";
+import {
+  apiKeyAddedChanges,
+  apiKeyRevokedChanges,
+  grantChanges,
+  identityChanges,
+  identityIncidentChanges,
+  incrementalChanges,
+  perspectiveChanges,
+  pinChanges,
+  promotedPerspectiveChanges,
+  publishedVersionChanges,
+  reviewDecisionChanges,
+  sampledReviewChanges,
+  skippedFilesChanges,
+  suggestionModeChanges,
+  watchChanges,
+} from "../../deltas/workspace";
+import { runSummary } from "../../deltas/runs";
 import { ontologyCoverage, type GoldGraph } from "../gold";
 import { proposeOntologyForIntent } from "../ontology";
 import { confineIngestionRequest, confineSource, confinedBaseConfigPath, confinedPath, SAFE_ID } from "../confine";
@@ -75,17 +96,20 @@ const estimateInput = z.object({
 });
 
 /**
- * Write access to the graph a workspace item belongs to. An item that does
- * not exist is left to the workspace function, which reports it.
+ * Write access to the graph a workspace item belongs to, checked inside the
+ * write on the state it changes. An item that does not exist is left to the
+ * workspace function, which reports it.
  */
-async function requireItemGraph(
+function itemGraphWritable(
   ctx: TrpcContext,
   find: (state: WorkspaceState) => { graphId: string } | undefined,
-): Promise<void> {
-  const item = find(await loadWorkspace());
-  if (item) {
-    await runEffect(ctx.controlPlane.requireGraph(item.graphId, "write"));
-  }
+): WorkspaceCheck {
+  return async (state) => {
+    const item = find(state);
+    if (item) {
+      await runEffect(ctx.controlPlane.requireGraph(item.graphId, "write"));
+    }
+  };
 }
 
 /** A PII acknowledgement is the person's who made it, not the whole console's. */
@@ -123,7 +147,11 @@ async function visibleWorkspace(ctx: TrpcContext, state: WorkspaceState) {
 
 export const appRouter = router({
   auth: router({
-    session: publicProcedure.query(async ({ ctx }) => {
+    // The sample packs are listed unless the caller says it reads them from
+    // auth.samplePacks, as the console does, which holds them for the session.
+    session: publicProcedure
+      .input(z.object({ samplePacks: z.boolean().optional() }).nullish())
+      .query(async ({ ctx, input }) => {
       const workspace = await loadWorkspace();
       return {
         viewer: ctx.viewer,
@@ -138,13 +166,14 @@ export const appRouter = router({
         demoIdentities: appEnv().demoIdentities,
         authorization: ctx.authorization,
         operator: ctx.operator,
-        samplePacks: await availableSamplePacks(appEnv().repositoryRoot),
+        ...(input?.samplePacks === false ? {} : { samplePacks: await availableSamplePacks(appEnv().repositoryRoot) }),
         role: workspace.role,
         suggestionMode: workspace.suggestionMode,
         lastSuccessRuntime: workspace.lastSuccessRuntime,
         grants: workspace.grants,
       };
     }),
+    samplePacks: publicProcedure.query(() => availableSamplePacks(appEnv().repositoryRoot)),
     // A rehearsal device for a console with no gate: only where the
     // deployment said demo identities are wanted, never where a gate speaks.
     // The identity is the whole console's, so a key never changes it.
@@ -157,7 +186,7 @@ export const appRouter = router({
           role: z.enum(["operator", "analyst", "staff"]),
         }),
       )
-      .mutation(async ({ ctx, input }) => {
+      .mutation(async ({ input }) => {
         if (appEnv().trustIdentityHeaders) {
           throw new TRPCError({
             code: "FORBIDDEN",
@@ -170,16 +199,27 @@ export const appRouter = router({
             message: "Demo identities are off. Set FLAKEGRAPH_DEMO_IDENTITIES=1 on a laptop console, or put a sign-in gate in front.",
           });
         }
-        return visibleWorkspace(ctx, await assumeIdentity(input));
+        // Everything a console shows depends on who it serves, so it reads
+        // everything again; the answer only says who that is now.
+        return identityChanges(await assumeIdentity(input));
       }),
     setSuggestions: operatorProcedure
       .input(z.object({ mode: z.enum(["off", "on-request", "auto-fill"]) }))
-      .mutation(async ({ ctx, input }) => visibleWorkspace(ctx, await setSuggestionMode(input.mode))),
+      .mutation(async ({ input }) => suggestionModeChanges((await setSuggestionMode(input.mode)).suggestionMode)),
   }),
   runs: router({
+    // A summary leaves out each run's event log and most of its raw record:
+    // what a catalog row shows, a fraction of the bytes.
     list: publicProcedure
-      .input(z.object({ limit: z.number().int().min(1).max(500).optional() }).optional())
-      .query(({ ctx, input }) => runEffect(ctx.controlPlane.listRuns(input?.limit ?? 100))),
+      .input(
+        z
+          .object({ limit: z.number().int().min(1).max(500).optional(), fields: z.enum(["full", "summary"]).optional() })
+          .optional(),
+      )
+      .query(async ({ ctx, input }) => {
+        const runs = await runEffect(ctx.controlPlane.listRuns(input?.limit ?? 100));
+        return input?.fields === "summary" ? runs.map(runSummary) : runs;
+      }),
     get: publicProcedure.input(runIdInput).query(({ ctx, input }) => runEffect(ctx.controlPlane.getRun(input.runId))),
     submit: protectedProcedure.input(standardSchema(IngestionRequest)).mutation(async ({ ctx, input }) => {
       const request = confineIngestionRequest(requiredInput(input));
@@ -209,7 +249,7 @@ export const appRouter = router({
       .input(z.object({ runId: safeId, fileId: z.string().min(1).max(500) }))
       .mutation(async ({ ctx, input }) => {
         await runEffect(ctx.controlPlane.requireRun(input.runId, "write"));
-        return visibleWorkspace(ctx, await skipFile(input.runId, input.fileId));
+        return skippedFilesChanges(input.runId, await skipFile(input.runId, input.fileId));
       }),
     // The vocabulary a run was built with, for a revision to keep.
     ontology: publicProcedure.input(runIdInput).query(async ({ ctx, input }) => {
@@ -289,7 +329,11 @@ export const appRouter = router({
       }),
     acknowledgePii: protectedProcedure
       .input(z.object({ sourceKey: z.string() }))
-      .mutation(async ({ ctx, input }) => visibleWorkspace(ctx, await acknowledgePii(piiKey(ctx.viewer, input.sourceKey)))),
+      .mutation(async ({ ctx, input }) => {
+        await acknowledgePii(piiKey(ctx.viewer, input.sourceKey));
+        // The caller's own scan of this source is no longer blocked.
+        return { piiAcknowledged: input.sourceKey };
+      }),
     // What a run extracts unless the form changes it: on a fleet, the profile
     // its workers mount; elsewhere, the base configuration's profile file.
     defaultOntology: protectedProcedure
@@ -399,7 +443,7 @@ export const appRouter = router({
         if (!publish) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Only a fleet graph can be published to Snowflake from here." });
         }
-        await runEffect(ctx.controlPlane.requireRun(input.runId, "write"));
+        // The publishing function checks write access itself.
         try {
           return await publish(input.runId, {
             database: input.database,
@@ -409,6 +453,9 @@ export const appRouter = router({
             bulkStage: input.bulkStage,
           });
         } catch (error) {
+          if (error instanceof ControlPlaneError && (error.code === "forbidden" || error.code === "not_found")) {
+            throw error;
+          }
           throw new TRPCError({ code: "BAD_REQUEST", message: error instanceof Error ? error.message : String(error) });
         }
       }),
@@ -511,13 +558,19 @@ export const appRouter = router({
       )
       .mutation(async ({ ctx, input }) => {
         await runEffect(ctx.controlPlane.requireGraph(input.graphId, "write"));
-        return visibleWorkspace(ctx, await pinTarget(input));
+        // The new pin is the last one: the workspace appends it.
+        return pinChanges((await pinTarget(input)).pins.at(-1)!);
       }),
     sampleReviews: protectedProcedure.input(runIdInput).mutation(async ({ ctx, input }) => {
-      await runEffect(ctx.controlPlane.requireRun(input.runId, "write"));
+      // The run as the viewer may open it carries their standing on its graph.
       const snapshot = await runEffect(ctx.controlPlane.getRun(input.runId));
+      const refusal = accessRefusal(snapshot.access ?? null, "write");
+      if (refusal) {
+        throw forbidden(refusal);
+      }
       const dataset = await runEffect(ctx.controlPlane.loadRunGraph(snapshot));
-      return visibleWorkspace(ctx, await enqueueReviews(sampleHighConfidenceReviews(snapshot.graphId, dataset.edges, dataset.nodes)));
+      const sampled = sampleHighConfidenceReviews(snapshot.graphId, dataset.edges, dataset.nodes);
+      return sampledReviewChanges(sampled, await enqueueReviews(sampled));
     }),
   }),
   workspace: router({
@@ -541,19 +594,21 @@ export const appRouter = router({
         await runEffect(ctx.controlPlane.requireGraph(input.graphId, "write"));
         // Saving over an existing perspective keeps it on its own graph: an
         // id is not a way to move someone else's view onto yours.
-        if (input.id) {
-          const existing = (await loadWorkspace()).perspectives.find((item) => item.id === input.id);
+        const state = await upsertPerspective(input, (current) => {
+          const existing = input.id ? current.perspectives.find((item) => item.id === input.id) : undefined;
           if (existing && existing.graphId !== input.graphId) {
             throw new TRPCError({ code: "FORBIDDEN", message: "That perspective belongs to another graph." });
           }
-        }
-        return visibleWorkspace(ctx, await upsertPerspective(input));
+        });
+        // The saved perspective is the last one: the workspace appends it.
+        return perspectiveChanges(state.perspectives.at(-1)!);
       }),
     promotePerspective: protectedProcedure
       .input(z.object({ id: z.string(), lifecycle: z.enum(["draft", "candidate", "production"]) }))
       .mutation(async ({ ctx, input }) => {
-        await requireItemGraph(ctx, (state) => state.perspectives.find((item) => item.id === input.id));
-        return visibleWorkspace(ctx, await promotePerspective(input.id, input.lifecycle));
+        const writable = itemGraphWritable(ctx, (state) => state.perspectives.find((item) => item.id === input.id));
+        await promotePerspective(input.id, input.lifecycle, writable);
+        return promotedPerspectiveChanges(input.id, input.lifecycle);
       }),
     review: protectedProcedure
       .input(
@@ -568,40 +623,46 @@ export const appRouter = router({
         }),
       )
       .mutation(async ({ ctx, input }) => {
-        await requireItemGraph(ctx, (state) => state.reviews.find((item) => item.id === input.id));
-        return visibleWorkspace(ctx, await decideReview(input.id, input.decision));
+        const writable = itemGraphWritable(ctx, (state) => state.reviews.find((item) => item.id === input.id));
+        await decideReview(input.id, input.decision, writable);
+        return reviewDecisionChanges(input.id, input.decision);
       }),
     publish: protectedProcedure
       .input(z.object({ graphId: z.string(), note: z.string() }))
       .mutation(async ({ ctx, input }) => {
         await runEffect(ctx.controlPlane.requireGraph(input.graphId, "write"));
-        return visibleWorkspace(ctx, await publishVersion(input.graphId, input.note));
+        return publishedVersionChanges(input.graphId, await publishVersion(input.graphId, input.note));
       }),
     toggleWatch: protectedProcedure.input(z.object({ id: z.string() })).mutation(async ({ ctx, input }) => {
-      await requireItemGraph(ctx, (state) => state.watches.find((item) => item.id === input.id));
-      return visibleWorkspace(ctx, await toggleWatch(input.id));
+      const writable = itemGraphWritable(ctx, (state) => state.watches.find((item) => item.id === input.id));
+      const state = await toggleWatch(input.id, writable);
+      return watchChanges(state.watches.find((item) => item.id === input.id));
     }),
     applyWatch: protectedProcedure.input(z.object({ id: z.string() })).mutation(async ({ ctx, input }) => {
-      await requireItemGraph(ctx, (state) => state.watches.find((item) => item.id === input.id));
-      return visibleWorkspace(ctx, await applyIncremental(input.id));
+      const writable = itemGraphWritable(ctx, (state) => state.watches.find((item) => item.id === input.id));
+      return incrementalChanges(input.id, await applyIncremental(input.id, writable));
     }),
     createWatch: protectedProcedure
       .input(z.object({ graphId: z.string(), prefix: z.string().min(1) }))
       .mutation(async ({ ctx, input }) => {
         await runEffect(ctx.controlPlane.requireGraph(input.graphId, "write"));
-        return visibleWorkspace(ctx, await createWatch(input));
+        const state = await createWatch(input);
+        return watchChanges(state.watches.find((item) => item.graphId === input.graphId && item.prefix === input.prefix));
       }),
     // A key acts as whoever minted it, so minting and revoking need a name
     // to bind it to, and that person's own session rather than a key.
     createKey: sessionProcedure
       .input(z.object({ name: z.string().min(1).max(200) }))
       .mutation(async ({ ctx, input }) => {
+        // The secret is shown once and is not part of the change: a client
+        // keeps the change in its cache and the secret only on screen.
         const { secret, state } = await createApiKey(input.name, ctx.viewer.userName);
-        return { secret, state: await visibleWorkspace(ctx, state) };
+        return { secret, ...apiKeyAddedChanges(state.apiKeys.at(-1)!) };
       }),
     revokeKey: sessionProcedure.input(z.object({ id: z.string().min(1) })).mutation(async ({ ctx, input }) => {
       try {
-        return visibleWorkspace(ctx, await revokeApiKey(input.id, ctx.viewer.userName));
+        await revokeApiKey(input.id, ctx.viewer.userName);
+        return apiKeyRevokedChanges(input.id);
       } catch (error) {
         throw new TRPCError({ code: "FORBIDDEN", message: error instanceof Error ? error.message : String(error) });
       }
@@ -615,10 +676,10 @@ export const appRouter = router({
           grants: z.string(),
         }),
       )
-      .mutation(async ({ ctx, input }) => visibleWorkspace(ctx, await recordIdentityIncident(input))),
+      .mutation(async ({ input }) => identityIncidentChanges(await recordIdentityIncident(input))),
     markGrant: operatorProcedure
       .input(z.object({ object: z.string(), ok: z.boolean() }))
-      .mutation(async ({ ctx, input }) => visibleWorkspace(ctx, await markGrant(input.object, input.ok))),
+      .mutation(async ({ input }) => grantChanges(await markGrant(input.object, input.ok))),
     incident: publicProcedure.query(async ({ ctx }) => staffIncident(await runEffect(ctx.controlPlane.visibleGraphs()))),
   }),
   fleet: router({

@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { trpc } from "@/components/providers";
+import { trpc, useSession } from "@/components/providers";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -36,7 +36,7 @@ export function FleetView() {
   const cluster = trpc.fleet.cluster.useQuery(undefined, { refetchInterval: 15_000 });
   // A refresh someone asked for, as opposed to the quiet poll behind it.
   const [refreshing, setRefreshing] = useState(false);
-  const session = trpc.auth.session.useQuery();
+  const session = useSession();
   const selected = cluster.data;
   const grafanaUrl = session.data?.grafanaUrl ?? null;
   const [filter, setFilter] = useState<WorkloadFilter>(DEFAULT_WORKLOAD_FILTER);

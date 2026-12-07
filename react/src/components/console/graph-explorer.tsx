@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, HelpCircle, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
-import { trpc } from "@/components/providers";
+import { trpc, useWorkspaceCache } from "@/components/providers";
 import { CANVAS_NODE_LIMIT, capGraph, filterGraph, type GraphFilters } from "@/server/graph-filter";
 import type { GraphDataset } from "@/server/protocol/schema";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -75,6 +75,7 @@ export function GraphExplorer({
   goldPresent = false,
   initialSearch = "",
   onPin,
+  pinning = null,
   onFocusChange,
   jump = null,
   neighborhoodJump = null,
@@ -95,6 +96,8 @@ export function GraphExplorer({
   goldPresent?: boolean;
   initialSearch?: string;
   onPin?: (targetId: string, kind: "node" | "edge") => void;
+  /** The target whose pin is being saved, so its button waits and a double click pins once. */
+  pinning?: string | null;
   /**
    * What the filters leave, told to whoever draws the graph elsewhere: the
    * Data tab's tables and the Export menu read the same focus this canvas
@@ -138,18 +141,20 @@ export function GraphExplorer({
   const [flashNonce, setFlashNonce] = useState(0);
   // The chips above the canvas read the workspace; a saved or promoted
   // perspective has to reach them without a reload.
-  const utils = trpc.useUtils();
+  const workspaceCache = useWorkspaceCache();
   const savePerspective = trpc.workspace.perspective.useMutation({
-    onSuccess: async () => {
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
       toast.success("Perspective saved as draft. Publish to production after gold is green.");
-      await utils.workspace.get.invalidate();
+      workspaceCache.apply(changes, revision);
     },
     onError: (error) => toast.error(error.message),
   });
   const promotePerspective = trpc.workspace.promotePerspective.useMutation({
-    onSuccess: async () => {
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
       toast.success("Perspective lifecycle updated.");
-      await utils.workspace.get.invalidate();
+      workspaceCache.apply(changes, revision);
     },
     onError: (error) => toast.error(error.message),
   });
@@ -678,7 +683,13 @@ export function GraphExplorer({
                     {showNeighborhood ? "Hide neighborhood" : "Show neighborhood"}
                   </Button>
                   {onPin ? (
-                    <Button size="sm" variant="outline" onClick={() => onPin(String(selectedNode.id), "node")}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      pending={pinning === String(selectedNode.id)}
+                      disabled={pinning !== null}
+                      onClick={() => onPin(String(selectedNode.id), "node")}
+                    >
                       Looks wrong
                     </Button>
                   ) : null}
@@ -746,7 +757,13 @@ export function GraphExplorer({
                     {showNeighborhood ? "Hide neighborhood" : "Show neighborhood"}
                   </Button>
                   {onPin ? (
-                    <Button size="sm" variant="outline" onClick={() => onPin(String(selectedEdge.id), "edge")}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      pending={pinning === String(selectedEdge.id)}
+                      disabled={pinning !== null}
+                      onClick={() => onPin(String(selectedEdge.id), "edge")}
+                    >
                       Looks wrong
                     </Button>
                   ) : null}

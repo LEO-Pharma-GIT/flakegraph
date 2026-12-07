@@ -105,7 +105,8 @@ export interface ApiEndpoint {
   limits?: string;
 }
 
-const WORKSPACE = "The caller's workspace, as workspace.get returns it";
+const WORKSPACE =
+  "What changed in the caller's workspace, to merge into workspace.get's answer: { workspacePatch?, workspaceDelta? }. A patch's objects merge and its arrays replace; a delta's lists say remove, update, upsert or add by id.";
 const INGESTION_REQUEST =
   "IngestionRequest (react/src/server/protocol/schema.ts): runtime, jobId, graphId, graphName, sourceKind, source, ocr, llm, embedding, output, baseConfigPath, and optional includeGlobs, cacheProvider, providerParallelism (1-64), runtimeOptions, ontology, revision, priority";
 const SOURCE_CONFINED =
@@ -128,9 +129,18 @@ export const CONTROL_PLANE_ENDPOINTS: readonly ApiEndpoint[] = [
     area: "auth",
     access: "read",
     purpose: "Who the request is served as and what this console offers it; a cheap check that a key works.",
-    input: "none",
+    input: "none, or { samplePacks?: boolean }: false leaves samplePacks out, for a caller that reads auth.samplePacks",
     returns:
       "{ viewer, identified, authorization (machine | gate | operator | demo | anonymous), operator (whether the caller administers the console), runtime, capabilities, availableRuntimes, samplePacks, role, suggestionMode, grants, … }",
+  },
+  {
+    name: "auth.samplePacks",
+    kind: "query",
+    area: "auth",
+    access: "read",
+    purpose: "The sample corpora whose files are on this host, to point a first run at.",
+    input: "none",
+    returns: "SamplePack[]: name, path, graphName, why, ontology",
   },
   {
     name: "auth.assume",
@@ -161,8 +171,9 @@ export const CONTROL_PLANE_ENDPOINTS: readonly ApiEndpoint[] = [
     area: "runs",
     access: "read",
     purpose: "Runs of the graphs the caller can read, newest first.",
-    input: "{ limit?: 1-500 } (default 100)",
-    returns: "RunSnapshot[]: runId, graphId, graphName, status, stages, document counts, error, owner, access, …",
+    input: "{ limit?: 1-500, fields?: full | summary } (default 100, full)",
+    returns:
+      "RunSnapshot[]: runId, graphId, graphName, status, stages, document counts, error, owner, access, …; a summary leaves out each run's events and keeps only nodeCount, version, baseRunId and owner of raw",
   },
   {
     name: "runs.get",
@@ -368,7 +379,7 @@ export const CONTROL_PLANE_ENDPOINTS: readonly ApiEndpoint[] = [
     access: "write",
     purpose: "Acknowledge a source's personal-data findings, for the caller only, so it is no longer blocked for them.",
     input: "{ sourceKey }",
-    returns: WORKSPACE,
+    returns: "{ piiAcknowledged }: the source key now acknowledged",
   },
   {
     name: "ingestion.defaultOntology",
@@ -680,7 +691,8 @@ export const CONTROL_PLANE_ENDPOINTS: readonly ApiEndpoint[] = [
     access: "session",
     purpose: "Mint an API key that acts as the caller.",
     input: "{ name: 1-200 characters }",
-    returns: "{ secret, state }: the fg_ secret, shown only this once, and the caller's workspace",
+    returns:
+      "{ secret, workspaceDelta: { apiKeys: { add: [key] } } }: the fg_ secret, shown only this once, and the new key as workspace.get lists it",
     limits: "From the SDK keys page only: a key cannot mint another.",
   },
   {

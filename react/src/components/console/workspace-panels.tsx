@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import { toast } from "sonner";
-import { trpc } from "@/components/providers";
+import { trpc, useWorkspaceCache } from "@/components/providers";
+import { newestRuns, RUN_LIST_INPUT } from "@/deltas/runs";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -23,10 +24,12 @@ const VERSION_PAGE_SIZE = 10;
 
 export function VersionsPanel({ graphId, canPublish = true }: { graphId: string; canPublish?: boolean }) {
   const workspace = trpc.workspace.get.useQuery();
+  const workspaceCache = useWorkspaceCache();
   const publish = trpc.workspace.publish.useMutation({
-    onSuccess: async () => {
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
       toast.success("Published a new graph version. The previous production version stays readable.");
-      await workspace.refetch();
+      workspaceCache.apply(changes, revision);
     },
     onError: (error) => toast.error(error.message),
   });
@@ -99,18 +102,19 @@ export function ReviewPanel({
 }) {
   const workspace = trpc.workspace.get.useQuery();
   const [ceiling, setCeiling] = useState(1);
+  const workspaceCache = useWorkspaceCache();
   const decide = trpc.workspace.review.useMutation({
-    onSuccess: async () => {
-      await workspace.refetch();
-    },
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => workspaceCache.apply(changes, revision),
     onError: (error) => toast.error(error.message),
   });
   // The card whose decision is being saved; the others stay usable.
   const deciding = decide.isPending ? (decide.variables?.id ?? null) : null;
   const sample = trpc.graphs.sampleReviews.useMutation({
-    onSuccess: async () => {
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
       toast.success("Sampled 1% of high-confidence edges.");
-      await workspace.refetch();
+      workspaceCache.apply(changes, revision);
     },
     onError: (error) => toast.error(error.message),
   });
@@ -359,30 +363,34 @@ export function WatchPanel({
     setPrefix(sourcePath);
   }
   const failed = (error: { message: string }) => toast.error(error.message);
+  const workspaceCache = useWorkspaceCache();
   const toggle = trpc.workspace.toggleWatch.useMutation({
-    onSuccess: async (_state, variables) => {
-      const watch = (workspace.data?.watches ?? []).find((item) => item.id === variables.id);
-      toast.success(watch?.paused ? "Watch resumed" : "Watch paused");
-      await workspace.refetch();
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
+      const watch = changes.workspaceDelta?.watches?.upsert?.[0];
+      toast.success(watch && !watch.paused ? "Watch resumed" : "Watch paused");
+      workspaceCache.apply(changes, revision);
     },
     onError: failed,
   });
   const apply = trpc.workspace.applyWatch.useMutation({
-    onSuccess: async (state) => {
-      const latest = [...state.versions].reverse().find((item) => item.graphId === graphId);
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
+      const latest = changes.workspaceDelta?.versions?.add?.[0];
       toast.success(
         latest
           ? `Recorded ${latest.label} from new checksums. Workers are not started until you submit.`
           : "Recorded an incremental version. Workers are not started until you submit.",
       );
-      await workspace.refetch();
+      workspaceCache.apply(changes, revision);
     },
     onError: failed,
   });
   const create = trpc.workspace.createWatch.useMutation({
-    onSuccess: async () => {
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
       toast.success("Watching prefix for new checksums.");
-      await workspace.refetch();
+      workspaceCache.apply(changes, revision);
     },
     onError: failed,
   });
@@ -458,7 +466,7 @@ export function AnalystHome({
   onOpenRun: (runId: string) => void;
 }) {
   const workspace = trpc.workspace.get.useQuery();
-  const runs = trpc.runs.list.useQuery({ limit: 100 });
+  const runs = trpc.runs.list.useQuery(RUN_LIST_INPUT, { select: newestRuns(100) });
   const [limit, setLimit] = useState(PERSPECTIVE_PAGE_SIZE);
   const perspectives = (workspace.data?.perspectives ?? []).filter((item) => item.lifecycle === "production");
   const page = perspectives.slice(0, limit);
@@ -523,7 +531,7 @@ export function WelcomeBack({
   analyst?: boolean;
   onOpenRun: (runId: string) => void;
 }) {
-  const runs = trpc.runs.list.useQuery({ limit: 40 });
+  const runs = trpc.runs.list.useQuery(RUN_LIST_INPUT, { select: newestRuns(40) });
   const workspace = trpc.workspace.get.useQuery();
   const dismissed = useStorageItem("session", "flakegraph.welcome-dismissed") === "1";
   if (!identified || suggestionMode === "off" || dismissed) {

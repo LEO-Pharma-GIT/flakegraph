@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
-import { trpc } from "@/components/providers";
+import { trpc, useSession, useWorkspaceCache } from "@/components/providers";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -37,7 +37,7 @@ export const KEY_PAGE_SIZE = 25;
 
 export function SdkKeysPage() {
   const workspace = trpc.workspace.get.useQuery();
-  const session = trpc.auth.session.useQuery();
+  const session = useSession();
   const viewerName = session.data?.viewer.userName || "you";
   // A key acts as whoever minted it, so there has to be a whoever.
   const identified = Boolean(session.data?.viewer.userName);
@@ -45,19 +45,25 @@ export function SdkKeysPage() {
   const [secret, setSecret] = useState<string | null>(null);
   const [revokeId, setRevokeId] = useState<string | null>(null);
   const [exampleLanguage, setExampleLanguage] = useState<ExampleLanguage>("curl");
+  const workspaceCache = useWorkspaceCache();
+  // The secret stays on screen only: the cache takes the key's public
+  // fields, and the finished mutation is dropped as soon as nothing shows it.
   const create = trpc.workspace.createKey.useMutation({
-    onSuccess: async (result) => {
-      setSecret(result.secret);
-      await workspace.refetch();
+    gcTime: 0,
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: ({ secret: minted, ...changes }, _input, revision) => {
+      setSecret(minted);
+      workspaceCache.apply(changes, revision);
     },
     onError: (error) => toast.error(error.message),
   });
   const revoke = trpc.workspace.revokeKey.useMutation({
-    onSuccess: async () => {
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
       toast.success("Key revoked. Existing jobs using it will get 401.");
       setSecret(null);
       setRevokeId(null);
-      await workspace.refetch();
+      workspaceCache.apply(changes, revision);
     },
     onError: (error) => toast.error(error.message),
   });

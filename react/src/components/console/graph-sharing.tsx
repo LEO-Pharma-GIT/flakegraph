@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { Lock, LogOut, UserPlus, Users, X } from "lucide-react";
 import { useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { toast } from "sonner";
@@ -11,7 +12,11 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
-import { trpc } from "@/components/providers";
+import { queryKeys, trpc, useSession } from "@/components/providers";
+import { dropGraphs, sharedGraphRuns } from "@/deltas/graphs";
+import { prepareQueryFamily, updateQueryFamily } from "@/lib/query-cache";
+import { useQueryCacheUpdate } from "@/lib/use-query-cache-update";
+import type { GraphAccessView, RunSnapshot } from "@/server/protocol/schema";
 import { cn, formatRelativeTime } from "@/lib/utils";
 
 type Level = "read" | "write";
@@ -59,7 +64,7 @@ export function GraphSharing({
 }) {
   const utils = trpc.useUtils();
   const access = trpc.graphs.access.useQuery({ graphId });
-  const session = trpc.auth.session.useQuery();
+  const session = useSession();
   const me = viewer.trim().toUpperCase();
   const isOwner = access.data?.role === "owner";
   const people = trpc.graphs.people.useQuery(undefined, { enabled: isOwner && Boolean(me) });
@@ -67,13 +72,37 @@ export function GraphSharing({
   const [removing, setRemoving] = useState<string | null>(null);
   const [leaving, setLeaving] = useState(false);
 
-  const refresh = async () => {
-    await Promise.all([access.refetch(), utils.runs.list.invalidate(), utils.runs.get.invalidate()]);
+  const queryClient = useQueryClient();
+  const listCache = useQueryCacheUpdate<RunSnapshot[]>(queryKeys.runList());
+  // Captured before a change is sent, so a read that crossed it is not overwritten.
+  const capture = () => ({
+    list: listCache.prepareUpdate(),
+    runs: prepareQueryFamily<RunSnapshot>(queryClient, queryKeys.runs(), (run) => run.graphId === graphId),
+  });
+  /** The answer is who can use the graph now: the panel shows it, and the run caches carry the new count. */
+  const shown = (view: GraphAccessView | null, revisions: ReturnType<typeof capture>) => {
+    if (!view) {
+      // The viewer left: the graph leaves their list; its pages are read again if opened.
+      void listCache.updateCache((list) => dropGraphs(list, [graphId]), revisions.list);
+      return;
+    }
+    utils.graphs.access.setData({ graphId }, view);
+    const count = view.shares.length;
+    void listCache.updateCache((list) => sharedGraphRuns(list, graphId, count), revisions.list);
+    void updateQueryFamily<RunSnapshot>(queryClient, revisions.runs, (run) => ({ ...run, sharedWith: count }));
   };
   // Failures are reported where each action was taken: inline under Add
   // people, as a toast for a level change or a removal.
-  const share = trpc.graphs.share.useMutation({ onSuccess: refresh, onError: () => undefined });
-  const unshare = trpc.graphs.unshare.useMutation({ onError: () => undefined });
+  const share = trpc.graphs.share.useMutation({
+    onMutate: capture,
+    onSuccess: (view, _input, revisions) => shown(view, revisions),
+    onError: () => undefined,
+  });
+  const unshare = trpc.graphs.unshare.useMutation({
+    onMutate: capture,
+    onSuccess: (view, _input, revisions) => shown(view, revisions),
+    onError: () => undefined,
+  });
   // The level change in flight, shown at once rather than after the refetch.
   const changing = share.isPending && share.variables ? share.variables : null;
 
@@ -113,7 +142,6 @@ export function GraphSharing({
     } finally {
       setRemoving(null);
     }
-    await refresh();
     toast.success(`${who} no longer has access`, {
       action: {
         label: "Undo",

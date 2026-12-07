@@ -71,9 +71,10 @@ describe("key management", () => {
     const browser = await caller(alice);
     const minted = await browser.workspace.createKey({ name: "mine" });
     expect(minted.secret).toMatch(/^fg_/);
-    const id = minted.state.apiKeys[0]!.id;
+    const id = minted.workspaceDelta.apiKeys.add[0]!.id;
     await expect(delegated.workspace.revokeKey({ id })).rejects.toMatchObject({ code: "FORBIDDEN" });
-    expect((await browser.workspace.revokeKey({ id })).apiKeys).toEqual([]);
+    expect((await browser.workspace.revokeKey({ id })).workspaceDelta?.apiKeys?.remove).toEqual([{ id }]);
+    expect((await browser.workspace.get()).apiKeys).toEqual([]);
   });
 });
 
