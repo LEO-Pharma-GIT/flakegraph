@@ -13,7 +13,11 @@ Write:
 description - one or two sentences on what the table records and covers: what a
 row is, who or what was measured, when and where, as the names, labels and
 values show. Name what the table names; do not guess a study, product or
-purpose the columns do not show.
+purpose the columns do not show. Name who or what was measured as a whole, in
+the term the file, its labels or its codebook use for every row: a column that
+sorts the rows into kinds (a specialty, a segment, a type) gives those kinds
+only as parts of that whole, never as the population itself or as groups beside
+it ("nurses, some of them also midwives", not "nurses and midwives").
 grain - what one row is, in a word or short phrase: "respondent", "order line",
 "sample", "daily reading".
 time_column - the column that places a row in time or in a wave or period, if

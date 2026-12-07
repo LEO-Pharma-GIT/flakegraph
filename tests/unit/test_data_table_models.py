@@ -19,6 +19,7 @@ from kg_processor.application.data_table_models import (
 )
 from kg_processor.application.document_normalization import build_document_artifacts
 from kg_processor.application.pipeline import KgProcessorPipeline
+from kg_processor.application.prompt_registry import get_prompt_template
 from kg_processor.ports.ocr import OcrOptions
 
 
@@ -321,3 +322,18 @@ def test_a_measure_on_a_question_few_rows_answered_says_so(tmp_path: Path) -> No
     # Eight of forty rows answered: a share of them, said so.
     assert descriptions["late share"] == "Share asked late. Answered by 8 of 40 rows."
     assert descriptions["cases"] == "Cases."
+
+
+def test_the_prompt_describes_the_rows_as_one_population() -> None:
+    """A description naming a column's kinds as the population narrows questions about all rows.
+
+    A table described as covering "nurses and midwives", where midwives were
+    nurses who also practise as midwives, led questions about its nurses to
+    filter out the midwives; the model is asked for the term that covers every
+    row, with the kinds as parts of it.
+    """
+
+    text = get_prompt_template("data_table_model").text
+
+    assert "the term the file, its labels or its codebook use for every row" in text
+    assert "never as the population itself" in text

@@ -26,6 +26,12 @@ _APOSTROPHES = str.maketrans("", "", "'\u2019")
 # One-letter words of Latin-script languages: English "a" and "I", French "à",
 # Danish and Norwegian "å" and "ø", Portuguese "é".
 _LEGITIMATE_SINGLE_LETTER_WORDS = frozenset({"a", "i", "à", "å", "ø", "é"})
+# Office documents the primary reads from their own structure: slides, text
+# frames, native charts, tables and speaker notes. Legacy formats are converted
+# to these before they are read.
+_NATIVE_OFFICE_SUFFIXES = frozenset(
+    {".pptx", ".pptm", ".ppt", ".docx", ".docm", ".doc", ".xlsx", ".xlsm", ".xls"}
+)
 
 
 class FallbackOcrProvider:
@@ -156,13 +162,23 @@ class FallbackOcrProvider:
         )
         # A file the primary read as data is a data file: its tables, kept only
         # by that parser, outweigh how sparse an empty sheet beside them makes
-        # its text look.
-        if primary.data_tables or (density_sufficient and text_coherent):
+        # its text look. An Office document the primary read any text from is
+        # kept too: a deck is sparse by nature, slide after slide of a chart
+        # and a headline, and its native reading holds what a reading of its
+        # rendered pages loses - a chart's series and values, tables cell by
+        # cell, speaker notes. Only one that yields no text at all is read
+        # from its pixels.
+        office = Path(file.path).suffix.lower() in _NATIVE_OFFICE_SUFFIXES and character_count > 0
+        if primary.data_tables or office or (density_sufficient and text_coherent):
             return self._with_selection(
                 primary,
                 selected=self.primary_name,
                 reason=(
-                    "primary_read_data_tables" if primary.data_tables else "primary_text_sufficient"
+                    "primary_read_data_tables"
+                    if primary.data_tables
+                    else "primary_office_native"
+                    if office and not (density_sufficient and text_coherent)
+                    else "primary_text_sufficient"
                 ),
                 primary_character_count=character_count,
                 required_character_count=required,

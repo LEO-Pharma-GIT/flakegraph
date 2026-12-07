@@ -583,3 +583,37 @@ def test_fallback_keeps_a_primary_that_read_data_tables(tmp_path: Path) -> None:
     assert secondary.calls == 0
     assert result.data_tables == [table]
     assert result.provider_metadata["fallback_ocr"]["reason"] == "primary_read_data_tables"
+
+
+@pytest.mark.parametrize("suffix", [".pptx", ".docx", ".xlsx", ".pptm"])
+def test_an_office_document_keeps_its_native_reading_however_sparse(
+    tmp_path: Path, suffix: str
+) -> None:
+    """A deck is sparse by nature; its native reading holds charts, tables and notes.
+
+    Read again from rendered pages, a chart's values and the speaker notes are
+    lost, so sparse slides are no reason to replace the native reading.
+    """
+
+    primary = _StubOcr(_document("Q1 share", "chart: 85%", "", provider="builtin_text"))
+    secondary = _StubOcr(_document("recognized page text", provider="mineru_internal"))
+
+    result = _provider(primary, secondary, minimum=80).parse(_file(tmp_path, suffix), OcrOptions())
+
+    assert secondary.calls == 0
+    assert result.pages[1].raw_text == "chart: 85%"
+    assert result.provider_metadata["fallback_ocr"]["reason"] == "primary_office_native"
+
+
+def test_an_office_document_without_any_text_is_still_read_from_its_pixels(
+    tmp_path: Path,
+) -> None:
+    """A deck of pictures only has nothing native to keep."""
+
+    primary = _StubOcr(_document("", "", provider="builtin_text"))
+    secondary = _StubOcr(_document("text read from the slide images", provider="mineru_internal"))
+
+    result = _provider(primary, secondary, minimum=80).parse(_file(tmp_path, ".pptx"), OcrOptions())
+
+    assert secondary.calls == 1
+    assert result.provider_metadata["fallback_ocr"]["selected"] == "mineru_internal"
