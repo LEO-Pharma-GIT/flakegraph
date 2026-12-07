@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronDown, HelpCircle, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
@@ -46,6 +46,8 @@ import {
   type LayoutMode,
 } from "@/lib/graph-geometry";
 import { cn } from "@/lib/utils";
+import { useDebouncedValue } from "@/lib/use-debounced-value";
+import { createValueStore, useStoreValue, type ValueStore } from "@/lib/value-store";
 import {
   documentNameIndex,
   evidenceDocumentId,
@@ -65,6 +67,9 @@ const OVERVIEW_NODE_LIMIT = 400;
  * that anyway.
  */
 const LEGEND_LIMIT = 8;
+
+/** Typing settles for this long before the graph is filtered and laid out again. */
+const SEARCH_DEBOUNCE_MS = 200;
 
 export function GraphExplorer({
   dataset,
@@ -118,7 +123,10 @@ export function GraphExplorer({
   const [nodeTypes, setNodeTypes] = useState<string[]>([]);
   const [relationTypes, setRelationTypes] = useState<string[]>([]);
   const [communityIds, setCommunityIds] = useState<string[]>([]);
+  // The slider shows where it is while dragged; the graph follows once it
+  // is let go, so a drag costs one layout rather than one per step.
   const [confidence, setConfidence] = useState(0);
+  const [confidenceDraft, setConfidenceDraft] = useState(0);
   const [includeIsolates, setIncludeIsolates] = useState(true);
   const [includeClaimed, setIncludeClaimed] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -134,7 +142,9 @@ export function GraphExplorer({
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [hiddenTypes, setHiddenTypes] = useState<string[]>([]);
   const [pathEndpoints, setPathEndpoints] = useState<string[]>([]);
-  const [hover, setHover] = useState<GraphHover | null>(null);
+  // Hover lives outside the explorer's state: a pointer move re-renders the
+  // tooltip only, not the toolbar, filters, canvas and panels.
+  const [hoverStore] = useState(() => createValueStore<GraphHover | null>(null));
   const [flashNonce, setFlashNonce] = useState(0);
   // The chips above the canvas read the workspace; a saved or promoted
   // perspective has to reach them without a reload.
@@ -160,9 +170,12 @@ export function GraphExplorer({
   const neighborhoods = facets.neighborhoods;
   const membership = useMemo(() => communityMembership(dataset.communities ?? []), [dataset.communities]);
   const documentNames = useMemo(() => documentNameIndex(dataset.documents ?? []), [dataset.documents]);
+  const nodeById = useMemo(() => firstById(dataset.nodes, graphNodeId), [dataset.nodes]);
+  const edgeById = useMemo(() => firstById(dataset.edges, graphEdgeId), [dataset.edges]);
+  const settledSearch = useDebouncedValue(search, SEARCH_DEBOUNCE_MS);
   const filters: GraphFilters = useMemo(
     () => ({
-      search,
+      search: settledSearch,
       nodeTypes,
       relationTypes,
       communityIds,
@@ -173,15 +186,15 @@ export function GraphExplorer({
       // the canvas is capped below.
       limit: Number.POSITIVE_INFINITY,
     }),
-    [search, nodeTypes, relationTypes, communityIds, confidence, includeIsolates, includeClaimed],
+    [settledSearch, nodeTypes, relationTypes, communityIds, confidence, includeIsolates, includeClaimed],
   );
   const claimedCount = useMemo(() => dataset.edges.filter(isClaimed).length, [dataset.edges]);
   const filtered = useMemo(() => filterGraph(dataset, filters), [dataset, filters]);
-  const selectedNode = dataset.nodes.find((node) => String(node.id) === selectedId);
-  const selectedEdge = dataset.edges.find((edge) => String(edge.id) === selectedId);
+  const selectedNode = selectedId == null ? undefined : nodeById.get(selectedId);
+  const selectedEdge = selectedId == null ? undefined : edgeById.get(selectedId);
   const focused =
     showNeighborhood ||
-    search.trim().length >= 2 ||
+    settledSearch.trim().length >= 2 ||
     nodeTypes.length > 0 ||
     relationTypes.length > 0 ||
     communityIds.length > 0;
@@ -218,10 +231,8 @@ export function GraphExplorer({
     return rankFacetOptions([...counts.entries()].map(([id, count]) => ({ id, label: prettyLabel(id), count })));
   }, [canvas.nodes]);
   const hiddenTypeSet = useMemo(() => new Set(hiddenTypes), [hiddenTypes]);
-  const hoverNode = hover?.kind === "node" ? dataset.nodes.find((node) => graphNodeId(node) === hover.id) : null;
-  const hoverEdge = hover?.kind === "edge" ? dataset.edges.find((edge, index) => graphEdgeId(edge, index) === hover.id) : null;
   const pathNames = pathEndpoints.map((id) => {
-    const node = dataset.nodes.find((item) => graphNodeId(item) === id);
+    const node = nodeById.get(id);
     return node ? graphNodeLabel(node) : id;
   });
   const cardSummary = filterSummary({
@@ -276,6 +287,7 @@ export function GraphExplorer({
     setRelationTypes([]);
     setCommunityIds([]);
     setConfidence(0);
+    setConfidenceDraft(0);
     setIncludeIsolates(true);
     setIncludeClaimed(true);
     setShowNeighborhood(false);
@@ -290,7 +302,8 @@ export function GraphExplorer({
     setHiddenTypes((current) => (current.includes(type) ? current.filter((item) => item !== type) : [...current, type]));
   }
 
-  function onShiftClickNode(id: string) {
+  // Stable, so the memoised canvas does not render for a toolbar change.
+  const onShiftClickNode = useCallback((id: string) => {
     setPathEndpoints((current) => {
       if (current.includes(id)) {
         return current.filter((item) => item !== id);
@@ -300,7 +313,8 @@ export function GraphExplorer({
       }
       return [...current, id];
     });
-  }
+  }, []);
+  const toggleMinimap = useCallback(() => setShowMinimap((current) => !current), []);
 
   // How many conditions narrow the graph, for the badge on the Filters button.
   const activeFilterCount =
@@ -394,13 +408,14 @@ export function GraphExplorer({
               />
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="grid content-start gap-2 text-sm">
-                  <span className="text-sm font-medium leading-none">Minimum confidence ({confidence.toFixed(2)})</span>
+                  <span className="text-sm font-medium leading-none">Minimum confidence ({confidenceDraft.toFixed(2)})</span>
                   <Slider
                     aria-label="Minimum confidence"
-                    value={[confidence]}
+                    value={[confidenceDraft]}
                     max={1}
                     step={0.05}
-                    onValueChange={(value) => setConfidence(value[0] ?? 0)}
+                    onValueChange={(value) => setConfidenceDraft(value[0] ?? 0)}
+                    onValueCommit={(value) => setConfidence(value[0] ?? 0)}
                   />
                 </label>
                 <div className="grid content-start gap-2">
@@ -608,8 +623,8 @@ export function GraphExplorer({
             membership={membership}
             flashNonce={flashNonce}
             showMinimap={showMinimap}
-            onToggleMinimap={() => setShowMinimap((current) => !current)}
-            onHover={setHover}
+            onToggleMinimap={toggleMinimap}
+            onHover={hoverStore.set}
             onShiftClickNode={onShiftClickNode}
           />
           {canvas.nodes.length === 0 ? (
@@ -774,35 +789,68 @@ export function GraphExplorer({
         </Card>
         ) : null}
       </div>
-      {hover && (hoverNode || hoverEdge) ? (
-        <div
-          className="pointer-events-none fixed z-50 max-w-xs rounded-md border border-border bg-background px-2 py-1.5 text-[11px] shadow-md"
-          style={{ left: hover.x + 12, top: hover.y + 12 }}
-          role="tooltip"
-        >
-          {hoverNode ? (
-            <>
-              <p className="font-semibold">{graphNodeLabel(hoverNode)}</p>
-              <p className="text-muted-foreground">{String(hoverNode.primary_type ?? hoverNode.type ?? "")}</p>
-              {hoverNode.description ? (
-                <p className="mt-0.5 line-clamp-3 text-muted-foreground">{String(hoverNode.description)}</p>
-              ) : null}
-            </>
-          ) : hoverEdge ? (
-            <>
-              <p className="font-semibold">
-                {String(hoverEdge.relation_type ?? "")}
-                {isClaimed(hoverEdge) ? <span className="ml-1 font-normal text-muted-foreground">(claimed)</span> : null}
-              </p>
-              <p className="text-muted-foreground">
-                {String(hoverEdge.source_node_id ?? hoverEdge.source)} → {String(hoverEdge.target_node_id ?? hoverEdge.target)}
-              </p>
-              {hoverEdge.description ? (
-                <p className="mt-0.5 line-clamp-3 text-muted-foreground">{String(hoverEdge.description)}</p>
-              ) : null}
-            </>
+      <HoverTooltip store={hoverStore} nodeById={nodeById} edgeById={edgeById} />
+    </div>
+  );
+}
+
+/** The first record under each id, as a find over the list would return it. */
+function firstById(
+  records: readonly Record<string, unknown>[],
+  idOf: (record: Record<string, unknown>, index: number) => string,
+): Map<string, Record<string, unknown>> {
+  const byId = new Map<string, Record<string, unknown>>();
+  records.forEach((record, index) => {
+    const id = idOf(record, index);
+    if (!byId.has(id)) {
+      byId.set(id, record);
+    }
+  });
+  return byId;
+}
+
+function HoverTooltip({
+  store,
+  nodeById,
+  edgeById,
+}: {
+  store: ValueStore<GraphHover | null>;
+  nodeById: ReadonlyMap<string, Record<string, unknown>>;
+  edgeById: ReadonlyMap<string, Record<string, unknown>>;
+}) {
+  const hover = useStoreValue(store);
+  const hoverNode = hover?.kind === "node" ? nodeById.get(hover.id) : undefined;
+  const hoverEdge = hover?.kind === "edge" ? edgeById.get(hover.id) : undefined;
+  if (!hover || (!hoverNode && !hoverEdge)) {
+    return null;
+  }
+  return (
+    <div
+      className="pointer-events-none fixed z-50 max-w-xs rounded-md border border-border bg-background px-2 py-1.5 text-[11px] shadow-md"
+      style={{ left: hover.x + 12, top: hover.y + 12 }}
+      role="tooltip"
+    >
+      {hoverNode ? (
+        <>
+          <p className="font-semibold">{graphNodeLabel(hoverNode)}</p>
+          <p className="text-muted-foreground">{String(hoverNode.primary_type ?? hoverNode.type ?? "")}</p>
+          {hoverNode.description ? (
+            <p className="mt-0.5 line-clamp-3 text-muted-foreground">{String(hoverNode.description)}</p>
           ) : null}
-        </div>
+        </>
+      ) : hoverEdge ? (
+        <>
+          <p className="font-semibold">
+            {String(hoverEdge.relation_type ?? "")}
+            {isClaimed(hoverEdge) ? <span className="ml-1 font-normal text-muted-foreground">(claimed)</span> : null}
+          </p>
+          <p className="text-muted-foreground">
+            {String(hoverEdge.source_node_id ?? hoverEdge.source)} → {String(hoverEdge.target_node_id ?? hoverEdge.target)}
+          </p>
+          {hoverEdge.description ? (
+            <p className="mt-0.5 line-clamp-3 text-muted-foreground">{String(hoverEdge.description)}</p>
+          ) : null}
+        </>
       ) : null}
     </div>
   );
