@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -60,8 +61,19 @@ interface Hit {
 
 const FLY_RATIO = 0.55;
 const FLY_MS = 420;
+const NO_MEMBERSHIP = new Map<string, Set<string>>();
 
-export function GraphCanvas({
+interface Layout {
+  nodes: LayoutNode[];
+  edges: LayoutEdge[];
+}
+
+/**
+ * The canvas draws from refs: a pan, zoom or hover repaints on the next
+ * animation frame without rendering React, and only a change of what is
+ * drawn (the graph, selection, colours, focus) renders.
+ */
+export const GraphCanvas = memo(function GraphCanvas({
   nodes,
   edges,
   selectedId,
@@ -87,18 +99,38 @@ export function GraphCanvas({
   const animationRef = useRef<number | null>(null);
   const dragRef = useRef<{ pointerId: number; lastX: number; lastY: number; moved: boolean; hit: Hit | null } | null>(null);
   const hoverIdRef = useRef<string | null>(null);
+  const paintRef = useRef<() => void>(() => undefined);
+  const frameRef = useRef<number | null>(null);
   const fittedSignatureRef = useRef("");
   const [size, setSize] = useState({ width: 900, height: compact ? 280 : 520 });
-  const [camera, setCamera] = useState<GraphCamera>({ x: 0, y: 0, scale: 1 });
-  const [hoverId, setHoverId] = useState<string | null>(null);
 
-  const graph = useMemo(() => {
-    const normalized = normalizeGraph(nodes, edges, membership ?? new Map());
-    return {
-      nodes: layoutGraph(normalized.nodes, normalized.edges, layoutMode),
-      edges: normalized.edges,
-    };
-  }, [edges, layoutMode, membership, nodes]);
+  // A new layout starts from where the previous one of the same mode left
+  // each node, so narrowing a filter settles the picture instead of
+  // redrawing it from scratch. The previous layout is kept in state and
+  // replaced during render, the way React stores what an earlier render saw.
+  const [laidOut, setLaidOut] = useState<{
+    nodes: Record<string, unknown>[];
+    edges: Record<string, unknown>[];
+    layoutMode: LayoutMode;
+    membership: Map<string, Set<string>> | undefined;
+    graph: Layout;
+  } | null>(null);
+  let graph: Layout;
+  if (
+    laidOut &&
+    laidOut.nodes === nodes &&
+    laidOut.edges === edges &&
+    laidOut.layoutMode === layoutMode &&
+    laidOut.membership === membership
+  ) {
+    graph = laidOut.graph;
+  } else {
+    const normalized = normalizeGraph(nodes, edges, membership ?? NO_MEMBERSHIP);
+    const previous =
+      laidOut?.layoutMode === layoutMode ? new Map(laidOut.graph.nodes.map((node) => [node.id, node])) : undefined;
+    graph = { nodes: layoutGraph(normalized.nodes, normalized.edges, layoutMode, previous), edges: normalized.edges };
+    setLaidOut({ nodes, edges, layoutMode, membership, graph });
+  }
 
   const byId = useMemo(() => new Map(graph.nodes.map((node) => [node.id, node])), [graph.nodes]);
   const maxDegree = useMemo(() => Math.max(1, ...graph.nodes.map((node) => node.degree)), [graph.nodes]);
@@ -125,10 +157,24 @@ export function GraphCanvas({
     return nHopNodeIds(visibleEdges, selectionSeeds(selectedId, visibleEdges), focusDepth);
   }, [focusDepth, selectedId, visibleEdges]);
 
-  const applyCamera = useCallback((next: GraphCamera) => {
-    cameraRef.current = next;
-    setCamera(next);
+  // Several pointer or wheel events can land in one frame; they share one paint.
+  const requestPaint = useCallback(() => {
+    if (frameRef.current != null) {
+      return;
+    }
+    frameRef.current = requestAnimationFrame(() => {
+      frameRef.current = null;
+      paintRef.current();
+    });
   }, []);
+
+  const applyCamera = useCallback(
+    (next: GraphCamera) => {
+      cameraRef.current = next;
+      requestPaint();
+    },
+    [requestPaint],
+  );
 
   const stopAnimation = useCallback(() => {
     if (animationRef.current != null) {
@@ -145,11 +191,13 @@ export function GraphCanvas({
       const tick = (now: number) => {
         const t = Math.min(1, (now - started) / duration);
         const eased = easeInOut(t);
-        applyCamera({
+        // Already inside a frame: paint now rather than one frame later.
+        cameraRef.current = {
           x: from.x + (target.x - from.x) * eased,
           y: from.y + (target.y - from.y) * eased,
           scale: from.scale + (target.scale - from.scale) * eased,
-        });
+        };
+        paintRef.current();
         if (t < 1) {
           animationRef.current = requestAnimationFrame(tick);
         } else {
@@ -158,7 +206,7 @@ export function GraphCanvas({
       };
       animationRef.current = requestAnimationFrame(tick);
     },
-    [applyCamera, stopAnimation],
+    [stopAnimation],
   );
 
   const fitView = useCallback(
@@ -217,7 +265,13 @@ export function GraphCanvas({
   }, [animateCamera, byId, flashNonce, selectedId]);
 
   useEffect(() => {
-    return () => stopAnimation();
+    return () => {
+      stopAnimation();
+      if (frameRef.current != null) {
+        cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
+      }
+    };
   }, [stopAnimation]);
 
   useEffect(() => {
@@ -283,49 +337,62 @@ export function GraphCanvas({
     [byId, size.height, size.width, visibleEdges, visibleNodes],
   );
 
+  // What is drawn changed: rebuild the painter and paint at once. The camera
+  // and hover are read from refs, so moving either only asks for a frame.
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) {
-      return;
-    }
-    const context = canvas.getContext("2d");
-    if (!context) {
-      return;
-    }
-    const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
-    canvas.width = size.width * dpr;
-    canvas.height = size.height * dpr;
-    context.setTransform(dpr, 0, 0, dpr, 0, 0);
-    paintGraph(context, {
-      width: size.width,
-      height: size.height,
-      camera,
-      nodes: visibleNodes,
-      edges: visibleEdges,
-      byId,
-      selectedId,
-      hoverId,
-      colorMode,
-      maxDegree,
-      focusSet,
-      pathHighlight,
-    });
-    if (showMinimap) {
-      paintMinimap(minimapRef.current, {
-        camera,
-        nodes: visibleNodes,
+    paintRef.current = () => {
+      const canvas = canvasRef.current;
+      if (!canvas) {
+        return;
+      }
+      const camera = cameraRef.current;
+      canvas.dataset.zoom = camera.scale.toFixed(2);
+      const context = canvas.getContext("2d");
+      if (!context) {
+        return;
+      }
+      const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
+      const pixelWidth = size.width * dpr;
+      const pixelHeight = size.height * dpr;
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+      }
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      paintGraph(context, {
         width: size.width,
         height: size.height,
+        camera,
+        nodes: visibleNodes,
+        edges: visibleEdges,
+        byId,
+        selectedId,
+        hoverId: hoverIdRef.current,
         colorMode,
         maxDegree,
+        focusSet,
+        pathHighlight,
       });
+      if (showMinimap) {
+        paintMinimap(minimapRef.current, {
+          camera,
+          nodes: visibleNodes,
+          width: size.width,
+          height: size.height,
+          colorMode,
+          maxDegree,
+        });
+      }
+    };
+    if (frameRef.current != null) {
+      cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
     }
+    paintRef.current();
   }, [
     byId,
-    camera,
     colorMode,
     focusSet,
-    hoverId,
     maxDegree,
     pathHighlight,
     selectedId,
@@ -386,7 +453,7 @@ export function GraphCanvas({
     const nextId = hit?.id ?? null;
     if (hoverIdRef.current !== nextId) {
       hoverIdRef.current = nextId;
-      setHoverId(nextId);
+      requestPaint();
     }
     onHover?.(
       hit
@@ -420,8 +487,10 @@ export function GraphCanvas({
     if (dragRef.current) {
       return;
     }
-    hoverIdRef.current = null;
-    setHoverId(null);
+    if (hoverIdRef.current !== null) {
+      hoverIdRef.current = null;
+      requestPaint();
+    }
     onHover?.(null);
   }
 
@@ -527,7 +596,6 @@ export function GraphCanvas({
         onDoubleClick={onDoubleClick}
         onKeyDown={onKeyDown}
         data-testid="graph-canvas"
-        data-zoom={camera.scale.toFixed(2)}
         aria-label={`Graph canvas, ${visibleNodes.length} entities. Scroll to zoom, drag to pan. Plus and minus zoom, 0 fits the view, arrows pan, brackets move the selection. Shift-click two entities to find a path.`}
       />
       {!empty ? (
@@ -569,7 +637,7 @@ export function GraphCanvas({
       ) : null}
     </div>
   );
-}
+});
 
 function nodeBounds(nodes: LayoutNode[]) {
   let minX = Infinity;
