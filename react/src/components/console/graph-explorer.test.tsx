@@ -47,14 +47,16 @@ const dataset = {
 
 let root: Root;
 let container: HTMLDivElement;
+let focus: Array<{ nodes: readonly unknown[] }> = [];
 
 beforeEach(async () => {
   vi.useFakeTimers();
   canvas.renders = 0;
+  focus = [];
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
-  await act(async () => root.render(<GraphExplorer dataset={dataset} />));
+  await act(async () => root.render(<GraphExplorer dataset={dataset} onFocusChange={(next) => focus.push(next)} />));
 });
 
 afterEach(() => {
@@ -74,12 +76,14 @@ function typeSearch(value: string) {
 }
 
 describe("the graph explorer", () => {
-  it("filters the canvas once typing settles, not on every keystroke", () => {
+  it("lays out the canvas once typing settles, but narrows the focus at once", () => {
     expect(canvas.props!.nodes).toHaveLength(3);
     const input = typeSearch("Bi");
     typeSearch("Birch");
     expect(input.value).toBe("Birch");
     expect(canvas.props!.nodes).toHaveLength(3);
+    // The Data tables and Export read the focus, so they follow every keystroke.
+    expect(focus.at(-1)!.nodes).toHaveLength(1);
     act(() => vi.advanceTimersByTime(250));
     expect(canvas.props!.nodes.map((node) => node.id)).toEqual(["b"]);
   });

@@ -175,7 +175,7 @@ export function GraphExplorer({
   const settledSearch = useDebouncedValue(search, SEARCH_DEBOUNCE_MS);
   const filters: GraphFilters = useMemo(
     () => ({
-      search: settledSearch,
+      search,
       nodeTypes,
       relationTypes,
       communityIds,
@@ -186,7 +186,7 @@ export function GraphExplorer({
       // the canvas is capped below.
       limit: Number.POSITIVE_INFINITY,
     }),
-    [settledSearch, nodeTypes, relationTypes, communityIds, confidence, includeIsolates, includeClaimed],
+    [search, nodeTypes, relationTypes, communityIds, confidence, includeIsolates, includeClaimed],
   );
   const claimedCount = useMemo(() => dataset.edges.filter(isClaimed).length, [dataset.edges]);
   const filtered = useMemo(() => filterGraph(dataset, filters), [dataset, filters]);
@@ -204,10 +204,20 @@ export function GraphExplorer({
     }
     return hopNeighborhood(filtered.nodes, filtered.edges, selectedId);
   }, [filtered, selectedId, showNeighborhood]);
+  // Filtering is cheap and follows every keystroke, so the Data tables and
+  // Export always carry what is typed. Laying out is not: while typing the
+  // canvas keeps the graph of the last settled search and catches up once
+  // typing pauses.
+  const [drawnGraph, setDrawnGraph] = useState(focusedGraph);
+  const typing = search !== settledSearch;
+  if (!typing && drawnGraph !== focusedGraph) {
+    setDrawnGraph(focusedGraph);
+  }
+  const canvasSource = typing ? drawnGraph : focusedGraph;
   const canvasLimit = focused ? CANVAS_NODE_LIMIT : OVERVIEW_NODE_LIMIT;
   const canvas = useMemo(
-    () => capGraph(focusedGraph.nodes, focusedGraph.edges, canvasLimit),
-    [canvasLimit, focusedGraph.edges, focusedGraph.nodes],
+    () => capGraph(canvasSource.nodes, canvasSource.edges, canvasLimit),
+    [canvasLimit, canvasSource.edges, canvasSource.nodes],
   );
   const pathHighlight = useMemo(() => {
     if (pathEndpoints.length !== 2) {
@@ -325,7 +335,7 @@ export function GraphExplorer({
     (includeIsolates ? 0 : 1) +
     (includeClaimed ? 0 : 1);
   const scopeStat =
-    focusedGraph.nodes.length > 0
+    canvasSource.nodes.length > 0
       ? `${canvas.nodes.length.toLocaleString()} of ${canvas.totalNodes.toLocaleString()} entities · ${canvas.edges.length.toLocaleString()} ${
           canvas.edges.length === 1 ? "relation" : "relations"
         }${showNeighborhood && selectedId ? " in the selected neighborhood" : ""}`
