@@ -12,7 +12,7 @@
  * compared: a chunk's text changes with any line in it, and two parses of one
  * file differ in a few lines on many pages - the file's own location, and the
  * reader model's description of each picture, worded afresh at each reading -
- * which leaves copies sharing as few as half their chunks. Those lines are
+ * which leaves copies sharing as few as four in five of their chunks. Those lines are
  * left out, since they say where a file is and how a picture was read, not
  * what the document says.
  *
