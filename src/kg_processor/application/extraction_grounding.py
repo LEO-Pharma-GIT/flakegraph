@@ -292,6 +292,26 @@ def ocr_tolerant_surface_spans(source: str, surfaces: list[str]) -> list[tuple[i
     return sorted({span for surface in surfaces for span in _ocr_tolerant_spans(source, surface)})
 
 
+@dataclass(frozen=True)
+class OcrTolerantTextIndex:
+    """One source chunk read once into the OCR-tolerant view, for repeated lookups."""
+
+    source: str
+    view: _CompactText
+
+
+def build_ocr_tolerant_text_index(source: str) -> OcrTolerantTextIndex:
+    """Read one source chunk into the view ``ocr_tolerant_surface_spans`` compares against."""
+
+    return OcrTolerantTextIndex(source, _compact_text(source))
+
+
+def indexed_ocr_tolerant_surface_occurs(index: OcrTolerantTextIndex, surfaces: list[str]) -> bool:
+    """``ocr_tolerant_surface_occurs`` against a prebuilt index, stopping at the first hit."""
+
+    return any(_ocr_tolerant_spans(index.source, surface, index.view) for surface in surfaces)
+
+
 def _surface_spans_from_index(
     index: SurfaceTextIndex,
     surfaces: list[str],
@@ -838,7 +858,9 @@ def _compact_text(text: str) -> _CompactText:
     return _CompactText("".join(characters), tuple(breaks), tuple(kept_starts), tuple(kept_ends))
 
 
-def _ocr_tolerant_spans(source: str, surface: str) -> list[tuple[int, int]]:
+def _ocr_tolerant_spans(
+    source: str, surface: str, view: _CompactText | None = None
+) -> list[tuple[int, int]]:
     """Source spans where a name or quote reads OCR-tolerantly, as exact offsets.
 
     Letters and digits are compared without what stands between them, and one
@@ -846,13 +868,15 @@ def _ocr_tolerant_spans(source: str, surface: str) -> list[tuple[int, int]]:
     Guards keep this from finding what is not there: spaces may differ only in
     a surface of six letters and digits, a character may be misread only in one
     of five, and a match may not begin or end inside a longer word unless the
-    text there is glued (see ``_edges_hold``).
+    text there is glued (see ``_edges_hold``). ``view`` is the source's view
+    when the caller has already read it.
     """
 
     wanted = _compact_text(surface)
     if len(wanted.text) < _MIN_CONFUSABLE_CHARACTERS:
         return []
-    view = _compact_text(source)
+    if view is None:
+        view = _compact_text(source)
     budget = -(-len(wanted.text) // _CHARACTERS_PER_CONFUSION)
     spans: list[tuple[int, int]] = []
     pattern = (

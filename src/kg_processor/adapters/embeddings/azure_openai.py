@@ -12,8 +12,10 @@ from kg_processor.ports.embeddings import EMBEDDING_TIMEOUT_SECONDS, EmbedOption
 class AzureOpenAIEmbeddingProvider(OpenAICompatibleEmbeddingProvider):
     """Embeds text through an Azure OpenAI deployment endpoint."""
 
-    def __init__(self, endpoint: str, api_key: str, api_version: str) -> None:
-        super().__init__(endpoint, api_key)
+    def __init__(
+        self, endpoint: str, api_key: str, api_version: str, *, concurrency: int = 1
+    ) -> None:
+        super().__init__(endpoint, api_key, concurrency=concurrency)
         self.api_version = api_version
 
     def _post_embeddings(

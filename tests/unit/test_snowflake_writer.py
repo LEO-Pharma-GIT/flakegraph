@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 from snowflake_fakes import CONFIG, FakeConnection, FakeCursor, sample_batch
 
+from kg_processor.adapters.writers import snowflake_direct
 from kg_processor.adapters.writers.snowflake_direct import (
+    TABLE_COLUMNS,
     ColumnSpec,
     SnowflakeDirectWriter,
     build_edge_reconciliation_statements,
     build_merge_statement,
+    build_merge_statements,
     build_node_reconciliation_statements,
     build_reindex_delete_statements,
     build_snowflake_rows,
@@ -371,3 +375,108 @@ def test_direct_writer_releases_the_session_when_no_cursor_can_be_opened() -> No
         writer.write(sample_batch())
 
     assert connection.closed
+
+
+def _source_expressions(sql: str) -> list[str]:
+    """The cast expressions of a MERGE source, one per column, without their aliases."""
+
+    select = sql.split("USING (SELECT ", 1)[1].split(" FROM VALUES ", 1)[0].split(") source", 1)[0]
+    return re.split(r" AS [A-Z_]+(?:, |$)", select)[:-1]
+
+
+def test_multi_row_merge_binds_and_casts_exactly_as_one_merge_per_row() -> None:
+    """Every row of every table binds the same values under the same casts and actions."""
+
+    batch = sample_batch().model_copy(update={"write_scope": "file_batch"})
+    for table_name, rows in build_snowflake_rows(batch).items():
+        if not rows:
+            continue
+        columns = TABLE_COLUMNS[table_name]
+        preserve = snowflake_direct.preserved_columns(batch, table_name)
+        ((sql, params),) = build_merge_statements(table_name, rows, columns, 2, preserve)
+
+        assert sql.count("(" + ", ".join("?" for _ in columns) + ")") == len(rows)
+        casts = _source_expressions(sql)
+        bound = iter(params)
+        for row in rows:
+            single_sql, single_params = build_merge_statement(
+                table_name, row, columns, 2, preserve_on_match=preserve
+            )
+            assert single_sql.split(" source ON ", 1)[1] == sql.split(" source ON ", 1)[1]
+            single = iter(single_params)
+            for index, (column, expression) in enumerate(
+                zip(columns, _source_expressions(single_sql), strict=True), start=1
+            ):
+                value = next(bound)
+                if expression == "NULL":
+                    assert value is None
+                    continue
+                assert casts[index - 1].replace(f"column{index}", "?") == expression
+                assert value == next(single), (table_name, column.name)
+
+
+def test_multi_row_merge_casts_vectors_to_the_configured_width() -> None:
+    rows: list[dict[str, object]] = [
+        {"ID": "node_1", "TYPES": ["PERSON"], "EMBEDDING": [0.1, 0.2]},
+        {"ID": "node_2", "TYPES": None, "EMBEDDING": None},
+    ]
+    columns = (ColumnSpec("ID"), ColumnSpec("TYPES", "array"), ColumnSpec("EMBEDDING", "vector"))
+
+    ((sql, params),) = build_merge_statements("KG_NODE", rows, columns, 1024)
+
+    assert sql.startswith(
+        "MERGE INTO KG_NODE target USING (SELECT column1 AS ID, "
+        "PARSE_JSON(column2)::ARRAY AS TYPES, "
+        "PARSE_JSON(column3)::VECTOR(FLOAT, 1024) AS EMBEDDING "
+        "FROM VALUES (?, ?, ?), (?, ?, ?)) source ON target.ID = source.ID "
+    )
+    assert params == ["node_1", '["PERSON"]', "[0.1,0.2]", "node_2", None, None]
+
+
+def test_multi_row_merge_chunks_keep_order_and_apply_a_repeated_id_after_its_first_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(snowflake_direct, "MERGE_MAX_ROWS", 3)
+    monkeypatch.setattr(snowflake_direct, "MERGE_MAX_BOUND_CHARACTERS", 40)
+    columns = (ColumnSpec("ID"), ColumnSpec("TEXT"))
+    rows = [
+        {"ID": "a", "TEXT": "one"},
+        {"ID": "b", "TEXT": "two"},
+        {"ID": "a", "TEXT": "again"},
+        {"ID": "c", "TEXT": "x" * 30},
+        {"ID": "d", "TEXT": "y" * 30},
+        {"ID": "e", "TEXT": "f"},
+        {"ID": "f", "TEXT": "g"},
+        {"ID": "g", "TEXT": "h"},
+    ]
+
+    statements = build_merge_statements("KG_PAGE", rows, columns, 2)
+
+    assert [params[::2] for _sql, params in statements] == [
+        ["a", "b"],
+        ["a", "c"],
+        ["d", "e", "f"],
+        ["g"],
+    ]
+    assert [value for _sql, params in statements for value in params] == [
+        value for row in rows for value in row.values()
+    ]
+
+
+def test_direct_writer_sends_one_merge_per_table_chunk_not_per_row() -> None:
+    batch = sample_batch()
+    nodes = [
+        batch.nodes[0].model_copy(update={"id": f"node_{index:04d}"}) for index in range(2_500)
+    ]
+    connection = FakeConnection()
+    SnowflakeDirectWriter(
+        CONFIG, embedding_dimension=2, connector_factory=lambda **_: connection
+    ).write(batch.model_copy(update={"nodes": nodes}))
+
+    node_merges = [
+        params or []
+        for sql, params in connection.cursor_instance.executed
+        if sql.startswith("MERGE INTO KG_NODE target USING (SELECT column1")
+    ]
+    columns = len(TABLE_COLUMNS["KG_NODE"])
+    assert [len(params) // columns for params in node_merges] == [1_000, 1_000, 500]

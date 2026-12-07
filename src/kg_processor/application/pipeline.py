@@ -542,14 +542,15 @@ class KgProcessorPipeline:
         """
 
         ontology = self._ontology()
+        llm = self._cached_graph_llm()
         observations = extract_entity_observations(
             prepared.chunks,
-            self._graph_llm(),
+            llm,
             self.settings.graph,
             ontology.extraction,
             self.settings.llm.model,
             self.settings.llm.timeout_seconds,
-            entity_extractor=self.entity_extractor,
+            entity_extractor=_bind_extractor(self.entity_extractor, llm),
             document_context_entities=prepared.document_context_entities,
         )
         _note_discarded_windows(observations.trace, prepared.file_ids)
@@ -580,16 +581,17 @@ class KgProcessorPipeline:
         """
 
         ontology = self._ontology()
+        llm = self._cached_graph_llm()
         observations = extract_relation_observations(
             prepared.chunks,
             document_entities,
-            self._graph_llm(),
+            llm,
             self.settings.graph,
             ontology.extraction,
             self.settings.llm.model,
             self.settings.llm.timeout_seconds,
-            relation_extractor=self.relation_extractor,
-            relation_verifier=self.relation_verifier,
+            relation_extractor=_bind_extractor(self.relation_extractor, llm),
+            relation_verifier=_bind_extractor(self.relation_verifier, llm),
             dataset_columns={file_id: dataset_columns or [] for file_id in prepared.file_ids},
             document_openings=document_openings or {},
         )
@@ -691,7 +693,7 @@ class KgProcessorPipeline:
         self._embed_chunks_with_progress(chunks, embed_options)
         extraction = resolve_extraction_observations(
             observations,
-            self._graph_llm(),
+            self._cached_graph_llm(),
             self.embeddings,
             embed_options,
             self.settings.graph,
@@ -843,6 +845,16 @@ class KgProcessorPipeline:
         if not isinstance(self.llm, StructuredCompletionProvider):
             raise ValueError("distributed extraction requires strict structured completion")
         return self.llm
+
+    def _cached_graph_llm(self) -> LlmProvider:
+        """Return the strict graph LLM behind the durable per-call cache.
+
+        A distributed window that loses its lease, or a finalize retried after
+        resolution, then replays the calls that already succeeded.
+        """
+
+        self._graph_llm()
+        return self._cached_llm()
 
     def _list_files_with_progress(self) -> tuple[list[InputFile], dict[str, Any]]:
         file_source_started = perf_counter()

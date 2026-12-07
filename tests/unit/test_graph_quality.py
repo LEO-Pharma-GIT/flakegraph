@@ -1,6 +1,10 @@
 from __future__ import annotations
 
-from kg_processor.application.graph_quality import evaluate_graph_quality_rows
+from kg_processor.application.graph_quality import (
+    evaluate_graph_quality,
+    evaluate_graph_quality_rows,
+)
+from kg_processor.domain.graph import GraphEdge, GraphNode
 from kg_processor.domain.ontology import (
     EntityTypeDefinition,
     OntologyProfile,
@@ -173,3 +177,46 @@ def test_hybrid_ontology_allows_grounded_open_predicates_but_enforces_known_rule
 
     assert not ontology_check.ok
     assert ontology_check.count == 2
+
+
+def test_model_quality_gate_matches_the_full_row_dump() -> None:
+    """Handing embeddings over undumped decides every check as the full dump did."""
+
+    nodes = [
+        GraphNode(
+            id=f"node_{index}",
+            graph_id="graph",
+            normalized_name=f"widget {index}",
+            name=f"Widget {index}",
+            primary_type="PRODUCT",
+            types=["PRODUCT"],
+            description="A widget.",
+            embedding=embedding,
+        )
+        for index, embedding in enumerate([[0.1, 0.2], [0.3], None])
+    ]
+    edges = [
+        GraphEdge(
+            id="edge_0",
+            graph_id="graph",
+            source_node_id="node_0",
+            target_node_id="node_1",
+            relation_type="PART_OF",
+            description="Widget 0 is part of Widget 1.",
+            weight=1.0,
+            source_file_id="file",
+            source_chunk_ids=["chunk"],
+            embedding=[0.5, 0.6, 0.7],
+        )
+    ]
+
+    result = evaluate_graph_quality(nodes, edges, [], 2)
+
+    assert result == evaluate_graph_quality_rows(
+        [node.model_dump(mode="json") for node in nodes],
+        [edge.model_dump(mode="json") for edge in edges],
+        [],
+        2,
+    )
+    failed = {check.name for check in result.checks if not check.ok}
+    assert {"node_embedding_dimensions", "edge_embedding_dimensions"} <= failed

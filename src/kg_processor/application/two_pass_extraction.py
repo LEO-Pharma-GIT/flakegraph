@@ -13,11 +13,11 @@ from typing import Any
 from kg_processor.application.bibliography import is_reference_text
 from kg_processor.application.entity_resolution import resolve_entity_mentions
 from kg_processor.application.extraction_grounding import (
+    build_ocr_tolerant_text_index,
     build_surface_text_index,
+    indexed_ocr_tolerant_surface_occurs,
     indexed_surface_occurs,
-    ocr_tolerant_surface_occurs,
     sentence_spans,
-    surface_occurs,
     surface_spans,
 )
 from kg_processor.application.extraction_results import dedupe_extraction_result
@@ -1675,19 +1675,20 @@ def _entities_grounded_in_window(
     occurrence keeps the broader inventory grounded without exposing unrelated
     document entities to the relation model. A name that occurs only as OCR
     printed it - the way an ``ocr_tolerant`` mention was grounded - counts too,
-    so such an entity can still take part in relations.
+    so such an entity can still take part in relations. Each chunk is read once
+    into both views rather than once per entity.
     """
 
+    exact = [build_surface_text_index(chunk.content) for chunk in window.chunks]
+    tolerant = [build_ocr_tolerant_text_index(chunk.content) for chunk in window.chunks]
     return [
         entity
         for entity in entities
         if entity.is_document_context
+        or any(indexed_surface_occurs(index, [entity.name, *entity.aliases]) for index in exact)
         or any(
-            surface_occurs(chunk.content, [entity.name, *entity.aliases]) for chunk in window.chunks
-        )
-        or any(
-            ocr_tolerant_surface_occurs(chunk.content, [entity.name, *entity.aliases])
-            for chunk in window.chunks
+            indexed_ocr_tolerant_surface_occurs(index, [entity.name, *entity.aliases])
+            for index in tolerant
         )
     ]
 
