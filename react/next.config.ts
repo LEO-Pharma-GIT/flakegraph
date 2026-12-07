@@ -74,9 +74,10 @@ const nextConfig: NextConfig = {
     ],
   },
   outputFileTracingExcludes: {
+    // Next's own server trace, which is where sharp (its image optimizer)
+    // comes in: the trace takes both libcs' builds.
+    "next-server": [musl ? "**/@img/sharp-*linux-*/**" : "**/@img/sharp-*linuxmusl-*/**"],
     "/**": [
-      // The other libc's sharp (Next's image optimizer); the trace takes both.
-      musl ? "./node_modules/@img/sharp-*linux-*/**" : "./node_modules/@img/sharp-*linuxmusl-*/**",
       // Server code is bundled, yet the trace still copies sources, tests and
       // fixtures from beside the files the server reads at run time.
       "./src/**/*.{ts,tsx,json}",
