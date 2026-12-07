@@ -38,6 +38,7 @@ import { documentRecords, ORGANIZATION_ROLES, renderRecord } from "./card-record
 import { selectDocuments } from "./select-documents";
 import { CATALOGUE_GROUPS, findDocuments, queryCatalogue, recordedRole, renderCards, renderCatalogueQuery } from "./catalogue";
 import { spansDocuments, type QuestionScope } from "./question-scope";
+import { FOLLOW_UP_CALL } from "./absence-check";
 import {
   PER_DOCUMENT_CONTEXT_CHAR_LIMIT,
   PER_DOCUMENT_MAX_DOCUMENTS,
@@ -289,7 +290,12 @@ Use it whenever a question counts, lists or ranks documents by such a field - ho
 
 Use it whenever the answer spans documents: comparing them, listing or counting the ones that found or did something, or "which/all/every" questions. One search across all documents favours a few of them; this reads each separately. Pass documentIds from findDocuments or searchPassages, or omit them to read the documents whose cards and passages best match the question (up to ${PER_DOCUMENT_MAX_DOCUMENTS}). Read the whole set in one call - never split it into batches - and follow up only on the documents it could not read. Your answer must then account for every document that bears on the question.`,
       inputSchema: z.object({
-        question: z.string().min(1).describe("The question each document is read for, as the user asked it."),
+        question: z
+          .string()
+          .min(1)
+          .describe(
+            "The question each document is read for, as the user asked it: copy its rules - what counts, what is included or left out, which dates, places or groups - word for word, never restated. The reader also sees the user's own question, and its words decide.",
+          ),
         query: z.string().optional().describe("Words to find each document's relevant passages; defaults to the question."),
         documentIds: z.array(z.string().min(1)).max(PER_DOCUMENT_MAX_DOCUMENTS).optional(),
       }),
@@ -304,7 +310,7 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
         if (scoped.mismatch) {
           return structuredObservation("GRAPH_DOCUMENT_SCOPE_MISMATCH", scoped.mismatch);
         }
-        const words = query?.trim() || question;
+        const words = query?.trim() || readingWords(session.question?.asked, worded);
         // A question that spans documents always gets the pipeline's own
         // selection. Documents the model names are read too, first, but never
         // instead: a model that picks a few from the catalogue would otherwise
@@ -314,10 +320,14 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
           ? findDocuments(session.dataset, { documentIds: scoped.documentIds, limit: PER_DOCUMENT_MAX_DOCUMENTS }).cards
           : [];
         const askerScoped = Boolean(session.scope?.documentIds?.length);
+        // A call the agent makes itself, for documents an answer gave up on
+        // without reading (absence-check.ts), reads those and no others: the
+        // question's own selection, if it has one, was read already.
+        const followUp = Boolean(options?.toolCallId?.startsWith(FOLLOW_UP_CALL)) && picked.length > 0;
         // Naming several documents is the model's own word that the question spans them, whatever it was classified as.
         const spans = session.question?.scope ? spansDocuments(session.question.scope) || picked.length > 1 : !picked.length;
         const selection =
-          !askerScoped && (spans || !picked.length)
+          !askerScoped && !followUp && (spans || !picked.length)
             ? await selectDocuments({
                 dataset: session.dataset,
                 question,
@@ -476,6 +486,8 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
           // Why each unread document could not be read, for diagnosis; the model reads only the text.
           unread: findings.flatMap((finding) => (finding.failure ? [{ documentId: finding.documentId, reason: finding.failure.slice(0, 300) }] : [])),
           documentIds: findings.filter((finding) => finding.relevant).map((finding) => finding.documentId),
+          // Every document read, bearing on the question or not: what an answer may say it found nothing in.
+          readDocumentIds: findings.map((finding) => finding.documentId),
           // Added to the answer after it is written; the model reads only the text.
           studies: studyFindings(findings),
         };
@@ -741,7 +753,14 @@ Each column comes with its table id, role (dimension, flag, measure, weight, ide
         if (result.tables.length === 0) {
           return structuredObservation("GRAPH_EMPTY_RESULT", { query, tool: "findDataColumns" });
         }
-        return { text: result.text, documentIds: result.tables.map((table) => table.documentId) };
+        return {
+          text: result.text,
+          documentIds: result.tables.map((table) => table.documentId),
+          // The documents of each table's study or subject, which an answer that finds no figure in the table should read.
+          linkedDocumentIds: [...new Set(result.tables.flatMap((table) => data.links.documents.get(table.id) ?? []))].filter(
+            (id) => !dataScopeIds || dataScopeIds.includes(id),
+          ),
+        };
       },
     }),
     queryDataTable: tool({
@@ -942,14 +961,27 @@ export type AskTools = ReturnType<typeof createAskTools>;
 
 /**
  * The question each document is read for: as the user asked it, with the
- * model's wording when that differs. A rewording can drop what the asker said
- * - which studies, groups or sources they mean - and documents are then
- * screened and read for less than was asked; a follow-up, in turn, needs the
- * conversation the model's wording resolves.
+ * model's wording when that differs, marked as the agent's focus. A rewording
+ * can drop what the asker said - which studies, groups or sources they mean -
+ * and documents are then screened and read for less than was asked; it can
+ * also restate a rule - "an explicit date" as "dated that year", "findings for
+ * a market" as "reports on that market alone" - so that readers count what the
+ * asker left out or leave out what they meant to count. So the asker's words
+ * come first and set the rules, and the model's say only where to look; a
+ * follow-up, in turn, needs the conversation the model's wording resolves.
  */
 export function readingQuestion(asked: string | undefined, worded: string): string {
   const own = asked?.trim();
-  return !own || own === worded.trim() ? worded : `${own}\n(${worded.trim()})`;
+  return !own || own === worded.trim()
+    ? worded
+    : `${own}\n\nThe agent's focus for each document: ${worded.trim()}\n` +
+        "The question as asked above sets what counts, what is included and what is left out, in its own words; where the agent's wording states one of those rules otherwise, follow the question as asked.";
+}
+
+/** The words a document's passages are searched with when the model gives none: the asked question's and the model's, without the note that tells them apart. */
+export function readingWords(asked: string | undefined, worded: string): string {
+  const own = asked?.trim();
+  return !own || own === worded.trim() ? worded : `${own}\n${worded.trim()}`;
 }
 
 /** Passages packed into sections of one reading's size, at most the sections a document may add. */
