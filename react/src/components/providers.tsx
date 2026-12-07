@@ -6,7 +6,7 @@ import { createTRPCReact } from "@trpc/react-query";
 import { NuqsAdapter } from "nuqs/adapters/next/app";
 import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
-import superjson from "superjson";
+import { transformer } from "@/lib/transformer";
 import type { AppRouter } from "@/server/trpc/router";
 import type { RuntimeMode } from "@/server/protocol/schema";
 import { Toaster } from "@/components/ui/sonner";
@@ -43,7 +43,7 @@ export function shouldRetry(failureCount: number, error: unknown): boolean {
 
 const linkOptions = {
   url: "/api/trpc",
-  transformer: superjson,
+  transformer,
   headers() {
     const runtime = getRuntimeHeader();
     return runtime ? { "x-flakegraph-runtime": runtime } : {};
