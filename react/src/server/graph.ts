@@ -96,27 +96,59 @@ async function readLocalGraph(directory: string, options: GraphLoadOptions): Pro
   // Every row is read so the review sample is the best-connected part of the
   // graph rather than whichever rows the writer happened to put first; vector
   // columns are dropped at the reader, which is what makes that affordable.
-  const [allNodes, nodeCount] = await readTable(directory, "nodes", Number.MAX_SAFE_INTEGER);
-  const [allEdges, edgeCount] = await readTable(directory, "edges", Number.MAX_SAFE_INTEGER);
+  const retrieval = options.purpose === "retrieval";
+  const limits = retrieval
+    ? { nodes: Number.MAX_SAFE_INTEGER, edges: Number.MAX_SAFE_INTEGER, communities: Number.MAX_SAFE_INTEGER, evidence: Number.MAX_SAFE_INTEGER }
+    : GRAPH_REVIEW_ROW_LIMITS;
+  // The tables do not depend on one another, so they are read together.
+  const none = Promise.resolve<Record<string, unknown>[]>([]);
+  const [
+    [allNodes, nodeCount],
+    [allEdges, edgeCount],
+    [communities, communityCount],
+    findings,
+    [allEvidence, evidenceCount],
+    documents,
+    // The values each relation states live on its observations; the review
+    // reads them on the edge they describe.
+    observations,
+    chunks,
+    discardedWindows,
+    rejectedRecords,
+    failedDocuments,
+    runReport,
+    graphMetrics,
+    blocks,
+    dataTables,
+    dataColumns,
+  ] = await Promise.all([
+    readTable(directory, "nodes", Number.MAX_SAFE_INTEGER),
+    readTable(directory, "edges", Number.MAX_SAFE_INTEGER),
+    readTable(directory, "communities", limits.communities),
+    readOptionalTable(directory, "community_findings"),
+    readTable(directory, "evidence", Number.MAX_SAFE_INTEGER),
+    readOptionalTable(directory, "documents"),
+    readOptionalTable(directory, "edge_observations", ["edge_id", "quantities", "proposed_relation_type"]),
+    readOptionalTable(directory, "chunks"),
+    readOptionalTable(directory, "discarded_windows"),
+    readOptionalTable(directory, "rejected_records"),
+    readOptionalTable(directory, "failed_documents"),
+    readJsonObject(path.join(directory, "run_report.json")),
+    readJsonObject(path.join(directory, "graph_metrics.json")),
+    retrieval ? readOptionalTable(directory, "blocks", STRUCTURED_BLOCK_COLUMNS) : none,
+    retrieval ? readOptionalTable(directory, "data_tables") : none,
+    retrieval ? readOptionalTable(directory, "data_columns") : none,
+  ]);
   const nodeIds = new Set(allNodes.map((node) => String(node.id ?? "")));
   const joinedEdges = allEdges.filter(
     (edge) => nodeIds.has(String(edge.source_node_id ?? edge.source ?? "")) &&
       nodeIds.has(String(edge.target_node_id ?? edge.target ?? "")),
   );
-  const limits = options.purpose === "retrieval"
-    ? { nodes: Number.MAX_SAFE_INTEGER, edges: Number.MAX_SAFE_INTEGER, communities: Number.MAX_SAFE_INTEGER, evidence: Number.MAX_SAFE_INTEGER }
-    : GRAPH_REVIEW_ROW_LIMITS;
-  const sample = options.purpose === "retrieval"
+  const sample = retrieval
     ? { nodes: allNodes, edges: joinedEdges.length > 0 ? joinedEdges : allEdges }
     : capGraph(allNodes, joinedEdges.length > 0 ? joinedEdges : allEdges, GRAPH_REVIEW_ROW_LIMITS.nodes);
   const nodes = sample.nodes;
   const edges = sample.edges.slice(0, limits.edges);
-  const [communities, communityCount] = await readTable(
-    directory,
-    "communities",
-    limits.communities,
-  );
-  const findings = await readOptionalTable(directory, "community_findings");
   const findingsByCommunity = new Map<string, Record<string, unknown>[]>();
   for (const finding of findings) {
     const id = String(finding.community_id ?? "");
@@ -128,20 +160,7 @@ async function readLocalGraph(directory: string, options: GraphLoadOptions): Pro
     const rows = findingsByCommunity.get(String(community.id ?? ""));
     if (rows) community.findings = rows;
   }
-  const [allEvidence, evidenceCount] = await readTable(
-    directory,
-    "evidence",
-    Number.MAX_SAFE_INTEGER,
-  );
-  const evidence = options.purpose === "retrieval" ? allEvidence : reviewEvidence(allEvidence, nodes, edges, limits.evidence);
-  const documents = await readOptionalTable(directory, "documents");
-  // The values each relation states live on its observations; the review reads
-  // them on the edge they describe.
-  const observations = await readOptionalTable(directory, "edge_observations", [
-    "edge_id",
-    "quantities",
-    "proposed_relation_type",
-  ]);
+  const evidence = retrieval ? allEvidence : reviewEvidence(allEvidence, nodes, edges, limits.evidence);
   const quantitiesByEdge = edgeQuantities(observations);
   const statedByEdge = edgeStatedTypes(observations);
   for (const edge of edges) {
@@ -156,11 +175,6 @@ async function readLocalGraph(directory: string, options: GraphLoadOptions): Pro
       edge.stated_relation_types = stated;
     }
   }
-  const chunks = await readOptionalTable(directory, "chunks");
-  const discardedWindows = await readOptionalTable(directory, "discarded_windows");
-  const rejectedRecords = await readOptionalTable(directory, "rejected_records");
-  const failedDocuments = await readOptionalTable(directory, "failed_documents");
-  const runReport = await readJsonObject(path.join(directory, "run_report.json"));
   runReport.app_full_counts = {
     node: nodeCount,
     edge: edgeCount,
@@ -184,22 +198,21 @@ async function readLocalGraph(directory: string, options: GraphLoadOptions): Pro
     rejectedRecords,
     failedDocuments,
     runReport,
-    graphMetrics: await readJsonObject(path.join(directory, "graph_metrics.json")),
+    graphMetrics,
   };
-  if (options.purpose === "retrieval") {
+  if (retrieval) {
     // Table, chart and figure blocks, for tools that return a table's rows
     // rather than its rendering; their text is already in the chunks, so the
     // text column is not read. The chunk vectors stay on disk until a search
     // needs them: a graph asked nothing pays nothing for them.
-    const blocks = await readOptionalTable(directory, "blocks", STRUCTURED_BLOCK_COLUMNS);
     attachRetrievalSource(dataset, {
       directory,
       blocks: blocks.filter((block) => isStructuredBlockKind(block.kind)),
     });
     // The data files' tables, for questions answered by aggregating them.
     attachDataTableRows(dataset, {
-      tables: await readOptionalTable(directory, "data_tables"),
-      columns: await readOptionalTable(directory, "data_columns"),
+      tables: dataTables,
+      columns: dataColumns,
       values: parquetDataValues(path.join(directory, "data_values.parquet")),
     });
   }
