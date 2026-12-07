@@ -100,7 +100,11 @@ _PROVIDER_OCR_CACHE_FIELDS = {
 #     between records become a Section column, and spellings of one category
 #     merge.
 #   MinerU 2: HTML table blocks rendered as markdown tables with structure.
+#   fallback 1: an Office document the primary read any text from keeps that
+#     reading, however sparse its slides; only one without text goes to the
+#     secondary.
 OCR_PARSER_REVISIONS: dict[str, int] = {
+    "fallback": 1,
     "builtin_text": 9,
     "mineru_internal": 2,
     "mineru_api": 2,
