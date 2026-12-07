@@ -17,11 +17,13 @@ vi.mock("@/components/console/graph-canvas", () => ({
 }));
 vi.mock("@/components/providers", () => {
   const mutation = { useMutation: () => ({ mutate: () => undefined, isPending: false }) };
+  const workspaceCache = { prepareUpdate: () => undefined, apply: () => undefined };
   return {
     trpc: {
       useUtils: () => ({ workspace: { get: { invalidate: async () => undefined } } }),
       workspace: { perspective: mutation, promotePerspective: mutation },
     },
+    useWorkspaceCache: () => workspaceCache,
   };
 });
 
