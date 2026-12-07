@@ -57,6 +57,7 @@ import { LocalRuntime } from "./local";
 import { graphArtifactsExist, loadLocalGraph } from "../graph";
 import { readFleetProfile, type FleetProfile } from "../fleet";
 import { snapshotFromStatus } from "../fleet-status";
+import { fleetRunStatus } from "../fleet-run-status";
 
 
 export type { SnowflakePublishTarget } from "../protocol/runtime";
@@ -348,13 +349,8 @@ export class KubernetesRuntime implements ControlPlane {
   }
 
   /** `distributed status` for one run, read with the run's own configuration when the console has it. */
-  private async status(runId: string, configPath: string | null | undefined): Promise<Record<string, unknown> | null> {
-    const args = ["distributed", "status", "--run-id", runId];
-    if (configPath) {
-      args.push("--config", configPath);
-    }
-    const result = await runFlakegraph(args, { cwd: this.repositoryRoot });
-    return lastJsonObject(result.stdout);
+  private status(runId: string, configPath: string | null | undefined): Promise<Record<string, unknown> | null> {
+    return fleetRunStatus(runId, configPath, this.repositoryRoot);
   }
 
   getRun(runId: string): Effect.Effect<RunSnapshot, ControlPlaneError> {
@@ -810,25 +806,55 @@ export function createKubernetesRuntime(viewer: Viewer | null = null): Kubernete
   return new KubernetesRuntime(env.repositoryRoot, env.stateRoot, env.stubRuntimes, viewer);
 }
 
-async function readLiveCluster(namespace: string): Promise<ClusterSnapshot> {
-  return Promise.race([
-    readLiveClusterUnbound(namespace),
-    new Promise<ClusterSnapshot>((resolve) => {
-      setTimeout(() => {
-        resolve(emptyClusterSnapshot(namespace, ["Timed out waiting for the Kubernetes API"]));
-      }, 4_000);
-    }),
-  ]);
+/** How long one reading of the cluster serves every viewer polling it. */
+const CLUSTER_SNAPSHOT_MS = 7_500;
+const CLUSTER_TIMEOUT_MS = 4_000;
+const clusterSnapshots = new Map<string, { at: number; value: Promise<ClusterSnapshot> }>();
+type KubernetesClient = { core: import("@kubernetes/client-node").CoreV1Api; context: string };
+let kubernetesClient: Promise<KubernetesClient> | null = null;
+
+/**
+ * The cluster's nodes and the namespace's pods, read at most once per
+ * CLUSTER_SNAPSHOT_MS for every viewer: each fleet page polls this, and the
+ * answer is the same for all of them.
+ */
+function readLiveCluster(namespace: string): Promise<ClusterSnapshot> {
+  const hit = clusterSnapshots.get(namespace);
+  if (hit && Date.now() - hit.at < CLUSTER_SNAPSHOT_MS) {
+    return hit.value;
+  }
+  // Never rejects, so a failure is shared for as long as a reading would be.
+  const entry = { at: Number.POSITIVE_INFINITY, value: readLiveClusterUnbound(namespace) };
+  clusterSnapshots.set(namespace, entry);
+  void entry.value.then(() => {
+    entry.at = Date.now();
+  });
+  return entry.value;
 }
 
-async function readLiveClusterUnbound(namespace: string): Promise<ClusterSnapshot> {
-  try {
+/** One client for the process; a failure to configure it is retried on the next read. */
+function kubernetes(): Promise<KubernetesClient> {
+  kubernetesClient ??= (async () => {
     const k8s = await import("@kubernetes/client-node");
     const config = new k8s.KubeConfig();
     config.loadFromDefault();
-    const core = config.makeApiClient(k8s.CoreV1Api);
-    const nodes = await core.listNode();
-    const pods = await core.listNamespacedPod({ namespace });
+    return { core: config.makeApiClient(k8s.CoreV1Api), context: config.currentContext ?? "default" };
+  })();
+  kubernetesClient.catch(() => {
+    kubernetesClient = null;
+  });
+  return kubernetesClient;
+}
+
+async function readLiveClusterUnbound(namespace: string): Promise<ClusterSnapshot> {
+  // A slow API server is abandoned rather than raced: the requests are
+  // aborted and the timer is cleared either way.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CLUSTER_TIMEOUT_MS);
+  try {
+    const { core, context } = await kubernetes();
+    const options = abortedBy(controller.signal);
+    const [nodes, pods] = await Promise.all([core.listNode({}, options), core.listNamespacedPod({ namespace }, options)]);
     const nodeStatuses: NodeStatus[] = (nodes.items ?? []).map((node) => {
       const ready = (node.status?.conditions ?? []).some(
         (condition) => condition.type === "Ready" && condition.status === "True",
@@ -880,7 +906,7 @@ async function readLiveClusterUnbound(namespace: string): Promise<ClusterSnapsho
       };
     });
     return {
-      context: config.currentContext ?? "default",
+      context,
       namespace,
       nodesReady: annotatedNodes.filter((node) => node.ready).length,
       nodesTotal: annotatedNodes.length,
@@ -891,9 +917,29 @@ async function readLiveClusterUnbound(namespace: string): Promise<ClusterSnapsho
     };
   } catch (error) {
     return emptyClusterSnapshot(namespace, [
-      error instanceof Error ? error.message : "Kubernetes API is unavailable",
+      controller.signal.aborted
+        ? "Timed out waiting for the Kubernetes API"
+        : error instanceof Error
+          ? error.message
+          : "Kubernetes API is unavailable",
     ]);
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+/** Request options that hand the client's fetch an abort signal. */
+function abortedBy(signal: AbortSignal): import("@kubernetes/client-node").ConfigurationOptions {
+  const middleware: import("@kubernetes/client-node").Middleware = {
+    pre: async (context) => {
+      context.setSignal(signal);
+      return context;
+    },
+    post: async (context) => context,
+  };
+  // The object API is typed with observable middleware but wraps what it is
+  // given as promise middleware, which is what this is.
+  return { middleware: [middleware], middlewareMergeStrategy: "append" } as unknown as import("@kubernetes/client-node").ConfigurationOptions;
 }
 
 type PodLike = {

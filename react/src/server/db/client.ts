@@ -288,3 +288,68 @@ export async function finalizerPayload(runId: string): Promise<Record<string, un
   const payload = rows[0]?.payload;
   return payload && typeof payload === "object" && !Array.isArray(payload) ? (payload as Record<string, unknown>) : null;
 }
+
+// How many cleared failures a run's status lists, as `distributed status` does.
+const RESOLVED_FAILURE_LIMIT = 50;
+
+/** The rows `flakegraph distributed status` reads for one run (see `get_run_summary` in its PostgreSQL store). */
+export interface RunSummaryRows {
+  run: Record<string, unknown>;
+  counts: Record<string, unknown>[];
+  fleet: Record<string, unknown>[];
+  failedDocuments: number;
+  resolved: Record<string, unknown>[];
+}
+
+/**
+ * Read a run's bounded progress with the statements the CLI's status uses, in
+ * one read-only repeatable-read snapshot. Null for a run the store does not
+ * hold, or without a store.
+ */
+export async function runSummaryRows(runId: string): Promise<RunSummaryRows | null> {
+  const db = createDrizzle();
+  if (!db) {
+    return null;
+  }
+  return db.transaction(
+    async (tx) => {
+      const [run] = await tx.execute<Record<string, unknown>>(sql`SELECT * FROM flakegraph_run WHERE id = ${runId}`);
+      if (!run) {
+        return null;
+      }
+      const counts = await tx.execute<Record<string, unknown>>(sql`
+        SELECT stage, status, COUNT(*)::int AS task_count,
+          (COUNT(*) FILTER (
+            WHERE status = 'queued' AND remaining_dependencies = 0 AND available_at <= CURRENT_TIMESTAMP
+          ))::int AS ready_count,
+          MIN(started_at) AS started_at,
+          MAX(completed_at) AS completed_at,
+          MAX(updated_at) AS updated_at,
+          (jsonb_agg(progress_json ORDER BY progress_updated_at DESC)
+            FILTER (WHERE progress_json IS NOT NULL))->0 AS progress_json
+        FROM flakegraph_task
+        WHERE run_id = ${runId}
+        GROUP BY stage, status
+        ORDER BY stage, status`);
+      const fleet = await tx.execute<Record<string, unknown>>(sql`SELECT stage, config_digest FROM flakegraph_worker_fleet`);
+      // Only a succeeded task's outputs count: an attempt that wrote its
+      // artifact and then lost its lease left an orphan, not a record.
+      const [failed] = await tx.execute<Record<string, unknown>>(sql`
+        SELECT COALESCE(SUM(jsonb_array_length(artifact.metadata_json -> 'failed_documents')), 0)::int AS documents
+        FROM flakegraph_artifact AS artifact
+        JOIN flakegraph_task_output AS output ON output.artifact_id = artifact.id
+        JOIN flakegraph_task AS task ON task.id = output.task_id AND task.status = 'succeeded'
+        WHERE artifact.run_id = ${runId}
+          AND artifact.kind = 'extracted_document'
+          AND jsonb_typeof(artifact.metadata_json -> 'failed_documents') = 'array'`);
+      const resolved = await tx.execute<Record<string, unknown>>(sql`
+        SELECT task_id, stage, scope_id, attempts, error_json, failed_at, retried_at, (COUNT(*) OVER ())::int AS total
+        FROM flakegraph_task_failure
+        WHERE run_id = ${runId}
+        ORDER BY retried_at DESC, id DESC
+        LIMIT ${RESOLVED_FAILURE_LIMIT}`);
+      return { run, counts: [...counts], fleet: [...fleet], failedDocuments: Number(failed?.documents ?? 0), resolved: [...resolved] };
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}

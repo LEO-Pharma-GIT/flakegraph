@@ -145,6 +145,20 @@ describe("Snowflake visibility", () => {
     expect(listing.binds).toEqual(["O'BRIEN", "O'BRIEN", "RESEARCHERS"]);
   });
 
+  it("asks Snowflake for a viewer's roles once, however many requests arrive together", async () => {
+    const sql = new RecordingSql();
+    let lookups = 0;
+    const callerRoles = async () => {
+      lookups += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return ["RESEARCHERS"];
+    };
+    const planes = [1, 2, 3].map(() => runtime(sql, viewer("BOB"), { callerToken: "token", callerRoles }));
+    const viewers = await Promise.all(planes.map((plane) => Effect.runPromise(plane.viewer())));
+    expect(viewers.map((who) => who.roles)).toEqual([["RESEARCHERS"], ["RESEARCHERS"], ["RESEARCHERS"]]);
+    expect(lookups).toBe(1);
+  });
+
   it("shows an unidentified viewer only graphs nobody owns", async () => {
     const sql = new RecordingSql();
     await Effect.runPromise(runtime(sql, viewer("")).listRuns());
@@ -440,13 +454,14 @@ describe("Snowflake runs", () => {
     documents_completed: 0,
     documents_failed: 0,
     documents_pending: 5,
-    seconds_since_update: quietFor,
+    updated_epoch_ms: Date.now() - quietFor * 1000,
   });
+  const service = (status: string, runId = "run-1") => ({ name: serviceNameForJob(runId), status });
 
   it("notices a dead worker in the history, not only when the run is opened", async () => {
     const sql = new RecordingSql([
       ["FROM KG_JOB J", [runningRow(7_200)]],
-      ["SHOW SERVICES LIKE", [{ status: "FAILED" }]],
+      ["SHOW SERVICES LIKE", [service("FAILED")]],
       ["SELECT GRAPH_ID FROM KG_JOB", [{ graph_id: "graph-1" }]],
       OWNED_BY_ALICE,
     ]);
@@ -466,13 +481,66 @@ describe("Snowflake runs", () => {
   it("never writes a verdict onto someone else's quiet run", async () => {
     const sql = new RecordingSql([
       ["FROM KG_JOB J", [{ ...runningRow(7_200), file_status: "QUEUED", file_count: 5, stage: "queued" }]],
-      ["SHOW SERVICES LIKE", [{ status: "DONE" }]],
+      ["SHOW SERVICES LIKE", [service("DONE")]],
       ["SELECT GRAPH_ID FROM KG_JOB", [{ graph_id: "graph-1" }]],
       OWNED_BY_ALICE,
     ]);
     const snapshot = await Effect.runPromise(runtime(sql, viewer("BOB")).getRun("run-1"));
     expect(snapshot.status).toBe("failed");
     expect(sql.texts.some((text) => text.startsWith("UPDATE"))).toBe(false);
+  });
+
+  it("asks once for every quiet run's worker in a list, and keeps the answer for the next poll", async () => {
+    const quiet = (id: string) => ({ ...runningRow(7_200), id });
+    const sql = new RecordingSql([
+      ["FROM KG_JOB J", [quiet("run-1"), quiet("run-2"), quiet("run-3")]],
+      ["SHOW SERVICES LIKE", [service("RUNNING", "run-1"), service("FAILED", "run-2"), service("PENDING", "run-3")]],
+    ]);
+    const runs = await Effect.runPromise(runtime(sql).listRuns(10));
+    expect(runs.map((run) => run.status)).toEqual(["running", "failed", "running"]);
+    expect(sql.texts.filter((text) => text.startsWith("SHOW SERVICES"))).toEqual(["SHOW SERVICES LIKE 'FLAKEGRAPH_APP_%'"]);
+    await Effect.runPromise(runtime(sql, viewer("BOB")).listRuns(10));
+    expect(sql.texts.filter((text) => text.startsWith("SHOW SERVICES"))).toHaveLength(1);
+  });
+
+  it("reads the run list without the clock, so Snowflake can answer a repeat from its result cache", async () => {
+    const sql = new RecordingSql([["FROM KG_JOB J", [runningRow(3)]]]);
+    await Effect.runPromise(runtime(sql).listRuns(10));
+    await Effect.runPromise(runtime(sql).getRun("run-1"));
+    for (const text of sql.texts.filter((statement) => statement.includes("FROM KG_JOB J"))) {
+      expect(text).not.toMatch(/CURRENT_TIMESTAMP|SYSDATE|GETDATE/);
+      expect(text).toContain("::TIMESTAMP_LTZ");
+    }
+  });
+
+  it("shares one run list among a viewer's polls, and reads afresh after a change", async () => {
+    const sql = new RecordingSql([
+      ["FROM KG_JOB J", [runningRow(3)]],
+      ["SELECT GRAPH_ID FROM KG_JOB", [{ graph_id: "graph-1" }]],
+      OWNED_BY_ALICE,
+    ]);
+    const lists = () => sql.texts.filter((text) => text.includes("COUNT_IF")).length;
+    await Promise.all([Effect.runPromise(runtime(sql).listRuns(10)), Effect.runPromise(runtime(sql).listRuns(10))]);
+    await Effect.runPromise(runtime(sql).listRuns(10));
+    expect(lists()).toBe(1);
+    // Another viewer sees other graphs, so never reads this one's answer.
+    await Effect.runPromise(runtime(sql, viewer("BOB")).listRuns(10));
+    expect(lists()).toBe(2);
+    await Effect.runPromise(runtime(sql).cancel("run-1"));
+    await Effect.runPromise(runtime(sql).listRuns(10));
+    expect(lists()).toBe(3);
+  });
+
+  it("opens a run in one statement that carries the graph's grants", async () => {
+    const grant = { grantee_type: "USER", grantee: "BOB", access_level: "read", granted_by: "ALICE", created_at: "2026-01-01" };
+    const sql = new RecordingSql([
+      ["FROM KG_JOB J", [{ ...runningRow(3), stage: "queued", file_status: "QUEUED", file_count: 5, grants: JSON.stringify([grant]) }]],
+    ]);
+    const snapshot = await Effect.runPromise(runtime(sql, viewer("BOB")).getRun("run-1"));
+    expect(snapshot).toMatchObject({ owner: "ALICE", access: "read", sharedWith: 1 });
+    // Beside the viewer's own roles, read once per viewer.
+    expect(sql.texts.filter((text) => !text.startsWith("SHOW GRANTS"))).toHaveLength(1);
+    expect(sql.texts.at(-1)).toContain("ARRAY_AGG(OBJECT_CONSTRUCT('grantee_type'");
   });
 
   it("reports per-stage progress, the worker's live counts and its spend so far", async () => {
@@ -573,12 +641,10 @@ describe("Snowflake runs", () => {
     expect(sql.texts.some((text) => text.startsWith("EXECUTE"))).toBe(false);
   });
 
-  it("reads each document's standing off the file queue", async () => {
+  it("reads each document's standing off the file queue, in one statement", async () => {
     const sql = new RecordingSql([
-      ["SELECT GRAPH_ID FROM KG_JOB", [{ graph_id: "graph-1" }]],
-      OWNED_BY_ALICE,
       [
-        "FROM KG_JOB_FILE WHERE JOB_ID",
+        "LEFT JOIN KG_JOB_FILE F",
         [
           { file_id: "f1", blob_path: "corpus/a.pdf", status: "DONE", stage: "graph_write", error: null },
           { file_id: "f2", blob_path: "corpus/b.pdf", status: "FAILED", stage: "ocr", error: { message: "Cortex said no" } },
@@ -589,6 +655,17 @@ describe("Snowflake runs", () => {
       { fileId: "f1", name: "a.pdf", location: "corpus/a.pdf", phase: "indexed", detail: "graph_write" },
       { fileId: "f2", name: "b.pdf", location: "corpus/b.pdf", phase: "poison", detail: "Cortex said no" },
     ]);
+    expect(sql.texts.filter((text) => !text.startsWith("SHOW GRANTS"))).toHaveLength(1);
+    expect(sql.texts.at(-1)).toContain("WHERE J.ID = ? AND (G.OWNER IS NULL OR UPPER(G.OWNER) = ?");
+  });
+
+  it("lists no documents for a run that has none, without refusing it", async () => {
+    const sql = new RecordingSql([["LEFT JOIN KG_JOB_FILE F", [{ file_id: null, blob_path: null, status: null }]]]);
+    expect(await Effect.runPromise(runtime(sql).documents("run-1"))).toEqual([]);
+  });
+
+  it("says an unknown run's documents are unknown", async () => {
+    expect((await failure(runtime(new RecordingSql()).documents("nobodys-run"))).code).toBe("not_found");
   });
 
   it("shows no document to a viewer who cannot see the run", async () => {
