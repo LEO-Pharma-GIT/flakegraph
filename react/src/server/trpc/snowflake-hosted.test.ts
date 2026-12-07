@@ -88,7 +88,7 @@ describe("a console hosted in Snowflake", () => {
     await hosted({ FLAKEGRAPH_APP_OPERATORS: "console_admins" }, new RecordingSql([["SHOW GRANTS TO USER", [{ role: "CONSOLE_ADMINS" }]]]));
     const granted = await caller(signedIn("alice"));
     expect((await granted.auth.session()).operator).toBe(true);
-    expect((await granted.auth.setSuggestions({ mode: "off" })).suggestionMode).toBe("off");
+    expect((await granted.auth.setSuggestions({ mode: "off" })).workspacePatch?.suggestionMode).toBe("off");
   });
 
   it("asks a caller's-rights session for the viewer's roles when the request carries their token", async () => {

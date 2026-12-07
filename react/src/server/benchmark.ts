@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { atomicWriteJson, readJsonFile } from "./catalog";
@@ -130,10 +130,41 @@ export function benchmarkReport(raw: Record<string, unknown>): BenchmarkReport {
   };
 }
 
+interface GoldFile {
+  /** The parsed file; shared between callers, so never changed. */
+  gold: unknown;
+  /** A hash fed the file's bytes, copied for each key built on it. */
+  hashed: Hash;
+}
+
+const goldFiles = new Map<string, { stamp: string; file: GoldFile }>();
+/** Gold files kept parsed: a console scores against a handful of them. */
+const GOLD_FILES_KEPT = 32;
+
+/**
+ * A gold file read, parsed and hashed once per version, as its size, time
+ * and inode say: the Quality and Inspect tabs ask for it on every open, and
+ * a gold can be megabytes.
+ */
+export async function goldFile(goldPath: string): Promise<GoldFile> {
+  const info = await stat(goldPath);
+  const stamp = `${info.mtimeMs}:${info.size}:${info.ino}`;
+  const cached = goldFiles.get(goldPath);
+  if (cached?.stamp === stamp) {
+    return cached.file;
+  }
+  const bytes = await readFile(goldPath);
+  const file = { gold: JSON.parse(bytes.toString("utf8")) as unknown, hashed: createHash("sha256").update(bytes) };
+  if (goldFiles.size >= GOLD_FILES_KEPT) {
+    goldFiles.clear();
+  }
+  goldFiles.set(goldPath, { stamp, file });
+  return file;
+}
+
 /** The gold file's bytes and the graph files' sizes and times: what a score depends on. */
 async function cacheKey(graphDirectory: string, goldPath: string): Promise<string> {
-  const hash = createHash("sha256");
-  hash.update(await readFile(goldPath));
+  const hash = (await goldFile(goldPath)).hashed.copy();
   const entries = await readdir(graphDirectory, { withFileTypes: true });
   for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
     const info = await stat(path.join(graphDirectory, entry.name));
@@ -169,7 +200,7 @@ export async function packBaselines(goldPath: string): Promise<BenchmarkBaseline
   } catch {
     return [];
   }
-  const gold = JSON.parse(await readFile(goldPath, "utf8")) as { name?: unknown; version?: unknown };
+  const gold = (await goldFile(goldPath)).gold as { name?: unknown; version?: unknown };
   const baselines = await Promise.all(
     names.map(async (name) => {
       const raw = await readJsonFile<Record<string, unknown>>(path.join(directory, name));

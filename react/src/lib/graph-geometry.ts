@@ -256,100 +256,174 @@ export function normalizeGraph(
   return { nodes: layoutNodes, edges: layoutEdges };
 }
 
-export function layoutGraph(nodes: LayoutNode[], edges: LayoutEdge[], mode: LayoutMode): LayoutNode[] {
+/**
+ * Positions a layout starts from when it refines an earlier one: below this
+ * share of the nodes already placed, the earlier picture says too little and
+ * the layout starts from scratch.
+ */
+const SEED_SHARE = 0.5;
+
+export function layoutGraph(
+  nodes: LayoutNode[],
+  edges: LayoutEdge[],
+  mode: LayoutMode,
+  /**
+   * Where the nodes stood in the previous layout of the same mode. When most
+   * nodes have one, they start there and the layout only settles them, so a
+   * filter change does not throw the picture around.
+   */
+  previous?: ReadonlyMap<string, { x: number; y: number }>,
+): LayoutNode[] {
   const copies = nodes.map((node) => ({ ...node }));
   const count = copies.length;
   if (count === 0) {
     return copies;
   }
+  // Coordinates and forces live in typed arrays and edges are resolved to
+  // indices once: the O(n²) repulsion loop then does no lookups at all.
+  const xs = new Float64Array(count);
+  const ys = new Float64Array(count);
+  const indexOf = new Map(copies.map((node, index) => [node.id, index]));
+  const links: number[] = [];
+  for (const edge of edges) {
+    const source = indexOf.get(edge.source);
+    const target = indexOf.get(edge.target);
+    if (source !== undefined && target !== undefined && source !== target) {
+      links.push(source, target);
+    }
+  }
+  const seededCount = previous ? copies.reduce((total, node) => total + (previous.has(node.id) ? 1 : 0), 0) : 0;
+  const seeded = previous && seededCount > 0 && seededCount >= count * SEED_SHARE ? previous : null;
   const communities = [...new Set(copies.map((node) => node.communityId).filter((id): id is string => Boolean(id)))].sort();
+  const communityIndex = new Map(communities.map((id, index) => [id, index]));
   const ringRadius = Math.max(90, communities.length * 32);
   copies.forEach((node, index) => {
+    const before = seeded?.get(node.id);
+    if (before) {
+      xs[index] = before.x;
+      ys[index] = before.y;
+      return;
+    }
     const jitterA = hash01(node.id);
     const jitterB = hash01(`${node.id}:y`);
+    if (seeded) {
+      // A newcomer starts beside the neighbours it already has on screen.
+      const near = seededNeighbourCentre(index, links, copies, seeded);
+      if (near) {
+        xs[index] = near.x + (jitterA - 0.5) * 24;
+        ys[index] = near.y + (jitterB - 0.5) * 24;
+        return;
+      }
+    }
     if (mode === "clustered" && node.communityId && communities.length > 0) {
-      const communityIndex = Math.max(0, communities.indexOf(node.communityId));
-      const theta = (2 * Math.PI * communityIndex) / communities.length;
+      const theta = (2 * Math.PI * (communityIndex.get(node.communityId) ?? 0)) / communities.length;
       const radius = 16 + jitterA * 28;
       const phi = jitterB * Math.PI * 2;
-      node.x = Math.cos(theta) * ringRadius + Math.cos(phi) * radius;
-      node.y = Math.sin(theta) * ringRadius + Math.sin(phi) * radius;
+      xs[index] = Math.cos(theta) * ringRadius + Math.cos(phi) * radius;
+      ys[index] = Math.sin(theta) * ringRadius + Math.sin(phi) * radius;
       return;
     }
     const theta = (index / count) * Math.PI * 2 + jitterA * 0.35;
     const radius = 56 + count * 1.7 + (index % 7) * 9;
-    node.x = Math.cos(theta) * radius;
-    node.y = Math.sin(theta) * radius;
+    xs[index] = Math.cos(theta) * radius;
+    ys[index] = Math.sin(theta) * radius;
   });
 
-  const byId = new Map(copies.map((node) => [node.id, node]));
   const iterations = count > 280 ? 24 : count > 90 ? 40 : 64;
   const area = Math.max(1_200, count * 110);
   const k = Math.sqrt(area / count);
+  const repulsion = k * k * 0.06;
   // Fruchterman-Reingold with a cooling step cap: forces are accumulated per
   // node and each node moves at most `temperature` per iteration, so a long
-  // edge on a big ring cannot overshoot and blow the layout up to NaN.
-  const spread = Math.max(...copies.map((node) => Math.hypot(node.x, node.y)));
-  const startTemperature = Math.max(k, spread / 4);
+  // edge on a big ring cannot overshoot and blow the layout up to NaN. A
+  // seeded layout is already spread out and only needs settling.
+  let spread = 0;
+  for (let index = 0; index < count; index += 1) {
+    spread = Math.max(spread, Math.hypot(xs[index]!, ys[index]!));
+  }
+  const startTemperature = seeded ? k : Math.max(k, spread / 4);
   const endTemperature = k / 4;
-  const displacement = new Map(copies.map((node) => [node.id, { x: 0, y: 0 }]));
+  const dxs = new Float64Array(count);
+  const dys = new Float64Array(count);
   for (let iteration = 0; iteration < iterations; iteration += 1) {
-    for (const vector of displacement.values()) {
-      vector.x = 0;
-      vector.y = 0;
-    }
+    dxs.fill(0);
+    dys.fill(0);
     for (let i = 0; i < count; i += 1) {
-      const a = copies[i]!;
-      const aDisp = displacement.get(a.id)!;
+      const ax = xs[i]!;
+      const ay = ys[i]!;
+      let adx = dxs[i]!;
+      let ady = dys[i]!;
       for (let j = i + 1; j < count; j += 1) {
-        const b = copies[j]!;
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const dist = Math.hypot(dx, dy) || 0.05;
-        const force = ((k * k) / dist) * 0.06;
-        const fx = (dx / dist) * force;
-        const fy = (dy / dist) * force;
-        aDisp.x -= fx;
-        aDisp.y -= fy;
-        const bDisp = displacement.get(b.id)!;
-        bDisp.x += fx;
-        bDisp.y += fy;
+        const dx = xs[j]! - ax;
+        const dy = ys[j]! - ay;
+        // (k²/d)·0.06 along the unit vector, without a square root.
+        const squared = dx * dx + dy * dy;
+        const scale = repulsion / (squared > 0 ? squared : 0.0025);
+        const fx = dx * scale;
+        const fy = dy * scale;
+        adx -= fx;
+        ady -= fy;
+        dxs[j]! += fx;
+        dys[j]! += fy;
       }
+      dxs[i] = adx;
+      dys[i] = ady;
     }
-    for (const edge of edges) {
-      const source = byId.get(edge.source);
-      const target = byId.get(edge.target);
-      if (!source || !target || source === target) {
-        continue;
-      }
-      const dx = target.x - source.x;
-      const dy = target.y - source.y;
+    for (let link = 0; link < links.length; link += 2) {
+      const source = links[link]!;
+      const target = links[link + 1]!;
+      const dx = xs[target]! - xs[source]!;
+      const dy = ys[target]! - ys[source]!;
       const dist = Math.hypot(dx, dy) || 0.05;
       const force = ((dist * dist) / k) * 0.012;
       const fx = (dx / dist) * force;
       const fy = (dy / dist) * force;
-      const sourceDisp = displacement.get(source.id)!;
-      const targetDisp = displacement.get(target.id)!;
-      sourceDisp.x += fx;
-      sourceDisp.y += fy;
-      targetDisp.x -= fx;
-      targetDisp.y -= fy;
+      dxs[source]! += fx;
+      dys[source]! += fy;
+      dxs[target]! -= fx;
+      dys[target]! -= fy;
     }
     const temperature =
       startTemperature + ((endTemperature - startTemperature) * iteration) / Math.max(1, iterations - 1);
-    for (const node of copies) {
-      const vector = displacement.get(node.id)!;
-      const length = Math.hypot(vector.x, vector.y);
+    for (let index = 0; index < count; index += 1) {
+      const vx = dxs[index]!;
+      const vy = dys[index]!;
+      const length = Math.hypot(vx, vy);
       if (length > 0) {
         const step = Math.min(length, temperature) / length;
-        node.x += vector.x * step;
-        node.y += vector.y * step;
+        xs[index]! += vx * step;
+        ys[index]! += vy * step;
       }
-      node.x -= node.x * 0.012;
-      node.y -= node.y * 0.012;
+      xs[index]! -= xs[index]! * 0.012;
+      ys[index]! -= ys[index]! * 0.012;
     }
   }
+  copies.forEach((node, index) => {
+    node.x = xs[index]!;
+    node.y = ys[index]!;
+  });
   return copies;
+}
+
+function seededNeighbourCentre(
+  index: number,
+  links: readonly number[],
+  nodes: readonly LayoutNode[],
+  seeded: ReadonlyMap<string, { x: number; y: number }>,
+): { x: number; y: number } | null {
+  let x = 0;
+  let y = 0;
+  let found = 0;
+  for (let link = 0; link < links.length; link += 2) {
+    const other = links[link] === index ? links[link + 1]! : links[link + 1] === index ? links[link]! : -1;
+    const position = other >= 0 ? seeded.get(nodes[other]!.id) : undefined;
+    if (position) {
+      x += position.x;
+      y += position.y;
+      found += 1;
+    }
+  }
+  return found ? { x: x / found, y: y / found } : null;
 }
 
 export function nHopNodeIds(

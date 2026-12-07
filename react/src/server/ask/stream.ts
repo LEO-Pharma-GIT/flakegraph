@@ -8,10 +8,11 @@ import {
 } from "ai";
 import type { GraphDataset } from "../protocol/schema";
 import { ASK_HEARTBEAT_MS, ASK_STREAM_TIMEOUT_MS } from "./constants";
-import { AskModelMissingError, createAskAgent } from "./agent";
+import { AskModelMissingError, createAskAgent, type ClassifiedQuestion } from "./agent";
 import { AskHttpError, isAbortError } from "./errors";
 import { answerFromGrounding, emptyGrounding, groundingFromToolOutput, mergeGrounding } from "./grounding";
-import { loadAskRunGraph, perspectiveScope } from "./load";
+import { loadAskDataset, perspectiveScope, resolveAskRun } from "./load";
+import { classifyQuestion } from "./question-scope";
 import { probeAskModel, resolveAskModel } from "./model";
 import { answerCheckEnabled, checkAnswer, evidenceFromOutput, readOneByOne } from "./answer-check";
 import { renderStudies, studyFindingsFromOutput, type StudyFinding } from "./per-document";
@@ -33,6 +34,8 @@ import { PROGRESS_LABELS } from "./types";
 export type AskUIMessage = UIMessage<never, { status: SearchProgressUpdate }>;
 
 export async function handleAskRequest(request: Request): Promise<Response> {
+  // Ends what was started for an answer that is refused before it streams.
+  const refused = new AbortController();
   try {
     const body = (await request.json().catch(() => ({}))) as AskRequestBody;
     const format = acceptFormat(request, body);
@@ -47,40 +50,35 @@ export async function handleAskRequest(request: Request): Promise<Response> {
     const mode = parseMode(body.mode ?? new URL(request.url).searchParams.get("mode"));
     const topK = clampTopK(body.topK);
     const documentIds = parseDocumentIds(body.documentIds);
-    const loaded = await loadAskRunGraph({ headers: request.headers, runId });
-    const scope = mergeAskScope(
-      await perspectiveScope(body.perspectiveId, loaded.snapshot.graphId),
-      documentIds ? { documentIds } : undefined,
-    );
+    // Who asks and of which run is settled first; the graph is then read
+    // while the model is probed, the perspective looked up and the question
+    // classified, and the answer starts only once the graph is in, so a graph
+    // that cannot be read is refused with its 409 rather than inside a stream.
+    const run = await resolveAskRun({ headers: request.headers, runId });
+    const dataset = loadAskDataset(run);
+    dataset.catch(() => undefined);
+    const signal = AbortSignal.any([request.signal, refused.signal]);
     // Without a language model the graph still answers with its own text:
     // matching entities, relations and quotes. Both stream shapes carry it.
-    const model = await probeAskModel();
+    const [model, perspective] = await Promise.all([
+      probeAskModel(),
+      perspectiveScope(body.perspectiveId, run.snapshot.graphId),
+    ]);
+    // What the question asks for needs only the question: it is decided while the graph is read.
+    const classified = model ? { question, scope: classifyQuestion(question, signal) } : undefined;
+    classified?.scope.catch(() => undefined);
+    const scope = mergeAskScope(perspective, documentIds ? { documentIds } : undefined);
+    await dataset;
     if (!model) {
-      const answer = lexicalAsk(loaded.dataset, question, mode === "global" ? "global" : "local", scope);
+      const answer = lexicalAsk(await dataset, question, mode === "global" ? "global" : "local", scope);
       return format === "ndjson"
         ? lexicalNdjsonResponse(answer)
         : lexicalUiResponse(answer);
     }
-    if (format === "ndjson") {
-      return streamAskNdjson({
-        request,
-        question,
-        mode,
-        topK,
-        dataset: loaded.dataset,
-        scope,
-      });
-    }
-    return streamAskUi({
-      request,
-      body,
-      question,
-      mode,
-      topK,
-      dataset: loaded.dataset,
-      scope,
-    });
+    const answering = { request, question, mode, topK, dataset, scope, classified, signal, refused };
+    return format === "ndjson" ? streamAskNdjson(answering) : streamAskUi({ ...answering, body });
   } catch (error) {
+    refused.abort();
     return askErrorResponse(error);
   }
 }
@@ -117,15 +115,42 @@ export function askCatalog(origin: string) {
   };
 }
 
-function streamAskUi(args: {
+/** What answering a question takes, once it is known who asks and of which run. */
+interface Answering {
   request: Request;
-  body: AskRequestBody;
   question: string;
   mode?: QueryMode;
   topK: number;
-  dataset: GraphDataset;
+  /** Already read: a graph that cannot be read is refused with a 409 before the answer starts. */
+  dataset: Promise<GraphDataset>;
   scope?: AskScope;
-}) {
+  classified?: ClassifiedQuestion;
+  /** The request's, ended too when the answer fails before its agent starts. */
+  signal: AbortSignal;
+  refused: AbortController;
+}
+
+/** The agent, once the graph is read. */
+async function answeringAgent(args: Answering, onProgress: (update: SearchProgressUpdate) => void) {
+  let dataset: GraphDataset;
+  try {
+    dataset = await args.dataset;
+  } catch (error) {
+    args.refused.abort();
+    throw error;
+  }
+  return createAskAgent({
+    dataset,
+    scope: args.scope,
+    preferredMode: args.mode,
+    defaultTopK: args.topK,
+    onProgress,
+    signal: args.signal,
+    classified: args.classified,
+  });
+}
+
+function streamAskUi(args: Answering & { body: AskRequestBody }) {
   const uiMessages =
     Array.isArray(args.body.messages) && args.body.messages.length > 0
       ? args.body.messages
@@ -142,14 +167,8 @@ function streamAskUi(args: {
         },
         transient: true,
       });
-      const agent = createAskAgent({
-        dataset: args.dataset,
-        scope: args.scope,
-        preferredMode: args.mode,
-        defaultTopK: args.topK,
-        onProgress: (update) => {
-          writer.write({ type: "data-status", data: update, transient: true });
-        },
+      const agent = await answeringAgent(args, (update) => {
+        writer.write({ type: "data-status", data: update, transient: true });
       });
       writer.write({
         type: "data-status",
@@ -216,6 +235,9 @@ function streamAskUi(args: {
         writer.write(finish);
       }
     },
+    // A refusal raised once the stream is under way says what it is; anything
+    // else keeps the SDK's word, which shows no server detail.
+    onError: (error) => (error instanceof AskHttpError ? error.message : "An error occurred."),
   });
   return createUIMessageStreamResponse({ stream });
 }
@@ -263,14 +285,7 @@ function lexicalNdjsonResponse(answer: AskAnswer): Response {
   });
 }
 
-function streamAskNdjson(args: {
-  request: Request;
-  question: string;
-  mode?: QueryMode;
-  topK: number;
-  dataset: GraphDataset;
-  scope?: AskScope;
-}): Response {
+function streamAskNdjson(args: Answering): Response {
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
@@ -294,13 +309,7 @@ function streamAskNdjson(args: {
         if (!model) {
           throw new AskModelMissingError();
         }
-        const agent = createAskAgent({
-          dataset: args.dataset,
-          scope: args.scope,
-          preferredMode: args.mode,
-          defaultTopK: args.topK,
-          onProgress: (update) => send({ type: "status", ...update }),
-        });
+        const agent = await answeringAgent(args, (update) => send({ type: "status", ...update }));
         send({ type: "status", phase: "answering", message: PROGRESS_LABELS.answering });
         const uiStream = await createAgentUIStream({
           agent,

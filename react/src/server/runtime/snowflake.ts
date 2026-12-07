@@ -8,7 +8,7 @@ import { ACTIVE_SNOWFLAKE_SESSION, buildRunConfig, loadBaseConfig, redactedConfi
 import type { DocumentPhase, DocumentStatus } from "../documents";
 import { appEnv, type SnowflakeConnectionEnv } from "../env";
 import type { FleetProfile } from "../fleet";
-import { edgeQuantities, edgeStatedTypes } from "../graph";
+import { cachedGraph, edgeQuantities, edgeStatedTypes } from "../graph";
 import { graphFootprint, removeGraphRecords } from "../graph-cleanup";
 import { unidentifiedViewer } from "../identity";
 import {
@@ -95,6 +95,7 @@ import {
   RETRIEVAL_BLOCK_QUERY,
   RETRIEVAL_CHUNK_QUERY,
   RETRIEVAL_NODE_QUERY,
+  RETRIEVAL_VERSION_QUERY,
   RUN_REPORT_QUERY,
   graphCountQuery,
   reviewEdgeQuery,
@@ -105,6 +106,7 @@ import { jobErrorText, liveConsumption, variantList, variantMapping, vectorWidth
 import {
   buildSpcsLaunch,
   containerResources,
+  JOB_SERVICE_PREFIX,
   serviceNameForJob,
   sortKeys,
   type SpcsLaunch,
@@ -141,6 +143,25 @@ const UNSETTLED_JOB_STATUSES = new Set(["pending", "running"]);
 const QUIET_RUN_SECONDS = 120;
 const ROLE_CACHE_MS = 5 * 60_000;
 const DISCOVERY_CACHE_MS = 60_000;
+// Every open history polls the run list; one answer per viewer serves all of
+// their tabs for this long, and any change made through this console drops it.
+const RUN_LIST_CACHE_MS = 2_500;
+// How long a job service's state is trusted. A worker that died is reported
+// this much later at most, against a run already quiet for QUIET_RUN_SECONDS.
+const SERVICE_STATE_CACHE_MS = 45_000;
+/** Each run's grants as one array, joined as `S` so a run's row carries who may use it. */
+const GRANTS_JOIN =
+  "LEFT JOIN (SELECT GRAPH_ID, ARRAY_AGG(OBJECT_CONSTRUCT('grantee_type', GRANTEE_TYPE, 'grantee', GRANTEE, " +
+  "'access_level', ACCESS_LEVEL, 'granted_by', GRANTED_BY, 'created_at', CREATED_AT)) AS GRANTS " +
+  "FROM KG_GRAPH_ACL GROUP BY GRAPH_ID) S ON S.GRAPH_ID = J.GRAPH_ID ";
+// When the job row last changed, as epoch milliseconds. The columns are
+// TIMESTAMP_NTZ written with CURRENT_TIMESTAMP() in the session's time zone,
+// so the cast reads them in that zone; read as UTC they would be off by the
+// zone's offset. Nothing here depends on the clock, so Snowflake may answer a
+// repeated poll from its result cache, and the age is taken in Node.
+const UPDATED_EPOCH_MS =
+  "DATE_PART(EPOCH_MILLISECOND, CONVERT_TIMEZONE('UTC', COALESCE(J.UPDATED_AT, J.CREATED_AT)::TIMESTAMP_LTZ)" +
+  "::TIMESTAMP_NTZ) AS UPDATED_EPOCH_MS";
 /** Objects read from a stage before its folders are offered, to keep the request short. */
 const MAX_FOLDER_LISTING = 50_000;
 /**
@@ -193,6 +214,7 @@ interface PreparedRequest {
 }
 
 interface Cached {
+  /** When the value settled; infinitely far ahead while it is still loading. */
   at: number;
   value: unknown;
 }
@@ -200,6 +222,15 @@ interface Cached {
 // Keyed by client so each connection keeps its own answers and a test's fake
 // never sees another's.
 const discoveryCaches = new WeakMap<SnowflakeSql, Map<string, Cached>>();
+
+// Graphs read for answering are cached per client, as discovery is.
+const sqlIdentities = new WeakMap<SnowflakeSql, number>();
+let sqlClients = 0;
+function sqlIdentity(sql: SnowflakeSql): number {
+  let identity = sqlIdentities.get(sql);
+  if (identity === undefined) sqlIdentities.set(sql, (identity = (sqlClients += 1)));
+  return identity;
+}
 
 /**
  * The control plane inside Snowflake, and its access plane: KG_* tables are the
@@ -287,7 +318,7 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   }
 
   submit(request: IngestionRequest): Effect.Effect<RunSnapshot, ControlPlaneError> {
-    return this.attempt(() => this.runSubmit(request), "Unable to submit Snowflake job");
+    return this.mutate(() => this.runSubmit(request), "Unable to submit Snowflake job");
   }
 
   listRuns(limit = 100): Effect.Effect<readonly RunSnapshot[], ControlPlaneError> {
@@ -299,7 +330,7 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   }
 
   cancel(runId: string): Effect.Effect<RunSnapshot, ControlPlaneError> {
-    return this.attempt(async () => {
+    return this.mutate(async () => {
       await this.requireRunRole(runId, "write");
       // The parent first: a worker that sees its job cancelled stops claiming,
       // so no file can be claimed between the two statements and left running.
@@ -332,8 +363,8 @@ export class SnowflakeRuntime implements GraphAccessPlane {
    * job when it was submitted.
    */
   retry(runId: string, skippedFileIds: readonly string[] = []): Effect.Effect<RunSnapshot, ControlPlaneError> {
-    return this.attempt(async () => {
-      const graphId = await this.requireRunRole(runId, "write");
+    return this.mutate(async () => {
+      const { graphId } = await this.requireRunRole(runId, "write");
       const launch = await this.storedLaunch(runId);
       const requeued = await this.requeueFailedDocuments(runId, graphId, skippedFileIds);
       if (requeued > 0) {
@@ -351,12 +382,19 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   /** Where each of a run's documents stands, from its row in the file queue. */
   documents(runId: string): Effect.Effect<readonly DocumentStatus[], ControlPlaneError> {
     return this.attempt(async () => {
-      await this.requireRunRole(runId, "read");
+      // Filtered to the viewer's graphs in the same statement. A run without
+      // files still returns its one row, so no row at all means no access.
+      const visible = visibleGraphPredicate(await this.resolvedViewer(), "G");
       const rows = await this.sql.query(
-        "SELECT FILE_ID, BLOB_PATH, STATUS, STAGE, ERROR FROM KG_JOB_FILE WHERE JOB_ID = ? ORDER BY BLOB_PATH",
-        [runId.trim()],
+        "SELECT F.FILE_ID, F.BLOB_PATH, F.STATUS, F.STAGE, F.ERROR FROM KG_JOB J " +
+          "LEFT JOIN KG_JOB_FILE F ON F.JOB_ID = J.ID LEFT JOIN KG_GRAPH G ON G.GRAPH_ID = J.GRAPH_ID " +
+          `WHERE J.ID = ? AND ${visible.sql} ORDER BY F.BLOB_PATH`,
+        [runId.trim(), ...visible.parameters],
       );
-      return rows.map(documentStatusFromRow);
+      if (rows.length === 0) {
+        return this.refuseRun(runId);
+      }
+      return rows.filter((row) => text(row.file_id)).map(documentStatusFromRow);
     }, "Unable to read the run's documents");
   }
 
@@ -369,7 +407,7 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   }
 
   renameGraph(graphId: string, displayName: string): Effect.Effect<string, ControlPlaneError> {
-    return this.attempt(async () => {
+    return this.mutate(async () => {
       const name = validateGraphName(displayName);
       const target = graphId.trim();
       if (!target) {
@@ -387,6 +425,11 @@ export class SnowflakeRuntime implements GraphAccessPlane {
    * A graph is opened by an identifier the client holds, so listing it is no
    * boundary: the viewer's role on it gates the open itself. The location means
    * nothing here, since a graph is its rows rather than a directory.
+   *
+   * A graph read for answering questions is read whole, chunk text and all,
+   * and kept: rows are the service role's, the same for every viewer, so one
+   * read serves every question until a table it is read from changes. The
+   * viewer's role is still checked on every open.
    */
   loadGraph(_location: string, graphId?: string | null, options?: GraphLoadOptions): Effect.Effect<GraphDataset, ControlPlaneError> {
     return this.attempt(async () => {
@@ -394,9 +437,13 @@ export class SnowflakeRuntime implements GraphAccessPlane {
       if (!target) {
         throw forbidden("A stored graph is opened through its run, or with its graph id.");
       }
-      await this.roleOrFail(target, "read");
-      const dataset = await this.readGraph(target);
-      return options?.purpose === "retrieval" ? this.withRetrievalRows(target, dataset) : dataset;
+      if (options?.purpose !== "retrieval") {
+        await this.roleOrFail(target, "read");
+        return this.readGraph(target);
+      }
+      const [, version] = await Promise.all([this.roleOrFail(target, "read"), this.retrievalVersion()]);
+      const read = () => this.withRetrievalRows(target, this.readGraph(target, "retrieval"));
+      return version ? cachedGraph(`snowflake:${sqlIdentity(this.sql)}:${target}`, version, read) : read();
     }, "Unable to load Snowflake graph");
   }
 
@@ -434,17 +481,12 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   }
 
   requireRun(runId: string, needed: GraphRole): Effect.Effect<GraphRole, ControlPlaneError> {
-    return this.attempt(async () => {
-      const graphId = await this.requireRunRole(runId, needed);
-      return (await this.standing(graphId)).role!;
-    }, "Unable to check access");
+    return this.attempt(async () => (await this.requireRunRole(runId, needed)).role, "Unable to check access");
   }
 
   visibleGraphs(): Effect.Effect<ReadonlyMap<string, GraphRole>, ControlPlaneError> {
     return this.attempt(async () => {
-      const viewer = await this.resolvedViewer();
-      const graphs = await this.visibleGraphRows();
-      const grants = await this.allGrants();
+      const [viewer, graphs, grants] = await Promise.all([this.resolvedViewer(), this.visibleGraphRows(), this.allGrants()]);
       const visible = new Map<string, GraphRole>();
       for (const row of graphs) {
         const graphId = text(row.graph_id);
@@ -464,7 +506,7 @@ export class SnowflakeRuntime implements GraphAccessPlane {
 
   /** Give one person or role access to a graph, or change the level they have. Only its owner may. */
   shareGraph(graphId: string, principal: string, level: AccessLevel): Effect.Effect<GraphAccessView, ControlPlaneError> {
-    return this.attempt(async () => {
+    return this.mutate(async () => {
       // Validated before any statement, so a refusal never reaches SQL.
       const grantee = shareTarget(principal);
       const target = graphId.trim();
@@ -490,7 +532,7 @@ export class SnowflakeRuntime implements GraphAccessPlane {
 
   /** The owner removes anyone; anyone else may remove only themselves. */
   unshareGraph(graphId: string, principal: string): Effect.Effect<GraphAccessView | null, ControlPlaneError> {
-    return this.attempt(async () => {
+    return this.mutate(async () => {
       const target = graphId.trim();
       const viewer = await this.resolvedViewer();
       const named = principalKey(principal);
@@ -554,7 +596,7 @@ export class SnowflakeRuntime implements GraphAccessPlane {
    * it on disk. A run still under way has to be cancelled first.
    */
   deleteGraph(graphId: string): Effect.Effect<Record<string, number>, ControlPlaneError> {
-    return this.attempt(async () => {
+    return this.mutate(async () => {
       const target = graphId.trim();
       if (!target) {
         throw invalid("graph ID must not be empty");
@@ -682,28 +724,22 @@ export class SnowflakeRuntime implements GraphAccessPlane {
    * one, the grants to the named user are read instead. Either answer is cached
    * briefly so a page of requests costs one lookup.
    */
-  private async viewerRoles(userName: string): Promise<string[]> {
-    const cache = this.cache();
-    const key = `roles:${userName}`;
-    const hit = cache.get(key);
-    if (hit && Date.now() - hit.at < ROLE_CACHE_MS) {
-      return hit.value as string[];
-    }
-    let roles: string[] = [];
-    const token = this.options.callerToken?.trim();
-    if (token) {
-      try {
-        const lookup = this.options.callerRoles ?? ((value: string) => callerAvailableRoles(this.options.connection, value));
-        roles = normalizeRoles(await lookup(token));
-      } catch (error) {
-        console.warn(`Caller's-rights role lookup failed: ${messageOf(error)}`);
+  private viewerRoles(userName: string): Promise<string[]> {
+    // Requests that arrive together share one lookup; each would otherwise
+    // open its own caller's-rights session.
+    return this.shared(`roles:${userName}`, ROLE_CACHE_MS, async () => {
+      let roles: string[] = [];
+      const token = this.options.callerToken?.trim();
+      if (token) {
+        try {
+          const lookup = this.options.callerRoles ?? ((value: string) => callerAvailableRoles(this.options.connection, value));
+          roles = normalizeRoles(await lookup(token));
+        } catch (error) {
+          console.warn(`Caller's-rights role lookup failed: ${messageOf(error)}`);
+        }
       }
-    }
-    if (roles.length === 0) {
-      roles = await this.grantedRoles(userName);
-    }
-    cache.set(key, { at: Date.now(), value: roles });
-    return roles;
+      return roles.length > 0 ? roles : this.grantedRoles(userName);
+    });
   }
 
   /**
@@ -723,12 +759,14 @@ export class SnowflakeRuntime implements GraphAccessPlane {
 
   /** The graph's owner and grants, and whether the account has heard of it at all. */
   private async standing(graphId: string): Promise<{ record: GraphAccessRecord; known: boolean; role: GraphRole | null }> {
-    const viewer = await this.resolvedViewer();
-    const owners = await this.sql.query("SELECT OWNER FROM KG_GRAPH WHERE GRAPH_ID = ?", [graphId]);
-    const grants = await this.sql.query(
-      "SELECT GRAPH_ID, GRANTEE_TYPE, GRANTEE, ACCESS_LEVEL, GRANTED_BY, CREATED_AT FROM KG_GRAPH_ACL WHERE GRAPH_ID = ?",
-      [graphId],
-    );
+    const [viewer, owners, grants] = await Promise.all([
+      this.resolvedViewer(),
+      this.sql.query("SELECT OWNER FROM KG_GRAPH WHERE GRAPH_ID = ?", [graphId]),
+      this.sql.query(
+        "SELECT GRAPH_ID, GRANTEE_TYPE, GRANTEE, ACCESS_LEVEL, GRANTED_BY, CREATED_AT FROM KG_GRAPH_ACL WHERE GRAPH_ID = ?",
+        [graphId],
+      ),
+    ]);
     const record = { owner: text(owners[0]?.owner) || null, grants: grants.map(grantFromRow) };
     const known =
       owners.length > 0 ||
@@ -747,14 +785,25 @@ export class SnowflakeRuntime implements GraphAccessPlane {
     return role!;
   }
 
-  /** Check the viewer's role on the graph a run belongs to, and return that graph. */
-  private async requireRunRole(runId: string, needed: GraphRole): Promise<string> {
+  /** Check the viewer's role on the graph a run belongs to, and return that graph and the role. */
+  private async requireRunRole(runId: string, needed: GraphRole): Promise<{ graphId: string; role: GraphRole }> {
     const graphId = await this.runGraphId(runId);
     if (!graphId) {
       throw notFound(`Unknown Snowflake job: ${runId}`);
     }
-    await this.roleOrFail(graphId, needed);
-    return graphId;
+    return { graphId, role: await this.roleOrFail(graphId, needed) };
+  }
+
+  /**
+   * Refuse a run that a query filtered to the viewer's graphs did not return.
+   * Told apart so a viewer holding someone else's run id learns only that it
+   * is not theirs, and an unknown id reads as unknown.
+   */
+  private async refuseRun(runId: string): Promise<never> {
+    if (await this.runGraphId(runId)) {
+      throw forbidden(NO_ACCESS);
+    }
+    throw notFound(`Unknown Snowflake job: ${runId}`);
   }
 
   private async view(graphId: string): Promise<GraphAccessView> {
@@ -1051,6 +1100,32 @@ export class SnowflakeRuntime implements GraphAccessPlane {
       discoveryCaches.set(this.sql, cache);
     }
     return cache;
+  }
+
+  /**
+   * One answer per key for `ttlMs`, the same promise for every caller while it
+   * loads, so concurrent requests cost one statement. A failure is not kept.
+   */
+  private shared<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
+    const cache = this.cache();
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < ttlMs) {
+      return hit.value as Promise<T>;
+    }
+    const value = load();
+    const entry: Cached = { at: Number.POSITIVE_INFINITY, value };
+    cache.set(key, entry);
+    value.then(
+      () => {
+        entry.at = Date.now();
+      },
+      () => {
+        if (cache.get(key) === entry) {
+          cache.delete(key);
+        }
+      },
+    );
+    return value;
   }
 
   private async discovered<T>(key: string, load: () => Promise<T>): Promise<T> {
@@ -1551,30 +1626,38 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   private async queryRuns(limit: number): Promise<RunSnapshot[]> {
     const bounded = Math.max(1, Math.min(Math.trunc(limit) || 100, 500));
     const viewer = await this.resolvedViewer();
+    // The predicate and each run's role follow from the viewer alone, so every
+    // tab of the same viewer polling at once shares one statement.
+    return this.shared(`runs:${bounded}:${JSON.stringify(viewer)}`, RUN_LIST_CACHE_MS, () => this.readRuns(bounded, viewer));
+  }
+
+  private async readRuns(bounded: number, viewer: Viewer): Promise<RunSnapshot[]> {
     // Owner's rights would otherwise return every graph in the account to every
     // viewer, so the predicate is the only thing between one corpus and another.
     const visible = visibleGraphPredicate(viewer, "G");
     const rows = await this.sql.query(
       "SELECT J.ID, J.GRAPH_ID, COALESCE(G.DISPLAY_NAME, J.GRAPH_ID) AS GRAPH_NAME, " +
-        "J.STATUS, J.ERROR, J.CREATED_AT, J.UPDATED_AT, G.OWNER, " +
+        "J.STATUS, J.ERROR, J.CREATED_AT, J.UPDATED_AT, G.OWNER, ANY_VALUE(S.GRANTS) AS GRANTS, " +
         "COUNT(F.ID) AS DOCUMENTS_TOTAL, " +
         "COUNT_IF(UPPER(F.STATUS) IN ('DONE', 'SUCCEEDED')) AS DOCUMENTS_COMPLETED, " +
         "COUNT_IF(UPPER(F.STATUS) = 'FAILED') AS DOCUMENTS_FAILED, " +
         "COUNT_IF(UPPER(F.STATUS) IN ('QUEUED', 'CLAIMED')) AS DOCUMENTS_PENDING, " +
-        "TIMESTAMPDIFF('second', COALESCE(J.UPDATED_AT, J.CREATED_AT), " +
-        "CURRENT_TIMESTAMP()) AS SECONDS_SINCE_UPDATE " +
+        `${UPDATED_EPOCH_MS} ` +
         "FROM KG_JOB J LEFT JOIN KG_JOB_FILE F ON F.JOB_ID = J.ID " +
         "LEFT JOIN KG_GRAPH G ON G.GRAPH_ID = J.GRAPH_ID " +
+        GRANTS_JOIN +
         `WHERE ${visible.sql} ` +
         "GROUP BY J.ID, J.GRAPH_ID, G.DISPLAY_NAME, G.OWNER, J.STATUS, J.ERROR, " +
         "J.CREATED_AT, J.UPDATED_AT " +
         `ORDER BY COALESCE(J.UPDATED_AT, J.CREATED_AT) DESC LIMIT ${bounded}`,
       visible.parameters,
     );
-    const grants = await this.allGrants();
     const snapshots: RunSnapshot[] = [];
     for (const row of rows) {
       const runId = text(row.id);
+      const graphId = text(row.graph_id);
+      const record = accessRecord(row);
+      const role = roleFor(record, viewer, SNOWFLAKE_ACCESS_POLICY);
       let status = text(row.status).toLowerCase();
       let error = jobErrorText(row.error);
       // A run only advances while its job service is alive. Checking that only
@@ -1584,17 +1667,15 @@ export class SnowflakeRuntime implements GraphAccessPlane {
       if (
         UNSETTLED_JOB_STATUSES.has(status) &&
         Number(row.documents_pending ?? 0) > 0 &&
-        Number(row.seconds_since_update ?? 0) >= QUIET_RUN_SECONDS
+        quietSeconds(row) >= QUIET_RUN_SECONDS
       ) {
-        const lost = await this.lostWorkerError(runId);
+        const lost = await this.lostWorkerError(runId, true);
         if (lost) {
-          await this.failLostRun(runId, lost);
+          await this.failLostRun(runId, lost, role);
           status = "failed";
           error = lost;
         }
       }
-      const graphId = text(row.graph_id);
-      const record = { owner: text(row.owner) || null, grants: grants.get(graphId) ?? [] };
       snapshots.push(
         annotate(this.snapshot({
           runId,
@@ -1608,7 +1689,7 @@ export class SnowflakeRuntime implements GraphAccessPlane {
           documentsFailed: Number(row.documents_failed ?? 0) || 0,
           error,
           raw: {},
-        }), record, roleFor(record, viewer, SNOWFLAKE_ACCESS_POLICY)),
+        }), record, role),
       );
     }
     return snapshots;
@@ -1620,12 +1701,13 @@ export class SnowflakeRuntime implements GraphAccessPlane {
     const visible = visibleGraphPredicate(viewer, "G");
     const rows = await this.sql.query(
       "SELECT J.ID, J.GRAPH_ID, COALESCE(G.DISPLAY_NAME, J.GRAPH_ID) AS GRAPH_NAME, G.OWNER, " +
-        "J.STATUS, J.ERROR, J.CREATED_AT, J.UPDATED_AT, J.PROGRESS, " +
-        "TIMESTAMPDIFF('second', COALESCE(J.UPDATED_AT, J.CREATED_AT), CURRENT_TIMESTAMP()) AS SECONDS_SINCE_UPDATE, " +
+        "ANY_VALUE(S.GRANTS) AS GRANTS, J.STATUS, J.ERROR, J.CREATED_AT, J.UPDATED_AT, J.PROGRESS, " +
+        `${UPDATED_EPOCH_MS}, ` +
         "COALESCE(F.STAGE, 'queued') AS STAGE, F.STATUS AS FILE_STATUS, " +
         "COUNT(F.ID) AS FILE_COUNT " +
         "FROM KG_JOB J LEFT JOIN KG_JOB_FILE F ON F.JOB_ID = J.ID " +
         "LEFT JOIN KG_GRAPH G ON G.GRAPH_ID = J.GRAPH_ID " +
+        GRANTS_JOIN +
         `WHERE J.ID = ? AND ${visible.sql} ` +
         "GROUP BY J.ID, J.GRAPH_ID, G.DISPLAY_NAME, G.OWNER, J.STATUS, J.ERROR, " +
         "J.CREATED_AT, J.UPDATED_AT, J.PROGRESS, " +
@@ -1634,14 +1716,13 @@ export class SnowflakeRuntime implements GraphAccessPlane {
       [runId, ...visible.parameters],
     );
     if (rows.length === 0) {
-      // Told apart so a viewer holding someone else's run id learns only that
-      // it is not theirs, and an unknown id reads as unknown.
-      if (await this.runGraphId(runId)) {
-        throw forbidden(NO_ACCESS);
-      }
-      throw notFound(`Unknown Snowflake job: ${runId}`);
+      return this.refuseRun(runId);
     }
     const job = rows[0]!;
+    // The row carries the graph's owner and grants, so the role needs no
+    // further statement.
+    const record = accessRecord(job);
+    const role = roleFor(record, viewer, SNOWFLAKE_ACCESS_POLICY);
     const grouped = new Map<string, Map<string, number>>();
     for (const row of rows) {
       const fileStatus = text(row.file_status).toLowerCase();
@@ -1681,16 +1762,15 @@ export class SnowflakeRuntime implements GraphAccessPlane {
     if (
       UNSETTLED_JOB_STATUSES.has(status) &&
       totals("queued") + totals("claimed") > 0 &&
-      Number(job.seconds_since_update ?? 0) >= QUIET_RUN_SECONDS
+      quietSeconds(job) >= QUIET_RUN_SECONDS
     ) {
       const lost = await this.lostWorkerError(runId);
       if (lost) {
-        await this.failLostRun(runId, lost);
+        await this.failLostRun(runId, lost, role);
         status = "failed";
         error = lost;
       }
     }
-    const { record, role } = await this.standing(text(job.graph_id));
     const snapshot = this.snapshot({
       runId,
       graphId: text(job.graph_id),
@@ -1752,18 +1832,22 @@ export class SnowflakeRuntime implements GraphAccessPlane {
    * error, so the app would keep reporting what it last saw. The service's own
    * terminal state is the missing signal, addressable from the run id alone.
    * Returns null whenever the worker might still be working.
+   *
+   * A list asks once for every run's service rather than once per quiet run,
+   * and either answer is kept briefly, since every viewer's poll asks again.
    */
-  private async lostWorkerError(runId: string): Promise<string | null> {
+  private async lostWorkerError(runId: string, listing = false): Promise<string | null> {
     const name = serviceNameForJob(runId);
-    let rows: SqlRow[];
+    let state: string;
     try {
-      rows = await this.sql.query(`SHOW SERVICES LIKE '${name}'`);
+      const pattern = listing ? `${JOB_SERVICE_PREFIX}%` : name;
+      const states = await this.shared(`services:${pattern}`, SERVICE_STATE_CACHE_MS, () => this.serviceStates(pattern));
+      state = states.get(name) ?? "";
     } catch {
       // Not being able to look is not evidence that the worker died.
       return null;
     }
-    const state = text(rows[0]?.status).toUpperCase();
-    if (!rows.length || !DEAD_SERVICE_STATUSES.has(state)) {
+    if (!DEAD_SERVICE_STATUSES.has(state)) {
       return null;
     }
     return (
@@ -1774,6 +1858,12 @@ export class SnowflakeRuntime implements GraphAccessPlane {
     );
   }
 
+  /** The state of each job service whose name is like `pattern`, by name. */
+  private async serviceStates(pattern: string): Promise<Map<string, string>> {
+    const rows = await this.sql.query(`SHOW SERVICES LIKE '${pattern}'`);
+    return new Map(rows.map((row) => [text(row.name).toUpperCase(), text(row.status).toUpperCase()]));
+  }
+
   /**
    * Record a lost worker on the job so every view agrees the run is over.
    *
@@ -1781,8 +1871,7 @@ export class SnowflakeRuntime implements GraphAccessPlane {
    * Queued files stay queued so a retry can still claim them. Reading someone
    * else's run never writes a verdict onto it.
    */
-  private async failLostRun(runId: string, message: string): Promise<void> {
-    const { role } = await this.standing(await this.runGraphId(runId));
+  private async failLostRun(runId: string, message: string, role: GraphRole | null): Promise<void> {
     if (accessRefusal(role, "write")) {
       return;
     }
@@ -1836,14 +1925,12 @@ export class SnowflakeRuntime implements GraphAccessPlane {
     return objects;
   }
 
-  private async readGraph(graphId: string): Promise<GraphDataset> {
-    const countRows = await this.sql.query(
-      graphCountQuery(COUNTED_TABLES),
-      COUNTED_TABLES.map(() => graphId),
-    );
-    const fullCounts = Object.fromEntries(
-      countRows.map((row) => [text(row.table_name).replace(/^KG_/, "").toLowerCase(), Number(row.row_count ?? 0) || 0]),
-    );
+  /**
+   * A graph's rows, every statement at once. A read for answering questions
+   * skips the review's sample of nodes, which withRetrievalRows replaces with
+   * every node.
+   */
+  private async readGraph(graphId: string, purpose?: "retrieval"): Promise<GraphDataset> {
     const review = async (table: keyof typeof REVIEW_TABLE_LIMITS, order: string) =>
       (
         await this.sql.query(
@@ -1851,22 +1938,29 @@ export class SnowflakeRuntime implements GraphAccessPlane {
           [graphId],
         )
       ).map(withoutEmbedding);
-    const nodes = await review("KG_NODE", "DEGREE DESC NULLS LAST, ID");
-    const communities = await review("KG_COMMUNITY", "ID");
-    const evidence = await review("KG_EVIDENCE", "ID");
-    const edges = (
-      await this.sql.query(reviewEdgeQuery(REVIEW_TABLE_LIMITS.KG_NODE, REVIEW_TABLE_LIMITS.KG_EDGE), [graphId, graphId])
-    ).map(withoutEmbedding);
-    await this.withEdgeDetail(graphId, edges);
-    await this.withFindings(graphId, communities);
     const records = async (table: string) => (await this.sql.query(reviewRecordQuery(table), [graphId])).map(withoutEmbedding);
-    const documents = await records(REVIEW_RECORD_TABLES.documents);
-    const discardedWindows = await records(REVIEW_RECORD_TABLES.discardedWindows);
-    const rejectedRecords = await records(REVIEW_RECORD_TABLES.rejectedRecords);
-    const failedDocuments = await records(REVIEW_RECORD_TABLES.failedDocuments);
-    const reportRows = await this.sql.query(RUN_REPORT_QUERY, [graphId]);
+    const [countRows, nodes, communities, evidence, edges, observations, findings, documents, discardedWindows, rejectedRecords, failedDocuments, reportRows, metricsRows] =
+      await Promise.all([
+        this.sql.query(graphCountQuery(COUNTED_TABLES), COUNTED_TABLES.map(() => graphId)),
+        purpose === "retrieval" ? Promise.resolve([]) : review("KG_NODE", "DEGREE DESC NULLS LAST, ID"),
+        review("KG_COMMUNITY", "ID"),
+        review("KG_EVIDENCE", "ID"),
+        this.sql.query(reviewEdgeQuery(REVIEW_TABLE_LIMITS.KG_NODE, REVIEW_TABLE_LIMITS.KG_EDGE), [graphId, graphId]).then((rows) => rows.map(withoutEmbedding)),
+        this.sql.query(EDGE_DETAIL_QUERY, [graphId]),
+        this.sql.query(COMMUNITY_FINDING_QUERY, [graphId]),
+        records(REVIEW_RECORD_TABLES.documents),
+        records(REVIEW_RECORD_TABLES.discardedWindows),
+        records(REVIEW_RECORD_TABLES.rejectedRecords),
+        records(REVIEW_RECORD_TABLES.failedDocuments),
+        this.sql.query(RUN_REPORT_QUERY, [graphId]),
+        this.sql.query(GRAPH_METRICS_QUERY, [graphId]),
+      ]);
+    const fullCounts = Object.fromEntries(
+      countRows.map((row) => [text(row.table_name).replace(/^KG_/, "").toLowerCase(), Number(row.row_count ?? 0) || 0]),
+    );
+    this.withEdgeDetail(edges, observations);
+    this.withFindings(communities, findings);
     const runReport: Record<string, unknown> = { ...variantMapping(reportRows[0]?.report), app_full_counts: fullCounts };
-    const metricsRows = await this.sql.query(GRAPH_METRICS_QUERY, [graphId]);
     return {
       graphId,
       nodes,
@@ -1884,18 +1978,42 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   }
 
   /**
+   * When any table a graph is read from for answering last changed, as one
+   * version for all of them; null when the schema cannot say, and the graph is
+   * then read afresh.
+   */
+  private async retrievalVersion(): Promise<string | null> {
+    try {
+      const rows = await this.sql.query(RETRIEVAL_VERSION_QUERY);
+      if (rows.length === 0) return null;
+      return rows
+        .map((row) => {
+          const altered = row.last_altered instanceof Date ? row.last_altered.toISOString() : text(row.last_altered);
+          return `${text(row.table_name)}@${altered}#${text(row.row_count)}`;
+        })
+        .join("|");
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * What answering questions reads beyond a review: every chunk's text and
    * place (without its vector), and every entity with its aliases and the
    * chunks it was found in, so passages can be searched and expanded and a
    * question's entities lead to their documents. Passage search by meaning is
    * Cortex Search's, when a service is named (FLAKEGRAPH_CORTEX_SEARCH_SERVICE).
    */
-  private async withRetrievalRows(graphId: string, dataset: GraphDataset): Promise<GraphDataset> {
-    const chunks = (await this.sql.query(RETRIEVAL_CHUNK_QUERY, [graphId])).map(withoutEmbedding);
-    const nodes = (await this.sql.query(RETRIEVAL_NODE_QUERY, [graphId])).map(withoutEmbedding);
-    const blocks = await this.sql.query(RETRIEVAL_BLOCK_QUERY, [graphId]);
+  private async withRetrievalRows(graphId: string, graph: Promise<GraphDataset>): Promise<GraphDataset> {
+    const [dataset, chunks, nodes, blocks, dataTables] = await Promise.all([
+      graph,
+      this.sql.query(RETRIEVAL_CHUNK_QUERY, [graphId]).then((rows) => rows.map(withoutEmbedding)),
+      this.sql.query(RETRIEVAL_NODE_QUERY, [graphId]).then((rows) => rows.map(withoutEmbedding)),
+      this.sql.query(RETRIEVAL_BLOCK_QUERY, [graphId]),
+      this.dataTableRows(graphId),
+    ]);
     const retrieval = { ...dataset, chunks, nodes };
-    attachDataTableRows(retrieval, await this.dataTableRows(graphId));
+    attachDataTableRows(retrieval, dataTables);
     // As a stored graph's: tables and charts by their structure, for the tools that return rows.
     attachRetrievalSource(retrieval, { directory: null, blocks });
     const service = process.env.FLAKEGRAPH_CORTEX_SEARCH_SERVICE?.trim();
@@ -1912,9 +2030,11 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   private async dataTableRows(graphId: string): Promise<DataTableRows> {
     const values = this.dataValues(graphId);
     try {
-      const tables = await this.sql.query(DATA_TABLE_QUERY, [graphId]);
-      if (tables.length === 0) return { tables: [], columns: [], values };
-      return { tables, columns: await this.sql.query(DATA_COLUMN_QUERY, [graphId]), values };
+      const [tables, columns] = await Promise.all([
+        this.sql.query(DATA_TABLE_QUERY, [graphId]),
+        this.sql.query(DATA_COLUMN_QUERY, [graphId]),
+      ]);
+      return tables.length === 0 ? { tables: [], columns: [], values } : { tables, columns, values };
     } catch (error) {
       if (error instanceof Error && /does not exist|not authorized/i.test(error.message)) {
         return { tables: [], columns: [], values };
@@ -1945,11 +2065,8 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   }
 
   /** Put what each relation's observations state on the edge a review reads it from, as a stored graph's are. */
-  private async withEdgeDetail(graphId: string, edges: readonly Record<string, unknown>[]): Promise<void> {
-    const observations = (await this.sql.query(EDGE_DETAIL_QUERY, [graphId])).map((row) => ({
-      ...row,
-      quantities: variantList(row.quantities),
-    }));
+  private withEdgeDetail(edges: readonly Record<string, unknown>[], rows: readonly Record<string, unknown>[]): void {
+    const observations = rows.map((row) => ({ ...row, quantities: variantList(row.quantities) }));
     const quantities = edgeQuantities(observations);
     const stated = edgeStatedTypes(observations);
     for (const edge of edges) {
@@ -1963,11 +2080,18 @@ export class SnowflakeRuntime implements GraphAccessPlane {
     }
   }
 
-  private async withFindings(graphId: string, communities: readonly Record<string, unknown>[]): Promise<void> {
-    const findings = await this.sql.query(COMMUNITY_FINDING_QUERY, [graphId]);
+  /** Each community's findings, grouped by community once rather than filtered for each. */
+  private withFindings(communities: readonly Record<string, unknown>[], findings: readonly Record<string, unknown>[]): void {
+    const byCommunity = new Map<string, Record<string, unknown>[]>();
+    for (const row of findings) {
+      const id = text(row.community_id);
+      const rows = byCommunity.get(id);
+      if (rows) rows.push(row);
+      else byCommunity.set(id, [row]);
+    }
     for (const community of communities) {
-      const rows = findings.filter((row) => text(row.community_id) === text(community.id));
-      if (rows.length > 0) {
+      const rows = byCommunity.get(text(community.id));
+      if (rows) {
         community.findings = rows;
       }
     }
@@ -2094,6 +2218,22 @@ export class SnowflakeRuntime implements GraphAccessPlane {
   private attempt<A>(run: () => Promise<A>, fallback: string): Effect.Effect<A, ControlPlaneError> {
     return Effect.tryPromise({ try: run, catch: (cause) => fromCause(cause, fallback) });
   }
+
+  /** As `attempt`, for a change to runs or graphs: the next run list and service states are read afresh. */
+  private mutate<A>(run: () => Promise<A>, fallback: string): Effect.Effect<A, ControlPlaneError> {
+    return this.attempt(async () => {
+      try {
+        return await run();
+      } finally {
+        const cache = this.cache();
+        for (const key of cache.keys()) {
+          if (key.startsWith("runs:") || key.startsWith("services:")) {
+            cache.delete(key);
+          }
+        }
+      }
+    }, fallback);
+  }
 }
 
 /** The plane a hosted console serves a viewer through, against the service's own account. */
@@ -2133,6 +2273,17 @@ function grantFromRow(row: SqlRow): GraphGrant {
     grantedBy: principalKey(text(row.granted_by)) || SYSTEM_PRINCIPAL,
     grantedAt: text(row.created_at),
   };
+}
+
+/** The owner and grants a run's row carries, as `roleFor` reads them. */
+function accessRecord(row: SqlRow): GraphAccessRecord {
+  return { owner: text(row.owner) || null, grants: variantList(row.grants).map((grant) => grantFromRow(asRecord(grant))) };
+}
+
+/** Seconds since a run's job row last changed, by this server's clock. */
+function quietSeconds(row: SqlRow): number {
+  const updated = Number(row.updated_epoch_ms);
+  return Number.isFinite(updated) && updated > 0 ? (Date.now() - updated) / 1000 : 0;
 }
 
 function annotate(run: RunSnapshot, record: GraphAccessRecord, role: GraphRole | null): RunSnapshot {

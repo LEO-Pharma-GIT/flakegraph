@@ -3,7 +3,7 @@ import { copyFile, link, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { SourceObject } from "../protocol/schema";
-import { isReadableFileName } from "../providers";
+import { isReadableFileName } from "../readable-files";
 import type { SnowflakeSql, SqlRow } from "./client";
 
 const SAFE_STAGE = /^[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*){0,2}$/;

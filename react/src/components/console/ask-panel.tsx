@@ -46,6 +46,13 @@ export function AskPanel({
   const production = perspectives.filter((item) => item.lifecycle === "production");
   const starters = uniqueQuestions([...(production[0]?.suggestedQuestions ?? []), ...graphQuestions]).slice(0, STARTER_LIMIT);
   const [question, setQuestion] = useState(starters[0] ?? "");
+  // The tab can open before the graph's questions arrive: the first one fills
+  // the box when it does, unless something was typed meanwhile.
+  const [seeded, setSeeded] = useState(Boolean(starters[0]));
+  if (!seeded && starters[0]) {
+    setSeeded(true);
+    setQuestion((current) => current || starters[0]!);
+  }
   // The planner picks local, global or drift per question; a person should
   // only have to choose when they know better.
   const [mode, setMode] = useState<QueryMode | "auto">("auto");
@@ -75,6 +82,9 @@ export function AskPanel({
   const { messages, sendMessage, status, stop, error, setMessages } = useChat<AskUIMessage>({
     id: `${runId}:${mode}:${perspectiveId}`,
     transport,
+    // A streamed answer arrives a few characters at a time; one render per
+    // ANSWER_THROTTLE_MS still reads as live and costs a fraction of one per delta.
+    throttle: ANSWER_THROTTLE_MS,
     onError: (next) => toast.error(next.message),
   });
   useEffect(() => {
@@ -82,13 +92,18 @@ export function AskPanel({
   }, [runId, setMessages]);
 
   const pending = status === "submitted" || status === "streaming";
-  const assistant = [...messages].reverse().find((message) => message.role === "assistant");
-  const answerText = assistant ? textFromMessage(assistant) : "";
-  const statuses = statusParts(messages);
-  const latestStatus = statuses.at(-1);
-  const tools = toolParts(messages);
-  const citations = citationsFromTools(tools);
-  const consumption = consumptionFromTools(tools);
+  // Read from the messages once per update, not again for each keystroke in the question box.
+  const { answerText, latestStatus, tools, citations, consumption } = useMemo(() => {
+    const assistant = messages.findLast((message) => message.role === "assistant");
+    const tools = toolParts(messages);
+    return {
+      answerText: assistant ? textFromMessage(assistant) : "",
+      latestStatus: statusParts(messages).at(-1),
+      tools,
+      citations: citationsFromTools(tools),
+      consumption: consumptionFromTools(tools),
+    };
+  }, [messages]);
   const modeHint = MODES.find((item) => item.id === mode)?.hint;
 
   return (
@@ -335,6 +350,9 @@ function consumptionFromTools(tools: Array<{ output?: unknown }>): { entities: n
   }
   return null;
 }
+
+/** How often a streaming answer re-renders, at most. */
+const ANSWER_THROTTLE_MS = 50;
 
 /** Passages listed under an answer before "Show all". */
 const CITATION_PREVIEW = 8;

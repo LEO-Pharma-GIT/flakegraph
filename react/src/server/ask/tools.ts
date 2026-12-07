@@ -67,7 +67,7 @@ import {
   searchRelations,
 } from "./retrieve";
 import { intersectIds, scopeDataset, scopedDocumentIds } from "./scope";
-import type { AskScope, QueryMode, SearchProgressUpdate } from "./types";
+import type { AskScope, QueryMode, QueryRetrievalPlan, SearchProgressUpdate } from "./types";
 
 /**
  * What the agent learned about the question before searching (question-scope.ts),
@@ -86,6 +86,8 @@ export interface AskToolSession {
   preferredMode?: QueryMode;
   defaultTopK?: number;
   onProgress?: (update: SearchProgressUpdate) => void;
+  /** The question's request: model calls made outside a tool call end with it. */
+  signal?: AbortSignal;
 }
 
 const topKSchema = z.number().int().min(1).max(TOOL_MAX_TOP_K).optional();
@@ -157,6 +159,8 @@ export function createAskTools(input: AskToolSession) {
     const allowed = new Set(dataScopeIds);
     return { documentIds: (scoped.documentIds ?? dataScopeIds).filter((id) => allowed.has(id)) };
   };
+  // A query searchGraph is asked again in this question is not planned again.
+  const plans = new Map<string, Promise<QueryRetrievalPlan>>();
   const documentNames = documentNameIndex(session.dataset.documents);
   const records = documentRecords(session.dataset);
   const entityDocuments = entityDocumentIndex(session.dataset);
@@ -187,6 +191,16 @@ Use this first for any factual question: exact facts, numbers, percentages, date
         const scoped = documentScope(documentIds);
         if (scoped.mismatch) {
           return structuredObservation("GRAPH_DOCUMENT_SCOPE_MISMATCH", scoped.mismatch);
+        }
+        if (input.dataset.chunks.length === 0) {
+          // A graph built without its documents' text has nothing to search
+          // here; saying so sends the model to the graph instead of on to an
+          // answer that the graph does not hold what it does.
+          return structuredObservation("GRAPH_EMPTY_RESULT", {
+            query,
+            tool: "searchPassages",
+            reason: "This graph holds no document passages. Search its entities, relations and quotes with searchGraph or searchEvidence instead.",
+          });
         }
         const result = await searchPassages(input.dataset, {
           query,
@@ -410,7 +424,9 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
               .map(toPassage),
           );
         };
-        const sources: PerDocumentSource[] = await Promise.all(chosen.map((card) => sourceFor(card, false)));
+        // Each document is read as soon as its own passages are found; its
+        // searches are reranked together with the other documents' (passage-rerank.ts).
+        const sources = chosen.map((card) => sourceFor(card, false));
         const readOptions = {
           signal: options?.abortSignal,
           assumptions: session.question?.scope?.assumptions ?? [],
@@ -427,8 +443,7 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
         );
         let reread = 0;
         if (silentExact.length) {
-          const deeper = await Promise.all(silentExact.map((index) => sourceFor(chosen[index]!, true)));
-          const second = await readEachDocument(question, deeper, readOptions);
+          const second = await readEachDocument(question, silentExact.map((index) => sourceFor(chosen[index]!, true)), readOptions);
           second.forEach((finding, position) => {
             if (finding.relevant) {
               findings[silentExact[position]!] = finding;
@@ -482,7 +497,7 @@ If the user names a document, pass its exact document id from listDocuments. Omi
         communityLevel: z.number().int().min(0).max(4).optional(),
         topK: topKSchema,
       }),
-      execute: async ({ query, mode, documentIds, rerank, communityLevel, topK }) => {
+      execute: async ({ query, mode, documentIds, rerank, communityLevel, topK }, options) => {
         if (session.dataset.nodes.length === 0) {
           return structuredObservation("GRAPH_HAS_NO_ENTITIES", {
             message: "This graph has no entities to search.",
@@ -502,6 +517,8 @@ If the user names a document, pass its exact document id from listDocuments. Omi
           rerank: rerank ?? false,
           communityLevel,
           onProgress: session.onProgress,
+          abortSignal: options?.abortSignal ?? session.signal,
+          plans,
         });
         if (!hasGraphHit(result)) {
           return structuredObservation("GRAPH_EMPTY_RESULT", {

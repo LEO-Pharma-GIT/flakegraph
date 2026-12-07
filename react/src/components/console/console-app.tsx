@@ -1,17 +1,16 @@
 "use client";
 
 import { Suspense, useCallback, useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import { Menu } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
-import { AppProviders, trpc } from "@/components/providers";
+import { AppProviders, trpc, useSession } from "@/components/providers";
+import { RUN_LIST_INPUT } from "@/deltas/runs";
 import { Sidebar } from "@/components/console/sidebar";
 import { IngestionForm } from "@/components/console/ingestion-form";
 import { RunWorkspace } from "@/components/console/run-workspace";
-import { FleetView } from "@/components/console/fleet-view";
-import { CommandPalette } from "@/components/console/command-palette";
-import { StaffIncidentPage } from "@/components/console/operator-tools";
-import { SdkKeysPage } from "@/components/console/sdk-keys";
 import { AnalystHome, WelcomeBack } from "@/components/console/workspace-panels";
+import { CommandPaletteLauncher } from "@/components/console/command-palette-launcher";
 import { PageHeader } from "@/components/console/page-header";
 import type { RuntimeMode } from "@/server/protocol/schema";
 import { Alert } from "@/components/ui/alert";
@@ -19,6 +18,29 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
+// New and run are where people land, so they load with the console; the rest
+// load when opened, behind their real page header so nothing moves when they
+// arrive. The command palette's launcher loads its body likewise.
+function PageSkeleton({ kicker, title }: { kicker: string; title: string }) {
+  return (
+    <div className="space-y-6" aria-busy="true">
+      <PageHeader kicker={kicker} title={title} />
+      <Skeleton className="h-64 w-full" />
+    </div>
+  );
+}
+const FleetView = dynamic(() => import("@/components/console/fleet-view").then((m) => m.FleetView), {
+  ssr: false,
+  loading: () => <PageSkeleton kicker="Infrastructure" title="Compute fleet" />,
+});
+const StaffIncidentPage = dynamic(() => import("@/components/console/operator-tools").then((m) => m.StaffIncidentPage), {
+  ssr: false,
+  loading: () => <PageSkeleton kicker="Staff" title="Staff incident" />,
+});
+const SdkKeysPage = dynamic(() => import("@/components/console/sdk-keys").then((m) => m.SdkKeysPage), {
+  ssr: false,
+  loading: () => <PageSkeleton kicker="Access" title="SDK keys" />,
+});
 const runtimeParser = parseAsStringLiteral(["local", "kubernetes", "snowflake"] as const);
 const pageParser = parseAsStringLiteral(["new", "run", "fleet", "staff", "keys"] as const);
 
@@ -43,8 +65,10 @@ function ConsoleInner() {
   const [navOpen, setNavOpen] = useState(false);
   const [jumpSearch, setJumpSearch] = useState("");
   const utils = trpc.useUtils();
-  const session = trpc.auth.session.useQuery();
-  const runs = trpc.runs.list.useQuery({ limit: 100 });
+  const session = useSession();
+  // Read with the session, in its batch, so the compose form has them when it opens.
+  trpc.auth.samplePacks.useQuery();
+  const runs = trpc.runs.list.useQuery(RUN_LIST_INPUT);
   const role = session.data?.role ?? "operator";
   const analyst = role === "analyst";
   const canCluster = Boolean(session.data?.capabilities?.includes("cluster"));
@@ -125,7 +149,7 @@ function ConsoleInner() {
 
   return (
     <div className="flex min-h-svh bg-background">
-      <CommandPalette
+      <CommandPaletteLauncher
         runId={runId}
         role={role}
         canFleet={canCluster && !analyst}
@@ -239,8 +263,8 @@ function ConsoleInner() {
             capabilities={capabilities}
             lastSuccessRuntime={session.data?.lastSuccessRuntime ?? null}
             suggestionMode={session.data?.suggestionMode ?? "on-request"}
+            // The form has already put the new run in the caches.
             onSubmitted={async (id) => {
-              await utils.runs.list.invalidate();
               await navigateTo("run", id);
             }}
           />
@@ -267,13 +291,12 @@ function ConsoleInner() {
               setJumpSearch("");
               await navigateTo("new", null);
             }}
+            // A delete, or leaving a shared graph, has already taken it out of the catalog.
             onDeleted={async () => {
-              await utils.runs.list.invalidate();
               await navigateTo("new", null);
             }}
             onOpenRun={async (id) => {
               setJumpSearch("");
-              await utils.runs.list.invalidate();
               await navigateTo("run", id);
             }}
           />

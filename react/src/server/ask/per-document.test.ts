@@ -238,6 +238,19 @@ describe("readEachDocument under load", () => {
     expect(finding?.relevant).toBe(true);
   });
 
+  it("reads a document as soon as its passages are found, without waiting for the others'", async () => {
+    let gathered!: (value: ReturnType<typeof source>) => void;
+    const late = new Promise<ReturnType<typeof source>>((resolve) => (gathered = resolve));
+    const before = prompts.length;
+    const reading = readEachDocument("What did irrigation change?", [
+      late,
+      Promise.resolve(source("doc_ready", "Ready report", "With irrigation the yield rose 12%.")),
+    ]);
+    await vi.waitFor(() => expect(prompts.slice(before).some((prompt) => prompt.includes("Ready report"))).toBe(true));
+    gathered(source("doc_late", "Late report", "Soil pH ranged from 5.5 to 7."));
+    expect((await reading).map((finding) => finding.documentId)).toEqual(["doc_late", "doc_ready"]);
+  });
+
   it("keeps the calls of every question together within the shared slots", async () => {
     mostInFlight = 0;
     const slow = (prefix: string) =>

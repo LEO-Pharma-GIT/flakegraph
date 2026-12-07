@@ -639,8 +639,9 @@ class GraphSettings(_SettingsModel):
     # the documents). Turn it on for graphs explored mainly by broad themes.
     community_reports: bool = False
     # Provider batches finalization keeps in flight: identity adjudication,
-    # description merges, community reports and, on Spark, embeddings. The
-    # local finalizer runs this many at once. Spark divides it across its
+    # description merges, community reports and embeddings (remote embedding
+    # adapters send one call's batches this many at a time, also outside
+    # finalization). The local finalizer runs this many at once. Spark divides it across its
     # execution slots (executor instances x cores), each running at least one,
     # so a multiple of the slot count is the figure to set; see
     # docs/kubernetes-fleet.md for sizing it against serving capacity.

@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { documentCounts, errorMessage, snapshotFromStatus, stageProgress } from "./fleet-status";
+import status from "./__fixtures__/fleet-status/distributed-status.json";
+import type { RunSummaryRows } from "./db/client";
+import {
+  documentCounts,
+  errorMessage,
+  runStatusPayload,
+  runSummaryFromRows,
+  snapshotFromStatus,
+  stageProgress,
+} from "./fleet-status";
 import type { RunSnapshot } from "./protocol/schema";
 
 const base: RunSnapshot = {
@@ -126,5 +135,49 @@ describe("fleet status", () => {
       documents_failed: 2,
     };
     expect(snapshotFromStatus(payload, base).documentsFailed).toBe(documentCounts(counts).failed + 2);
+  });
+});
+
+/** Timestamps compared as instants: the CLI prints microseconds and the session's offset. */
+function instants(value: unknown): unknown {
+  if (typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/.test(value)) {
+    return new Date(Date.parse(value)).toISOString();
+  }
+  if (Array.isArray(value)) {
+    return value.map(instants);
+  }
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, instants(item)]));
+  }
+  return value;
+}
+
+// Recorded from one PostgreSQL store: the rows the console reads for each run,
+// and what `flakegraph distributed status` printed for it at `now`.
+describe("reading run status from the store, as the CLI does", () => {
+  const runs = status.runs as unknown as Record<string, { rows: RunSummaryRows; now: string; cli: Record<string, unknown> }>;
+
+  it.each(Object.keys(runs))("prints what `distributed status` printed for %s", (runId) => {
+    const { rows, now, cli } = runs[runId]!;
+    expect(instants(runStatusPayload(runSummaryFromRows(rows), status.settings, new Date(now)))).toEqual(instants(cli));
+  });
+
+  it("covers every verdict and warning the CLI gives", () => {
+    const diagnostics = Object.values(runs).map(({ cli }) => cli.diagnostics as { state: string; warnings: Array<{ code: string }> });
+    expect(new Set(diagnostics.map((item) => item.state))).toEqual(new Set(["processing", "attention_required", "terminal"]));
+    expect(new Set(diagnostics.flatMap((item) => item.warnings.map((warning) => warning.code)))).toEqual(
+      new Set(["CONFIG_DIGEST_MISMATCH", "FLEET_DIGEST_MISMATCH", "QUEUED_WORK_NOT_ADVANCING", "ACTIVE_WORK_NOT_ADVANCING"]),
+    );
+  });
+
+  it("does not call queued work stalled before five quiet minutes", () => {
+    const { rows, cli } = runs["run-stalled"]!;
+    const early = new Date(Date.parse(String(cli.updated_at)) + 299_000);
+    const diagnostics = runStatusPayload(runSummaryFromRows(rows), status.settings, early).diagnostics as {
+      seconds_since_update: number;
+      warnings: Array<{ code: string }>;
+    };
+    expect(diagnostics.seconds_since_update).toBe(299);
+    expect(diagnostics.warnings.map((item) => item.code)).toEqual(["CONFIG_DIGEST_MISMATCH", "FLEET_DIGEST_MISMATCH"]);
   });
 });

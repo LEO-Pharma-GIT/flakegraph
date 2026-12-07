@@ -464,6 +464,26 @@ def test_distributed_publish_writes_a_finished_graph_through_the_configured_writ
     }
 
 
+def test_distributed_digest_prints_what_status_judges_by_without_a_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings.load(overrides={"distributed": {"lease_seconds": 1200}})
+    monkeypatch.setattr("kg_processor.cli.Settings.load", lambda _config: settings)
+
+    def no_store(_settings: Settings) -> None:
+        raise AssertionError("digest must not open the coordination store")
+
+    monkeypatch.setattr("kg_processor.factories.build_distributed_store", no_store)
+
+    result = runner.invoke(app, ["distributed", "digest"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "config_digest": distributed_processing_config_digest(settings),
+        "lease_seconds": 1200,
+    }
+
+
 def test_distributed_status_keeps_the_fleet_warning_when_tasks_are_included(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

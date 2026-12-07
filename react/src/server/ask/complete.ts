@@ -56,6 +56,7 @@ export async function completeAsk(args: {
     scope,
     preferredMode: args.mode,
     defaultTopK: args.topK,
+    signal: args.abortSignal,
   });
   // Streamed although the answer is returned whole: a long answer written in
   // one call sends nothing until it ends, and the runtime's fetch gives up on

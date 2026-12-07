@@ -8,8 +8,17 @@ from typing import Any
 from documents import chunk, window
 
 from kg_processor.adapters.llm.fake import FakeLlmProvider
+from kg_processor.application.extraction_grounding import (
+    build_ocr_tolerant_text_index,
+    indexed_ocr_tolerant_surface_occurs,
+    ocr_tolerant_surface_occurs,
+    surface_occurs,
+)
 from kg_processor.application.llm_extractors import LlmEntityExtractor, LlmRelationExtractor
-from kg_processor.application.two_pass_extraction import _relation_inventory_for_window
+from kg_processor.application.two_pass_extraction import (
+    _entities_grounded_in_window,
+    _relation_inventory_for_window,
+)
 from kg_processor.domain.extraction import EntityMention, ExtractionWindow
 from kg_processor.domain.ontology import OntologyProfile
 from kg_processor.ports.llm import StructuredCompletionRequest, StructuredCompletionResult
@@ -251,3 +260,54 @@ def test_a_located_relation_whose_endpoint_ocr_misread_is_labelled_ocr_tolerant(
     assert observation.target_surface == "Acrne Workshop"
     assert outcome.trace["record_actions"]["llm_grounding_located"] == 1
     assert outcome.trace["record_actions"]["ocr_tolerant_grounding"] == 1
+
+
+def test_indexed_window_grounding_selects_what_per_entity_reads_did() -> None:
+    """Reading each chunk once selects the same entities, in order, as re-reading per entity."""
+
+    extraction_window = window(
+        chunk("Supplied by NorthwindChemicalsLtd to the Acrne Workshop.", chunk_id="chunk-1"),
+        chunk("Globex Tools audited Stain1ess steel; the QRT signed off.", chunk_id="chunk-2"),
+        chunk("Initech Labs | Umbrella ApSHooliTech", chunk_id="chunk-3"),
+    )
+    names = [
+        "Northwind Chemicals Ltd",
+        "Acme Workshop",
+        "Globex Tools",
+        "Stainless steel",
+        "Quality Review Team",
+        "Initech",
+        "Hooli Tech",
+        "Umbrella ApS",
+        "Vandelay Industries",
+        "Tools",
+        "Steel",
+        "Soylent Corporation",
+    ]
+    mentions = [_mention(f"e{index}", name) for index, name in enumerate(names)]
+    mentions[4] = mentions[4].model_copy(update={"aliases": ["QRT"]})
+    mentions[8] = mentions[8].model_copy(update={"is_document_context": True})
+
+    rebuilt = [
+        entity
+        for entity in mentions
+        if entity.is_document_context
+        or any(
+            surface_occurs(item.content, [entity.name, *entity.aliases])
+            for item in extraction_window.chunks
+        )
+        or any(
+            ocr_tolerant_surface_occurs(item.content, [entity.name, *entity.aliases])
+            for item in extraction_window.chunks
+        )
+    ]
+
+    assert _entities_grounded_in_window(mentions, extraction_window) == rebuilt
+    assert {entity.id for entity in rebuilt} >= {"e0", "e1", "e3", "e8"}
+    assert len(rebuilt) < len(mentions)
+    for item in extraction_window.chunks:
+        index = build_ocr_tolerant_text_index(item.content)
+        for name in names:
+            assert indexed_ocr_tolerant_surface_occurs(index, [name]) == (
+                ocr_tolerant_surface_occurs(item.content, [name])
+            )

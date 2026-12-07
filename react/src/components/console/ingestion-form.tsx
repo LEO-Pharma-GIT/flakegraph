@@ -3,7 +3,10 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { FolderOpen, Upload } from "lucide-react";
 import { toast } from "sonner";
-import { trpc } from "@/components/providers";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKeys, trpc, useSession, type SessionView } from "@/components/providers";
+import { upsertRun } from "@/deltas/runs";
+import { prepareQueryUpdate, updateQueryCache } from "@/lib/query-cache";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,16 +19,17 @@ import { GuideCard } from "@/components/console/guide-card";
 import { OntologyEditor, ontologyProblem } from "@/components/console/ontology-editor";
 import { PageHeader } from "@/components/console/page-header";
 import { SnowflakePreflightCard } from "@/components/console/operator-tools";
-import {
-  DEFAULT_PROVIDER_PARALLELISM,
-  type Capability,
-  type IngestionRequest,
-  type OntologySelection,
-  type ProviderSelection,
-  type RunPriority,
-  type RuntimeMode,
-  type SourceKind,
-  type StorageKind,
+import { DEFAULT_PROVIDER_PARALLELISM } from "@/server/protocol/constants";
+import type {
+  Capability,
+  IngestionRequest,
+  OntologySelection,
+  ProviderSelection,
+  RunPriority,
+  RunSnapshot,
+  RuntimeMode,
+  SourceKind,
+  StorageKind,
 } from "@/server/protocol/schema";
 import {
   CORTEX_EMBEDDING_MODELS_BY_WIDTH,
@@ -97,11 +101,12 @@ export function IngestionForm({
   revision = null,
   onSubmitted,
 }: IngestionFormProps) {
-  const session = trpc.auth.session.useQuery();
+  const session = useSession();
   // Sample packs are offered only when their files are on the host the
   // runtime reads from; the fleet image carries the small one, a laptop
   // checkout both, a bare install none.
-  const samplePacks: readonly SamplePack[] = session.data?.samplePacks ?? [];
+  const packs = trpc.auth.samplePacks.useQuery();
+  const samplePacks: readonly SamplePack[] = packs.data ?? [];
   const isSamplePath = (path: string) => samplePacks.some((sample) => sample.path === path);
   // A failed start may have recorded the run, so the next attempt takes a new id.
   const [jobId, setJobId] = useState(() => cryptoRandom("run"));
@@ -230,16 +235,38 @@ export function IngestionForm({
     return typeof width === "number" ? all.filter((choice) => choice.dimension === width) : all;
   }, [modelChoices.data, storedEmbeddingWidth.data]);
   const previewConfig = trpc.ingestion.config.preview.useMutation(quiet);
-  const submit = trpc.runs.submit.useMutation(quiet);
-  const scanPii = trpc.ingestion.scanPii.useMutation(quiet);
-  const ackPii = trpc.ingestion.acknowledgePii.useMutation({
-    onSuccess: () => {
-      if (request) {
-        scanPii.mutate({ source: request.source, sourceKey });
-      }
+  // A started run goes into the catalog and its own page's cache before the
+  // page opens, so neither waits for a read.
+  const queryClient = useQueryClient();
+  const submit = trpc.runs.submit.useMutation({
+    ...quiet,
+    onMutate: () => ({
+      list: prepareQueryUpdate(queryClient, queryKeys.runList()),
+      session: prepareQueryUpdate(queryClient, queryKeys.session()),
+    }),
+    onSuccess: (snapshot, request, revisions) => {
+      queryClient.setQueryData(queryKeys.run(snapshot.runId), snapshot);
+      void updateQueryCache<RunSnapshot[]>(queryClient, queryKeys.runList(), (list) => upsertRun(list, snapshot), {
+        revision: revisions.list,
+      });
+      // The server records the runtime a Start used; the next Start compares against it.
+      void updateQueryCache<SessionView>(
+        queryClient,
+        queryKeys.session(),
+        (session) => ({ ...session, lastSuccessRuntime: (request as IngestionRequest).runtime }),
+        { revision: revisions.session },
+      );
     },
+  });
+  const scanPii = trpc.ingestion.scanPii.useMutation(quiet);
+  // The source whose PII was acknowledged here: the scan on screen stops
+  // blocking without listing and scanning the source again.
+  const [acknowledgedSource, setAcknowledgedSource] = useState<string | null>(null);
+  const ackPii = trpc.ingestion.acknowledgePii.useMutation({
+    onSuccess: (result) => setAcknowledgedSource(result.piiAcknowledged),
     onError: (error) => toast.error(error.message),
   });
+  const piiBlocked = Boolean(scanPii.data?.blocked) && scanPii.variables?.sourceKey !== acknowledgedSource;
   // Which step of Start is running, so the button says so.
   const [starting, setStarting] = useState<"pii" | "preflight" | "submit" | null>(null);
   // What the run would read, named before it starts: local paths list at
@@ -293,7 +320,8 @@ export function IngestionForm({
   // empty state first.
   const cloneWaiting = useStorageItem("session", "flakegraph.pending-clone") === "1";
   const [clonedFor, setClonedFor] = useState<string | null>(null);
-  if (lastDraft && (suggestionMode === "auto-fill" || cloneWaiting) && clonedFor !== runtime) {
+  // The packs are read first: a clone of a pack's run opens on that pack.
+  if (lastDraft && !packs.isPending && (suggestionMode === "auto-fill" || cloneWaiting) && clonedFor !== runtime) {
     setClonedFor(runtime);
     applyClone(lastDraft);
   }
@@ -444,7 +472,7 @@ export function IngestionForm({
     setCapabilitiesSeen(capabilities);
     setOutputKind(capabilities.has("spcs") ? "snowflake" : "local_files");
   }
-  if (choice === "sample" && (!capabilities.has("local") || (session.data && samplePacks.length === 0))) {
+  if (choice === "sample" && (!capabilities.has("local") || (packs.data && samplePacks.length === 0))) {
     setChoice(defaultSourceKind(capabilities));
     setSourcePath("");
   }
@@ -1251,7 +1279,7 @@ export function IngestionForm({
       ) : null}
 
       {scanPii.data?.hits.length ? (
-        scanPii.data.blocked ? (
+        piiBlocked ? (
           <Alert variant="destructive">
             PII {summarizeHits(scanPii.data.hits)}. Embeddings will not be
             written until you acknowledge residual risk.

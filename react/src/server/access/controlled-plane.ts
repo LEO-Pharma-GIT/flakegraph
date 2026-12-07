@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import { listRunRecords, snapshotFromRecord } from "../catalog";
+import { catalogChanged, catalogGeneration, snapshotFromRecord, type CatalogRecord } from "../catalog";
 import path from "node:path";
 import { Cause, Effect, Exit } from "effect";
 import { canonicalPath, isWithin } from "../confine";
@@ -40,7 +40,7 @@ import {
   type AccessState,
 } from "./store";
 import { graphIsKnown, runIsKnown } from "./known";
-import { exclusiveUploads, graphFootprint, removeGraphRecords } from "../graph-cleanup";
+import { allRunRecords, exclusiveUploads, graphFootprint, removeGraphRecords } from "../graph-cleanup";
 
 export { NO_ACCESS } from "./graph-access";
 
@@ -54,6 +54,47 @@ const RUN_SCAN_LIMIT = 5_000;
 
 /** A list's size when the caller names none. */
 const DEFAULT_LIST_LIMIT = 100;
+
+/**
+ * How long one scan of a runtime's runs answers every request in the process.
+ * A page asks for runs, the workspace and a run at once, and several people
+ * poll; within this window they share one scan, and requests that arrive while
+ * it is under way wait for it rather than starting their own. Any change made
+ * through the console - a submission, a cancel, a rename, a deletion, a run
+ * record whose status moved - starts a new scan at once, so only work done
+ * elsewhere (a fleet worker finishing) can take this long to show. What each
+ * viewer may see is still decided per request, over the whole scan.
+ */
+const RUN_SCAN_TTL_MS = 2_000;
+
+interface RunScan {
+  runs: Promise<readonly RunSnapshot[]>;
+  /** The catalog generation the scan started at. */
+  generation: number;
+  /** When the scan finished; null while it is under way. */
+  finishedAt: number | null;
+}
+
+/** On `globalThis`: Next may bundle the routes that list runs apart. */
+const scansHolder = globalThis as typeof globalThis & { flakegraphRunScans?: Map<string, RunScan> };
+
+function sharedScan(stateRoot: string, runtime: string, scan: () => Promise<readonly RunSnapshot[]>): RunScan {
+  const scans = (scansHolder.flakegraphRunScans ??= new Map());
+  const key = JSON.stringify([canonicalPath(stateRoot), runtime]);
+  const generation = catalogGeneration();
+  const cached = scans.get(key);
+  if (cached && cached.generation === generation &&
+      (cached.finishedAt === null || Date.now() - cached.finishedAt < RUN_SCAN_TTL_MS)) {
+    return cached;
+  }
+  const entry: RunScan = { runs: scan(), generation, finishedAt: null };
+  scans.set(key, entry);
+  entry.runs.then(
+    () => { entry.finishedAt = Date.now(); },
+    () => { if (scans.get(key) === entry) scans.delete(key); },
+  );
+  return entry;
+}
 
 /**
  * Conflicting graph/run mutations share a queue across request contexts. The
@@ -95,7 +136,7 @@ export function controlledPlane(inner: ControlPlane, viewer: Viewer, stateRoot: 
 class ControlledPlane implements GraphAccessPlane {
   readonly runtime: ControlPlane["runtime"];
   readonly capabilities: ReadonlySet<Capability>;
-  private runsMemo: Promise<readonly RunSnapshot[]> | null = null;
+  private runsMemo: RunScan | null = null;
 
   constructor(
     private readonly inner: ControlPlane,
@@ -123,7 +164,9 @@ class ControlledPlane implements GraphAccessPlane {
   visibleGraphs(): Effect.Effect<ReadonlyMap<string, GraphRole>, ControlPlaneError> {
     return this.attempt(async () => {
       const state = await loadAccess(this.stateRoot);
-      const owners = firstOwners(await this.allRuns());
+      const scan = this.scan();
+      const owners = firstOwners(await scan.runs);
+      await this.persistOwners(owners, scan.generation, state);
       const graphIds = new Set([...owners.keys(), ...Object.keys(state.graphs)]);
       const visible = new Map<string, GraphRole>();
       for (const graphId of graphIds) {
@@ -140,43 +183,54 @@ class ControlledPlane implements GraphAccessPlane {
     return this.attempt(async () => this.view(graphId), "Unable to read who can use this graph");
   }
 
+  /**
+   * Sharing holds the graph's reservation, as deleting it does, and decides
+   * against the access state it writes: a share cannot land on a graph that
+   * was deleted, or whose owner changed, while it waited.
+   */
   shareGraph(graphId: string, principal: string, level: AccessLevel): Effect.Effect<GraphAccessView, ControlPlaneError> {
-    return this.attempt(async () => {
-      await this.roleOrFail(graphId, "owner");
-      const grantee = validPrincipal(principal, this.policy);
-      if (!grantee) {
-        throw invalid(
-          this.policy.strict ? "Enter the person's sign-in address, such as name@example.com." : "Enter a user name.",
-        );
+    return this.attempt(() => this.mutation(graphId, [], async () => {
+      if (!(await this.exists(graphId))) {
+        throw forbidden(NO_ACCESS);
       }
-      const owner = await this.ownerOf(graphId);
-      if (owner && principalKey(owner) === grantee) {
-        throw invalid("The owner already has full access.");
-      }
-      await updateAccess(this.stateRoot, (state) => {
+      const scanned = await this.scannedOwner(graphId);
+      return updateAccess(this.stateRoot, (state) => {
+        const owner = recordFor(state, graphId)?.owner ?? scanned;
+        const role = this.roleIn(state, graphId, owner, "owner");
+        const grantee = validPrincipal(principal, this.policy);
+        if (!grantee) {
+          throw invalid(
+            this.policy.strict ? "Enter the person's sign-in address, such as name@example.com." : "Enter a user name.",
+          );
+        }
+        if (owner && principalKey(owner) === grantee) {
+          throw invalid("The owner already has full access.");
+        }
         if (owner) {
           claim(state, graphId, owner);
         }
         grant(state, graphId, grantee, level, this.who.userName || "SYSTEM");
+        return accessView(state, graphId, owner, role);
       });
-      return this.view(graphId);
-    }, "Unable to share graph");
+    }), "Unable to share graph");
   }
 
   unshareGraph(graphId: string, principal: string): Effect.Effect<GraphAccessView | null, ControlPlaneError> {
-    return this.attempt(async () => {
+    return this.attempt(() => this.mutation(graphId, [], async () => {
       const target = principalKey(principal);
       const me = principalKey(this.who.userName);
       const leaving = Boolean(me) && target === me;
-      const role = await this.roleOrFail(graphId, leaving ? "read" : "owner");
-      if (leaving && role === "owner") {
-        throw invalid("The owner cannot remove their own access.");
-      }
-      await updateAccess(this.stateRoot, (state) => {
+      const scanned = await this.scannedOwner(graphId);
+      return updateAccess(this.stateRoot, (state) => {
+        const owner = recordFor(state, graphId)?.owner ?? scanned;
+        const role = this.roleIn(state, graphId, owner, leaving ? "read" : "owner");
+        if (leaving && role === "owner") {
+          throw invalid("The owner cannot remove their own access.");
+        }
         revoke(state, graphId, target);
+        return leaving ? null : accessView(state, graphId, owner, role);
       });
-      return leaving ? null : this.view(graphId);
-    }, "Unable to remove access");
+    }), "Unable to remove access");
   }
 
   people(): Effect.Effect<readonly string[], ControlPlaneError> {
@@ -263,9 +317,11 @@ class ControlledPlane implements GraphAccessPlane {
 
   listRuns(limit?: number): Effect.Effect<readonly RunSnapshot[], ControlPlaneError> {
     return this.attempt(async () => {
-      const runs = await this.allRuns();
+      const scan = this.scan();
+      const runs = await scan.runs;
       const state = await loadAccess(this.stateRoot);
       const owners = firstOwners(runs);
+      await this.persistOwners(owners, scan.generation, state);
       const visible: RunSnapshot[] = [];
       for (const run of runs) {
         const record = effectiveRecord(state, run.graphId, owners.get(run.graphId) ?? ownerHint(run));
@@ -361,7 +417,7 @@ class ControlledPlane implements GraphAccessPlane {
   }
 
   cancel(runId: string) {
-    return this.guardRun(runId, "write", () => this.inner.cancel(runId));
+    return this.guardRun(runId, "write", () => changes(this.inner.cancel(runId)));
   }
 
   retry(runId: string, skippedFileIds: readonly string[] = []) {
@@ -376,11 +432,11 @@ class ControlledPlane implements GraphAccessPlane {
   }
 
   recover(runId: string) {
-    return this.guardRun(runId, "write", () => this.inner.recover(runId));
+    return this.guardRun(runId, "write", () => changes(this.inner.recover(runId)));
   }
 
   renameGraph(graphId: string, displayName: string) {
-    return this.guardGraph(graphId, "write", () => this.inner.renameGraph(graphId, displayName));
+    return this.guardGraph(graphId, "write", () => changes(this.inner.renameGraph(graphId, displayName)));
   }
 
   /**
@@ -392,14 +448,14 @@ class ControlledPlane implements GraphAccessPlane {
   deleteGraph(graphId: string): Effect.Effect<Record<string, number>, ControlPlaneError> {
     return this.attempt(() => this.mutation(graphId, [], async () => {
       await this.roleOrFail(graphId, "owner");
-      const runs = await this.affectedRuns(graphId);
+      const { runs, catalog } = await this.affectedRuns(graphId);
       const active = runs.filter((run) => isActiveStatus(run.status));
       if (active.length > 0) {
         throw invalid(
           `This graph still has ${active.length === 1 ? "a run" : `${active.length} runs`} under way; cancel ${active.length === 1 ? "it" : "them"} before deleting the graph. Active runs: ${active.map((run) => `${run.runId} (${String(run.raw.runtime ?? this.runtime)})`).join(", ")}.`,
         );
       }
-      const footprint = await graphFootprint(this.stateRoot, graphId, runs.map((run) => run.runId));
+      const footprint = await graphFootprint(this.stateRoot, graphId, runs.map((run) => run.runId), catalog);
       const removed = await Effect.runPromise(this.inner.deleteGraph(graphId));
       const uploads = await removeGraphRecords(this.stateRoot, footprint);
       await updateAccess(this.stateRoot, (state) => {
@@ -408,7 +464,6 @@ class ControlledPlane implements GraphAccessPlane {
           delete state.uploads[jobId];
         }
       });
-      this.runsMemo = null;
       return { ...removed, runs: footprint.runIds.length, uploads: uploads.length };
     }), "Unable to delete graph");
   }
@@ -416,18 +471,18 @@ class ControlledPlane implements GraphAccessPlane {
   deletionPreview(graphId: string): Effect.Effect<GraphDeletionPreview, ControlPlaneError> {
     return this.attempt(() => this.mutation(graphId, [], async () => {
       await this.roleOrFail(graphId, "owner");
-      const runs = await this.affectedRuns(graphId);
-      const footprint = await graphFootprint(this.stateRoot, graphId, runs.map((run) => run.runId));
+      const { runs, catalog } = await this.affectedRuns(graphId);
+      const footprint = await graphFootprint(this.stateRoot, graphId, runs.map((run) => run.runId), catalog);
       const record = recordFor(await loadAccess(this.stateRoot), graphId);
       return {
         graphId,
         graphName: runs.find((run) => run.graphName)?.graphName ?? graphId,
         runs: footprint.runIds.length,
         active: runs.filter((run) => isActiveStatus(run.status)).length,
-        uploads: (await exclusiveUploads(this.stateRoot, footprint)).length,
+        uploads: (await exclusiveUploads(this.stateRoot, footprint, catalog)).length,
         sharedWith: (record?.grants ?? []).map((item) => item.principal).sort(),
       };
-    }), "Unable to read what deleting this graph removes");
+    }, { changes: false }), "Unable to read what deleting this graph removes");
   }
 
   // ------------------------------------------------------------ internals
@@ -450,31 +505,43 @@ class ControlledPlane implements GraphAccessPlane {
     });
   }
 
-  private mutation<A>(graphId: string, runIds: readonly string[], action: () => Promise<A>): Promise<A> {
+  /**
+   * Hold the graph (and runs) while `action` runs. One that changes the
+   * catalog says so on both sides, so every cached run list is read again; a
+   * read that only needs the reservation (`changes: false`) leaves them be.
+   */
+  private mutation<A>(
+    graphId: string,
+    runIds: readonly string[],
+    action: () => Promise<A>,
+    { changes = true }: { changes?: boolean } = {},
+  ): Promise<A> {
     return withResources(this.stateRoot, [`graph:${graphId}`, ...runIds.map((runId) => `run:${runId}`)], async () => {
       // A queued mutation must re-read state after the preceding owner releases
-      // it; an earlier read on this request context may already be stale.
+      // it; an earlier read, on this request or another, may already be stale.
+      if (changes) catalogChanged();
       this.runsMemo = null;
       try {
         return await action();
       } finally {
+        if (changes) catalogChanged();
         this.runsMemo = null;
       }
     });
   }
 
   /** The same complete catalog footprint the graph-wide cleanup removes. */
-  private async affectedRuns(graphId: string): Promise<readonly RunSnapshot[]> {
-    const records = await listRunRecords(this.stateRoot, Number.MAX_SAFE_INTEGER, { includeWithdrawn: true });
-    const runs = new Map(records
-      .filter(({ record }) => record.graphId === graphId)
-      .map(({ record }) => [record.runId, snapshotFromRecord(record, { raw: { runtime: record.runtime } })]));
+  private async affectedRuns(graphId: string): Promise<{ runs: readonly RunSnapshot[]; catalog: readonly CatalogRecord[] }> {
+    const catalog = await allRunRecords(this.stateRoot);
+    const runs = new Map(catalog
+      .filter((record) => record.graphId === graphId)
+      .map((record) => [record.runId, snapshotFromRecord(record, { raw: { runtime: record.runtime } })]));
     // The selected runtime can report live progress newer than its catalog.
     // Other runtimes' active catalog rows remain a conservative deletion guard.
     for (const run of await Effect.runPromise(this.inner.listRuns(Number.MAX_SAFE_INTEGER))) {
       if (run.graphId === graphId) runs.set(run.runId, { ...run, raw: { ...run.raw, runtime: this.runtime } });
     }
-    return [...runs.values()];
+    return { runs: [...runs.values()], catalog };
   }
 
   private guardRun<A>(runId: string, needed: GraphRole, action: () => Effect.Effect<A, ControlPlaneError>) {
@@ -495,7 +562,11 @@ class ControlledPlane implements GraphAccessPlane {
 
   private async roleOrFail(graphId: string, needed: GraphRole, hint: string | null = null): Promise<GraphRole> {
     const state = await loadAccess(this.stateRoot);
-    const owner = (await this.ownerOf(graphId, state)) ?? hint;
+    return this.roleIn(state, graphId, (await this.ownerOf(graphId, state)) ?? hint, needed);
+  }
+
+  /** The viewer's role in this access state; refused when it does not cover what is needed. */
+  private roleIn(state: AccessState, graphId: string, owner: string | null, needed: GraphRole): GraphRole {
     const role = roleFor(effectiveRecord(state, graphId, owner), this.who, this.policy);
     const refusal = accessRefusal(role, needed);
     if (refusal) {
@@ -505,34 +576,65 @@ class ControlledPlane implements GraphAccessPlane {
   }
 
   private async view(graphId: string): Promise<GraphAccessView> {
-    const role = await this.roleOrFail(graphId, "read");
     const state = await loadAccess(this.stateRoot);
     const owner = await this.ownerOf(graphId, state);
-    const record = recordFor(state, graphId);
-    return {
-      graphId,
-      owner,
-      role,
-      shares: [...(record?.grants ?? [])].sort((left, right) => left.principal.localeCompare(right.principal)),
-    };
+    return accessView(state, graphId, owner, this.roleIn(state, graphId, owner, "read"));
   }
 
-  /** The graph's owner: the store's, else whoever submitted its earliest run. */
+  /**
+   * The graph's owner: the store's, else whoever submitted its earliest run.
+   * An owner found from the runs is written down, so the next check reads it
+   * from the store instead of looking through the runs again.
+   */
   private async ownerOf(graphId: string, loaded?: AccessState): Promise<string | null> {
     const state = loaded ?? (await loadAccess(this.stateRoot));
     const stored = recordFor(state, graphId)?.owner;
     if (stored) {
       return stored;
     }
+    const scan = this.scan();
+    const owner = firstOwners(await scan.runs).get(graphId) ?? null;
+    if (owner) {
+      await this.persistOwners(new Map([[graphId, owner]]), scan.generation, state);
+    }
+    return owner;
+  }
+
+  /** Whoever submitted the graph's earliest run, as the runs say: the owner a store without one falls back to. */
+  private async scannedOwner(graphId: string): Promise<string | null> {
     return firstOwners(await this.allRuns()).get(graphId) ?? null;
+  }
+
+  /**
+   * Write down the owners the runs name for graphs the store has none for -
+   * graphs from the command line, the fleet, or from before the store kept
+   * owners - so they are not looked up in every run again. It is who already
+   * owns them: their earliest submitter. Claiming only where no owner is
+   * recorded keeps this idempotent for every console sharing the state. A
+   * scan older than a change to the catalog may still list a graph deleted
+   * since, so its owners wait for the next scan.
+   */
+  private async persistOwners(owners: ReadonlyMap<string, string>, generation: number, state: AccessState): Promise<void> {
+    const missing = [...owners].filter(([graphId]) => !recordFor(state, graphId)?.owner);
+    if (missing.length === 0) {
+      return;
+    }
+    await updateAccess(this.stateRoot, (current) => {
+      if (catalogGeneration() !== generation) {
+        return;
+      }
+      for (const [graphId, owner] of missing) {
+        claim(current, graphId, owner);
+      }
+    });
   }
 
   /** Anywhere a graph can be recorded, not only in the runtime this request names. */
   private async exists(graphId: string): Promise<boolean> {
-    if (await graphIsKnown(this.stateRoot, graphId)) {
+    if ((await this.allRuns()).some((run) => run.graphId === graphId)) {
       return true;
     }
-    return (await this.allRuns()).some((run) => run.graphId === graphId);
+    return graphIsKnown(this.stateRoot, graphId);
   }
 
   /**
@@ -618,9 +720,14 @@ class ControlledPlane implements GraphAccessPlane {
     throw Cause.squash(exit.cause);
   }
 
-  private allRuns(): Promise<readonly RunSnapshot[]> {
-    this.runsMemo ??= Effect.runPromise(this.inner.listRuns(RUN_SCAN_LIMIT));
+  /** The runtime's recent runs: one scan, shared by the process's requests for a moment. */
+  private scan(): RunScan {
+    this.runsMemo ??= sharedScan(this.stateRoot, this.runtime, () => Effect.runPromise(this.inner.listRuns(RUN_SCAN_LIMIT)));
     return this.runsMemo;
+  }
+
+  private allRuns(): Promise<readonly RunSnapshot[]> {
+    return this.scan().runs;
   }
 
   private attempt<A>(run: () => Promise<A>, fallback: string): Effect.Effect<A, ControlPlaneError> {
@@ -675,6 +782,20 @@ function sourcePathOf(run: RunSnapshot): string | null {
   const source = raw.source as Record<string, unknown> | undefined;
   const value = raw.sourcePath ?? source?.path;
   return typeof value === "string" && value.trim() ? value : null;
+}
+
+/** A change made through the runtime: run lists scanned before it are read again. */
+function changes<A>(effect: Effect.Effect<A, ControlPlaneError>): Effect.Effect<A, ControlPlaneError> {
+  return Effect.tap(effect, () => Effect.sync(catalogChanged));
+}
+
+function accessView(state: AccessState, graphId: string, owner: string | null, role: GraphRole): GraphAccessView {
+  return {
+    graphId,
+    owner,
+    role,
+    shares: [...(recordFor(state, graphId)?.grants ?? [])].sort((left, right) => left.principal.localeCompare(right.principal)),
+  };
 }
 
 function ownerHint(run: RunSnapshot): string | null {

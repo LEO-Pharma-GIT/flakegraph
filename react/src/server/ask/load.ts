@@ -24,10 +24,18 @@ export async function resolveAskContext(headers: Headers) {
   }
 }
 
-export async function loadAskRunGraph(args: {
-  headers: Headers;
-  runId: string;
-}): Promise<{ dataset: GraphDataset; snapshot: RunSnapshot }> {
+/** A finished run a question may be asked of, by a viewer allowed to ask. */
+export interface AskRun {
+  ctx: Awaited<ReturnType<typeof resolveAskContext>>;
+  snapshot: RunSnapshot;
+}
+
+/**
+ * Who asks, and of which run: refused with 401, 404 or 409 before anything is
+ * answered. The graph itself is read by loadAskDataset, which an answer can
+ * wait for while it starts.
+ */
+export async function resolveAskRun(args: { headers: Headers; runId: string }): Promise<AskRun> {
   const ctx = await resolveAskContext(args.headers);
   if (!ctx.controlPlane.capabilities.has("ask")) {
     throw new AskHttpError(409, NO_ASK_MODEL, "no_model");
@@ -48,9 +56,13 @@ export async function loadAskRunGraph(args: {
       "not_ready",
     );
   }
+  return { ctx, snapshot };
+}
+
+/** The run's graph as questions read it; an AskHttpError (409) when its artifacts cannot be read. */
+export async function loadAskDataset({ ctx, snapshot }: AskRun): Promise<GraphDataset> {
   try {
-    const dataset = await runEffect(ctx.controlPlane.loadRunGraph(snapshot, { purpose: "retrieval" }));
-    return { dataset, snapshot };
+    return await runEffect(ctx.controlPlane.loadRunGraph(snapshot, { purpose: "retrieval" }));
   } catch (error) {
     throw new AskHttpError(
       409,

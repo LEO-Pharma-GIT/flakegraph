@@ -268,7 +268,7 @@ export function snowflakeCortexModel(
     // Replaced below by the service's token; the client only needs one to be set.
     apiKey: "snowflake-session",
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
-      const token = (await readFile(tokenPath, "utf8")).trim();
+      const token = (await readFile(/*turbopackIgnore: true*/ tokenPath, "utf8")).trim();
       const headers = new Headers(init?.headers);
       headers.delete("x-api-key");
       headers.set("Authorization", `Bearer ${token}`);

@@ -28,7 +28,7 @@ export function lexicalPlan(query: string, mode: QueryMode = "hybrid"): QueryRet
   };
 }
 
-export async function planQueryRetrieval(query: string): Promise<QueryRetrievalPlan> {
+export async function planQueryRetrieval(query: string, signal?: AbortSignal): Promise<QueryRetrievalPlan> {
   const trimmed = query.trim();
   if (!trimmed) {
     return { mode: "hybrid", highLevelKeywords: [], lowLevelKeywords: [] };
@@ -43,7 +43,7 @@ export async function planQueryRetrieval(query: string): Promise<QueryRetrievalP
       output: Output.object({ schema: QueryPlanSchema }),
       ...model.structuredOptions,
       maxOutputTokens: PLANNER_MAX_OUTPUT_TOKENS,
-      abortSignal: AbortSignal.timeout(HELPER_LLM_CALL_TIMEOUT_MS),
+      abortSignal: signal ? AbortSignal.any([signal, AbortSignal.timeout(HELPER_LLM_CALL_TIMEOUT_MS)]) : AbortSignal.timeout(HELPER_LLM_CALL_TIMEOUT_MS),
       instructions: `You plan retrieval for a graph-based RAG system. Given a user question, return JSON with:
 
 - mode: "local" for questions about specific named entities / relationships; "global" for overarching themes, summaries, and cross-document patterns; "hybrid" when the question mixes both.
@@ -64,6 +64,7 @@ Return empty arrays for a side when no keywords of that kind exist. Never invent
       lowLevelKeywords: dedupeKeywords(object.lowLevelKeywords),
     };
   } catch (error) {
+    signal?.throwIfAborted();
     // The lexical plan still retrieves; a model that is configured but
     // refuses every call must not do so invisibly.
     console.error(`Query planner: the model did not plan the question: ${errorMessage(error)}`);

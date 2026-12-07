@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
-import math
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from itertools import batched
+
+import numpy as np
 
 from kg_processor.application.entity_names import identity_surface_match
 from kg_processor.application.extraction_contracts import (
@@ -91,7 +92,7 @@ def resolve_entity_mentions(  # noqa: PLR0912,PLR0915 - branches record distinct
     Every rule records a decision, while provider failures keep candidates separate.
     """
 
-    union_find = UnionFind([mention.id for mention in mentions])
+    union_find = _SurfaceUnionFind(mentions)
     mentions_by_id = {mention.id: mention for mention in mentions}
     decisions: list[ResolutionDecision] = []
     pairs = _same_type_pairs(mentions)
@@ -143,12 +144,16 @@ def resolve_entity_mentions(  # noqa: PLR0912,PLR0915 - branches record distinct
             [_resolution_text(item) for item in resolution_mentions],
             embed_options,
         )
-        vector_by_id = {
-            mention.id: vector for mention, vector in zip(resolution_mentions, vectors, strict=True)
-        }
+        row_by_id = {mention.id: row for row, mention in enumerate(resolution_mentions)}
+        if len(vectors) != len(row_by_id):
+            raise ValueError("embedding provider returned a different number of vectors")
+        scores = _pair_cosines(
+            vectors,
+            [(row_by_id[left.id], row_by_id[right.id]) for left, right, _score in unresolved_pairs],
+        )
         embedding_scores = {
-            (left.id, right.id): _cosine(vector_by_id[left.id], vector_by_id[right.id])
-            for left, right, _score in unresolved_pairs
+            (left.id, right.id): score
+            for (left, right, _score), score in zip(unresolved_pairs, scores, strict=True)
         }
 
     eligible_candidates: list[ResolutionCandidate] = []
@@ -606,8 +611,41 @@ class UnionFind:
         return set(self._members[self.find(value)])
 
 
+class _SurfaceUnionFind(UnionFind):
+    """Track each cluster's identity surfaces alongside its members.
+
+    The initialism guard compares whole clusters before every union. Merging the
+    per-root surface sets on union gives the same sets as rebuilding them from
+    every member, without the quadratic rebuild for frequently repeated names.
+    """
+
+    def __init__(self, mentions: list[EntityMention]) -> None:
+        """Start every mention as its own cluster holding only its own surfaces."""
+
+        super().__init__([mention.id for mention in mentions])
+        self._surfaces = {mention.id: _cluster_identity_surfaces([mention]) for mention in mentions}
+
+    def union(self, left: str, right: str) -> None:
+        """Merge two clusters and their surface sets under the winning root."""
+
+        left_root = self.find(left)
+        right_root = self.find(right)
+        super().union(left_root, right_root)
+        if left_root == right_root:
+            return
+        winner, loser = sorted([left_root, right_root])
+        initialisms, expanded = self._surfaces.pop(loser)
+        self._surfaces[winner][0].update(initialisms)
+        self._surfaces[winner][1].update(expanded)
+
+    def surfaces(self, value: str) -> tuple[set[str], set[str]]:
+        """Return the cluster's initialisms and expanded surfaces; callers must not mutate."""
+
+        return self._surfaces[self.find(value)]
+
+
 def _cluster_initialism_conflict(
-    union_find: UnionFind,
+    union_find: _SurfaceUnionFind,
     mentions_by_id: dict[str, EntityMention],
     left_id: str,
     right_id: str,
@@ -621,16 +659,18 @@ def _cluster_initialism_conflict(
     Full surfaces that are already close spelling variants remain mergeable.
     """
 
+    # One cluster always contains each of its expanded surfaces on both sides,
+    # so the similarity check below could never report a conflict.
+    if union_find.find(left_id) == union_find.find(right_id):
+        return False
     left = mentions_by_id[left_id]
     right = mentions_by_id[right_id]
     _left_initialisms, left_expanded = _partition_identity_surfaces(left)
     _right_initialisms, right_expanded = _partition_identity_surfaces(right)
     if left_expanded & right_expanded:
         return False
-    left_mentions = [mentions_by_id[item] for item in union_find.members(left_id)]
-    right_mentions = [mentions_by_id[item] for item in union_find.members(right_id)]
-    left_initialisms, left_expanded = _cluster_identity_surfaces(left_mentions)
-    right_initialisms, right_expanded = _cluster_identity_surfaces(right_mentions)
+    left_initialisms, left_expanded = union_find.surfaces(left_id)
+    right_initialisms, right_expanded = union_find.surfaces(right_id)
     if not (left_initialisms & right_initialisms and left_expanded and right_expanded):
         return False
     return not any(
@@ -896,18 +936,48 @@ def _resolution_text(mention: EntityMention) -> str:
     return f"{mention.type}: {mention.name}. Aliases: {aliases}. {mention.description}"
 
 
-def _cosine(left: list[float], right: list[float]) -> float:
-    """Compute bounded cosine similarity while treating either zero vector as unrelated.
+def _pair_cosines(vectors: list[list[float]], pairs: list[tuple[int, int]]) -> list[float]:
+    """Score indexed vector pairs with bounded cosine similarity; zero vectors score 0.0.
 
-    Equal vector lengths are required by strict zipping.
+    Each vector's norm is computed once and each pair's dot product is vectorised
+    across all pairs, one dimension at a time. Every sum follows CPython's float
+    ``sum`` (Neumaier compensation) step for step, so scores are bit-identical to
+    the per-pair Python reference and a pair on a merge threshold cannot flip.
     """
 
-    numerator = sum(a * b for a, b in zip(left, right, strict=True))
-    left_norm = math.sqrt(sum(value * value for value in left))
-    right_norm = math.sqrt(sum(value * value for value in right))
-    if left_norm == 0.0 or right_norm == 0.0:
-        return 0.0
-    return max(-1.0, min(1.0, numerator / (left_norm * right_norm)))
+    # A ragged list raises here, as the reference's strict zip did.
+    columns = np.asarray(vectors, dtype=np.float64).reshape(len(vectors), -1).T.copy()
+    left = np.fromiter((pair[0] for pair in pairs), dtype=np.intp, count=len(pairs))
+    right = np.fromiter((pair[1] for pair in pairs), dtype=np.intp, count=len(pairs))
+    # Overflowing vectors follow the reference too: inf/inf is NaN, which
+    # Python's ``max(-1.0, min(1.0, nan))`` turns into 1.0.
+    with np.errstate(all="ignore"):
+        norms = np.sqrt(_python_float_sums(columns * columns, len(vectors)))
+        dots = _python_float_sums((column[left] * column[right] for column in columns), len(pairs))
+        zero = (norms[left] == 0.0) | (norms[right] == 0.0)
+        ratios = dots / np.where(zero, 1.0, norms[left] * norms[right])
+    scores = np.where(np.isnan(ratios), 1.0, np.clip(ratios, -1.0, 1.0))
+    return [float(score) for score in np.where(zero, 0.0, scores)]
+
+
+def _python_float_sums(terms: Iterable[np.ndarray], size: int) -> np.ndarray:
+    """Sum aligned term arrays element-wise exactly as CPython's ``sum`` adds floats.
+
+    Python 3.12+ ``sum`` applies Neumaier compensation and adds the compensation
+    only when it is finite and non-zero; this mirrors it lane by lane.
+    """
+
+    total = np.zeros(size)
+    compensation = np.zeros(size)
+    for term in terms:
+        updated = total + term
+        compensation += np.where(
+            np.abs(total) >= np.abs(term),
+            (total - updated) + term,
+            (term - updated) + total,
+        )
+        total = updated
+    return np.where(np.isfinite(compensation) & (compensation != 0.0), total + compensation, total)
 
 
 def _preferred_name(mentions: list[EntityMention]) -> str:

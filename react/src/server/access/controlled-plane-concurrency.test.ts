@@ -1,4 +1,5 @@
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -9,7 +10,7 @@ import { fromCause } from "../protocol/errors";
 import type { ControlPlane } from "../protocol/runtime";
 import type { IngestionRequest, RuntimeMode } from "../protocol/schema";
 import { controlledPlane, NO_ACCESS } from "./controlled-plane";
-import { loadAccess } from "./store";
+import { claim, loadAccess, updateAccess } from "./store";
 
 vi.mock("../db/client", () => ({ postgresGraphExists: async () => null, postgresRunExists: async () => null }));
 
@@ -244,5 +245,37 @@ describe("complete graph deletion guard", () => {
     expect(inner.exclusions).toEqual([["skip-file"], []]);
     await expect(run$(as(inner.inner, root, bob).retry("completed", ["skip-file"]))).rejects.toThrow(NO_ACCESS);
     expect(inner.exclusions).toHaveLength(2);
+  });
+});
+
+describe("sharing against deletion", () => {
+  it("does not leave a grant on a graph deleted while the share waited", async () => {
+    const root = await stateRoot(); await completed(root); const held = gate();
+    const deleting = runtime(root, alice, "local", { delete: held });
+    const results = await overlap(run$(as(deleting.inner, root).deleteGraph("graph")), held,
+      () => run$(as(runtime(root).inner, root).shareGraph("graph", bob, "write")), () => undefined);
+    expect(results.map((item) => item.status)).toEqual(["fulfilled", "rejected"]);
+    expect(String((results[1] as PromiseRejectedResult).reason)).toContain(NO_ACCESS);
+    expect((await loadAccess(root)).graphs.graph).toBeUndefined();
+    expect((await run$(as(runtime(root).inner, root, bob).visibleGraphs())).has("graph")).toBe(false);
+  });
+
+  it("does not resurrect the access record when the share's write queues behind the deletion's", async () => {
+    const root = await stateRoot(); await completed(root);
+    await updateAccess(root, (state) => claim(state, "graph", alice));
+    const blocker = signal();
+    const blocking = updateAccess(root, () => blocker.promise);
+    const deletion = run$(as(runtime(root).inner, root).deleteGraph("graph"));
+    // Once the run records are gone, the deletion waits on the access store.
+    while (existsSync(runDirectory(root, "completed"))) await setImmediate();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const share = run$(as(runtime(root).inner, root).shareGraph("graph", bob, "write"));
+    const settled = Promise.allSettled([deletion, share]);
+    await setImmediate();
+    blocker.resolve(); await blocking;
+    const [deleted, shared] = await settled;
+    expect([deleted.status, shared.status]).toEqual(["fulfilled", "rejected"]);
+    expect((await loadAccess(root)).graphs.graph).toBeUndefined();
+    expect((await run$(as(runtime(root).inner, root, bob).visibleGraphs())).has("graph")).toBe(false);
   });
 });

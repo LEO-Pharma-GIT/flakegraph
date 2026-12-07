@@ -25,9 +25,21 @@ vi.mock("./agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./agent")>()),
   createAskAgent: () => ({}),
 }));
-vi.mock("./load", () => ({
-  loadAskRunGraph: async () => ({ dataset: { graphId: "g1", nodes: [], edges: [] }, snapshot: { graphId: "g1" } }),
+// The graph the next question reads; an error when its artifacts cannot be read.
+let graph: () => Promise<unknown> = async () => ({ graphId: "g1", nodes: [], edges: [] });
+vi.mock("./load", async (importOriginal) => ({
+  AskHttpError: (await importOriginal<typeof import("./load")>()).AskHttpError,
+  resolveAskRun: async () => ({ ctx: {}, snapshot: { graphId: "g1" } }),
+  loadAskDataset: () => graph(),
   perspectiveScope: async () => undefined,
+}));
+const classified: string[] = [];
+vi.mock("./question-scope", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./question-scope")>()),
+  classifyQuestion: async (question: string) => {
+    classified.push(question);
+    return { scope: "other", assumptions: [], counts: false, entities: [], aspects: [], phrasings: [], filter: {} };
+  },
 }));
 vi.mock("./model", () => ({
   probeAskModel: async () => ({ provider: "test", billed: false }),
@@ -143,6 +155,38 @@ describe("the NDJSON ask stream", () => {
     const events = await ask();
     expect(events.at(-1)).toMatchObject({ type: "error", code: "no_answer" });
     expect(events.some((event) => event.type === "done")).toBe(false);
+  });
+
+  it("classifies the question while the graph is read, and refuses a graph that cannot be read with its 409", async () => {
+    classified.length = 0;
+    let read!: (error: Error) => void;
+    graph = () => new Promise((_, reject) => (read = reject));
+    const { AskHttpError } = await import("./errors");
+    try {
+      const pending = handleAskRequest(
+        new Request("https://console.example.test/api/ask", {
+          method: "POST",
+          body: JSON.stringify({ runId: "run_1", question: "Who conducted the study?", format: "ndjson" }),
+        }),
+      );
+      // The question is being classified before the graph is in.
+      await vi.waitFor(() => expect(classified).toEqual(["Who conducted the study?"]));
+      read(new AskHttpError(409, "Graph artifacts are not available.", "artifacts_unavailable"));
+      const response = await pending;
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ error: "Graph artifacts are not available.", code: "artifacts_unavailable" });
+
+      graph = async () => Promise.reject(new AskHttpError(409, "Graph artifacts are not available.", "artifacts_unavailable"));
+      const ui = await handleAskRequest(
+        new Request("https://console.example.test/api/ask", {
+          method: "POST",
+          body: JSON.stringify({ runId: "run_1", question: "Who conducted the study?", format: "ui" }),
+        }),
+      );
+      expect(ui.status).toBe(409);
+    } finally {
+      graph = async () => ({ graphId: "g1", nodes: [], edges: [] });
+    }
   });
 
   it("repeats a status while the answer is silent, so the connection stays alive", async () => {

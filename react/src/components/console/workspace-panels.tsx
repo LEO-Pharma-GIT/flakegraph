@@ -1,8 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import { toast } from "sonner";
-import { trpc } from "@/components/providers";
+import { trpc, useWorkspaceCache } from "@/components/providers";
+import { newestRuns, RUN_LIST_INPUT } from "@/deltas/runs";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -13,20 +15,59 @@ import { PageHeader } from "@/components/console/page-header";
 import { ShowMore } from "@/components/console/show-more";
 import { useStorageItem, writeStorage } from "@/lib/browser-storage";
 import { orderVersions } from "@/lib/paging";
-import { AskPanel } from "@/components/console/ask-panel";
+import { Skeleton } from "@/components/ui/skeleton";
 import type { HitlItem } from "@/server/workspace";
 
-export { AskPanel };
+// Ask brings the AI SDK, zod and the markdown renderer - over a third of the
+// console's script - so it loads apart from the first page: fetched once the
+// browser is idle, or when a pointer or focus reaches the Ask tab, whichever
+// comes first. Until it arrives the panel's own header stands in for it.
+const loadAskPanel = () => import("@/components/console/ask-panel");
+export function preloadAskPanel() {
+  void loadAskPanel();
+}
+/** Fetch the Ask panel once the browser is idle, while `enabled` (the graph offers Ask). */
+export function useAskPanelPreload(enabled: boolean) {
+  useEffect(() => {
+    if (!enabled) return;
+    if (typeof window.requestIdleCallback !== "function") {
+      const timer = setTimeout(preloadAskPanel, 1500);
+      return () => clearTimeout(timer);
+    }
+    const handle = window.requestIdleCallback(preloadAskPanel, { timeout: 5000 });
+    return () => window.cancelIdleCallback(handle);
+  }, [enabled]);
+}
+export const AskPanel = dynamic(() => loadAskPanel().then((m) => m.AskPanel), {
+  ssr: false,
+  loading: () => (
+    <Card aria-busy="true">
+      <CardHeader>
+        <CardTitle>Ask the graph</CardTitle>
+        <CardDescription>
+          The model queries entities, communities, relations, documents, and neighborhoods, then streams the answer.
+          Other programs can call the same endpoint at <span className="font-mono text-xs">POST /api/ask</span>.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <Skeleton className="h-8 w-72 max-w-full" />
+        <Skeleton className="h-9 w-full" />
+      </CardContent>
+    </Card>
+  ),
+});
 
 /** Workspace versions on screen before "Show more"; each publish and each watch ingest adds one. */
 const VERSION_PAGE_SIZE = 10;
 
 export function VersionsPanel({ graphId, canPublish = true }: { graphId: string; canPublish?: boolean }) {
   const workspace = trpc.workspace.get.useQuery();
+  const workspaceCache = useWorkspaceCache();
   const publish = trpc.workspace.publish.useMutation({
-    onSuccess: async () => {
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
       toast.success("Published a new graph version. The previous production version stays readable.");
-      await workspace.refetch();
+      workspaceCache.apply(changes, revision);
     },
     onError: (error) => toast.error(error.message),
   });
@@ -99,18 +140,19 @@ export function ReviewPanel({
 }) {
   const workspace = trpc.workspace.get.useQuery();
   const [ceiling, setCeiling] = useState(1);
+  const workspaceCache = useWorkspaceCache();
   const decide = trpc.workspace.review.useMutation({
-    onSuccess: async () => {
-      await workspace.refetch();
-    },
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => workspaceCache.apply(changes, revision),
     onError: (error) => toast.error(error.message),
   });
   // The card whose decision is being saved; the others stay usable.
   const deciding = decide.isPending ? (decide.variables?.id ?? null) : null;
   const sample = trpc.graphs.sampleReviews.useMutation({
-    onSuccess: async () => {
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
       toast.success("Sampled 1% of high-confidence edges.");
-      await workspace.refetch();
+      workspaceCache.apply(changes, revision);
     },
     onError: (error) => toast.error(error.message),
   });
@@ -359,30 +401,34 @@ export function WatchPanel({
     setPrefix(sourcePath);
   }
   const failed = (error: { message: string }) => toast.error(error.message);
+  const workspaceCache = useWorkspaceCache();
   const toggle = trpc.workspace.toggleWatch.useMutation({
-    onSuccess: async (_state, variables) => {
-      const watch = (workspace.data?.watches ?? []).find((item) => item.id === variables.id);
-      toast.success(watch?.paused ? "Watch resumed" : "Watch paused");
-      await workspace.refetch();
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
+      const watch = changes.workspaceDelta?.watches?.upsert?.[0];
+      toast.success(watch && !watch.paused ? "Watch resumed" : "Watch paused");
+      workspaceCache.apply(changes, revision);
     },
     onError: failed,
   });
   const apply = trpc.workspace.applyWatch.useMutation({
-    onSuccess: async (state) => {
-      const latest = [...state.versions].reverse().find((item) => item.graphId === graphId);
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
+      const latest = changes.workspaceDelta?.versions?.add?.[0];
       toast.success(
         latest
           ? `Recorded ${latest.label} from new checksums. Workers are not started until you submit.`
           : "Recorded an incremental version. Workers are not started until you submit.",
       );
-      await workspace.refetch();
+      workspaceCache.apply(changes, revision);
     },
     onError: failed,
   });
   const create = trpc.workspace.createWatch.useMutation({
-    onSuccess: async () => {
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
       toast.success("Watching prefix for new checksums.");
-      await workspace.refetch();
+      workspaceCache.apply(changes, revision);
     },
     onError: failed,
   });
@@ -458,7 +504,7 @@ export function AnalystHome({
   onOpenRun: (runId: string) => void;
 }) {
   const workspace = trpc.workspace.get.useQuery();
-  const runs = trpc.runs.list.useQuery({ limit: 100 });
+  const runs = trpc.runs.list.useQuery(RUN_LIST_INPUT, { select: newestRuns(100) });
   const [limit, setLimit] = useState(PERSPECTIVE_PAGE_SIZE);
   const perspectives = (workspace.data?.perspectives ?? []).filter((item) => item.lifecycle === "production");
   const page = perspectives.slice(0, limit);
@@ -523,7 +569,7 @@ export function WelcomeBack({
   analyst?: boolean;
   onOpenRun: (runId: string) => void;
 }) {
-  const runs = trpc.runs.list.useQuery({ limit: 40 });
+  const runs = trpc.runs.list.useQuery(RUN_LIST_INPUT, { select: newestRuns(40) });
   const workspace = trpc.workspace.get.useQuery();
   const dismissed = useStorageItem("session", "flakegraph.welcome-dismissed") === "1";
   if (!identified || suggestionMode === "off" || dismissed) {

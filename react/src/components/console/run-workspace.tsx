@@ -1,8 +1,15 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState, type ComponentProps } from "react";
 import { toast } from "sonner";
-import { trpc } from "@/components/providers";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKeys, trpc, useSession } from "@/components/providers";
+import { applyWorkspaceChanges, pinChanges, type WorkspaceView } from "@/deltas/workspace";
+import { runPlaceholder, upsertRun } from "@/deltas/runs";
+import { renameGraphRuns, renameRun } from "@/deltas/graphs";
+import { prepareQueryFamily, updateQueryFamily } from "@/lib/query-cache";
+import { useQueryCacheUpdate, type QuerySnapshot } from "@/lib/use-query-cache-update";
+import { withSkippedFiles } from "@/server/documents";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -34,6 +41,7 @@ import {
 import { AlertTriangle, ChevronDown, FileX, Lock } from "lucide-react";
 import { buildGraphML } from "@/lib/graph-geometry";
 import { graphFacetOptions, graphStarterQuestions } from "@/lib/graph-facets";
+import { createValueStore, useStoreValue, type ValueStore } from "@/lib/value-store";
 import { graphNodeLabel } from "@/lib/graph-geometry";
 import { downloadFile, downloadJson } from "@/lib/downloads";
 import { resolvedFailures } from "@/lib/resolved-failures";
@@ -48,17 +56,26 @@ import { DocumentTable, PhaseSummary, documentsNeedingAttention } from "@/compon
 import { GraphEditor, GraphVersionsCard } from "@/components/console/graph-editor";
 import { PageHeader } from "@/components/console/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
-import { AskPanel, ReviewPanel, VersionsPanel, WatchPanel } from "@/components/console/workspace-panels";
+import {
+  AskPanel,
+  preloadAskPanel,
+  ReviewPanel,
+  useAskPanelPreload,
+  VersionsPanel,
+  WatchPanel,
+} from "@/components/console/workspace-panels";
 import { ShowMore } from "@/components/console/show-more";
 import {
   ARTIFACTS_UNAVAILABLE_STATUS,
   graphCounts,
   isActiveStatus,
   isSuccessStatus,
-  type Capability,
-  type GraphDataset,
-  type RunSnapshot,
-  type StageProgress,
+} from "@/server/protocol/constants";
+import type {
+  Capability,
+  GraphDataset,
+  RunSnapshot,
+  StageProgress,
 } from "@/server/protocol/schema";
 import { readLastIngestion, writeLastIngestion } from "@/lib/last-ingestion";
 import { tailLabel } from "@/lib/paging";
@@ -92,50 +109,74 @@ export function RunWorkspace({
   onOpenRun?: (runId: string) => Promise<void> | void;
 }) {
   const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
+  // The catalog's row stands in until the whole snapshot arrives, so the
+  // header renders at once and a finished graph starts loading in this tick.
   const run = trpc.runs.get.useQuery(
     { runId },
-    { refetchInterval: (query) => (isActiveStatus(query.state.data?.status ?? "") ? 3_000 : false) },
+    {
+      refetchInterval: (query) => (isActiveStatus(query.state.data?.status ?? "") ? 3_000 : false),
+      placeholderData: () => runPlaceholder(queryClient.getQueryData<RunSnapshot[]>(queryKeys.runList()), runId),
+    },
   );
   const graph = trpc.graphs.loadRun.useQuery(
     { runId },
     { ...FINISHED_GRAPH_QUERY, enabled: isSuccessStatus(run.data?.status ?? "") },
   );
+  // Quality changes only when gold is uploaded or removed, which reads it again.
   const quality = trpc.graphs.quality.useQuery(
     { runId },
-    { enabled: isSuccessStatus(run.data?.status ?? "") },
+    { ...FINISHED_GRAPH_QUERY, enabled: isSuccessStatus(run.data?.status ?? "") },
   );
-  const session = trpc.auth.session.useQuery();
+  const session = useSession();
+  const runCache = useQueryCacheUpdate<RunSnapshot>(queryKeys.run(runId));
+  const listCache = useQueryCacheUpdate<RunSnapshot[]>(queryKeys.runList());
+  const workspaceCache = useQueryCacheUpdate<WorkspaceView>(queryKeys.workspace());
+  const documentsCache = useQueryCacheUpdate<DocumentStatus[]>(queryKeys.documents(runId));
   // Cancel and retry answer with the run as the control plane now sees it;
-  // that answer goes into the page at once, and the refetch behind it only
-  // confirms. Otherwise the page shows the old state for as long as one
-  // more status read takes, which reads as the click having done nothing.
+  // that answer goes into the page and its catalog row at once. Otherwise the
+  // page shows the old state for as long as one more status read takes,
+  // which reads as the click having done nothing.
+  const runChange = {
+    onMutate: () => ({ run: runCache.prepareUpdate(), list: listCache.prepareUpdate() }),
+    applied: (snapshot: RunSnapshot, revisions: { run: QuerySnapshot; list: QuerySnapshot }) => {
+      void runCache.updateCache(() => snapshot, revisions.run);
+      void listCache.updateCache((list) => upsertRun(list, snapshot), revisions.list);
+    },
+  };
   const cancel = trpc.runs.cancel.useMutation({
-    onSuccess: async (snapshot) => {
+    onMutate: runChange.onMutate,
+    onSuccess: (snapshot, _input, revisions) => {
       toast.success("Cancellation requested");
-      utils.runs.get.setData({ runId }, snapshot);
-      await Promise.all([run.refetch(), utils.runs.list.invalidate()]);
+      runChange.applied(snapshot, revisions);
     },
     onError: (error) => toast.error(error.message),
   });
   const retry = trpc.runs.retry.useMutation({
-    onSuccess: async (snapshot) => {
+    onMutate: runChange.onMutate,
+    onSuccess: (snapshot, _input, revisions) => {
       toast.success(run.data?.status.toLowerCase() === "cancelled" ? "Run resumed" : "Retry submitted");
-      utils.runs.get.setData({ runId }, snapshot);
-      await Promise.all([run.refetch(), utils.runs.list.invalidate()]);
+      runChange.applied(snapshot, revisions);
     },
     onError: (error) => toast.error(error.message),
   });
+  // Recovery restarts workers and says so; the run's own poll shows what follows.
   const recover = trpc.runs.recover.useMutation({
-    onSuccess: async (message) => {
+    onSuccess: (message) => {
       toast.success(message);
-      await Promise.all([run.refetch(), utils.runs.list.invalidate()]);
+      void utils.runs.get.invalidate({ runId });
     },
     onError: (error) => toast.error(error.message),
   });
   const rename = trpc.graphs.rename.useMutation({
-    onSuccess: async (name) => {
+    onMutate: ({ graphId }) => ({
+      runs: prepareQueryFamily<RunSnapshot>(queryClient, queryKeys.runs(), (snapshot) => snapshot.graphId === graphId),
+      list: listCache.prepareUpdate(),
+    }),
+    onSuccess: (name, { graphId }, revisions) => {
       toast.success(`Renamed to ${name}`);
-      await Promise.all([run.refetch(), utils.runs.list.invalidate()]);
+      void updateQueryFamily<RunSnapshot>(queryClient, revisions.runs, (snapshot) => renameRun(snapshot, graphId, name));
+      void listCache.updateCache((list) => renameGraphRuns(list, graphId, name), revisions.list);
     },
     onError: (error) => toast.error(error.message),
   });
@@ -144,22 +185,43 @@ export function RunWorkspace({
     { refetchInterval: isActiveStatus(run.data?.status ?? "") ? 5_000 : false },
   );
   const skipFile = trpc.runs.skipFile.useMutation({
-    onSuccess: async () => {
+    onMutate: () => ({ documents: documentsCache.prepareUpdate(), workspace: workspaceCache.prepareUpdate() }),
+    onSuccess: (changes, input, revisions) => {
       toast.success("File quarantined. Later retries skip it.");
-      await documents.refetch();
+      const skipped = changes.workspacePatch?.skippedFiles?.[input.runId] ?? [input.fileId];
+      void documentsCache.updateCache((items) => withSkippedFiles(items, skipped), revisions.documents);
+      void workspaceCache.updateCache((current) => applyWorkspaceChanges(current, changes), revisions.workspace);
     },
     onError: (error) => toast.error(error.message),
   });
   // The file whose skip is in flight, so only its button shows it.
   const skipping = skipFile.isPending ? (skipFile.variables?.fileId ?? null) : null;
   const workspace = trpc.workspace.get.useQuery();
+  // A pin shows at once; its button waits for the answer, so a double click
+  // pins once, and a refusal takes the pin back off.
   const pin = trpc.graphs.pin.useMutation({
-    onSuccess: async () => {
-      toast.success("Pinned as looks wrong. This is not a delete.");
-      await workspace.refetch();
+    onMutate: async (input) => {
+      const pending = { ...input, id: `pending:${input.targetId}`, createdAt: new Date().toISOString() };
+      await workspaceCache.patchCache((current) => applyWorkspaceChanges(current, pinChanges(pending)));
+      return { pending: pending.id, revision: workspaceCache.prepareUpdate() };
     },
-    onError: (error) => toast.error(error.message),
+    onSuccess: (changes, _input, { pending, revision }) => {
+      toast.success("Pinned as looks wrong. This is not a delete.");
+      void workspaceCache.updateCache((current) => {
+        const settled = applyWorkspaceChanges(current, { workspaceDelta: { pins: { remove: [{ id: pending }] } } });
+        return settled && applyWorkspaceChanges(settled, changes);
+      }, revision);
+    },
+    onError: (error, _input, context) => {
+      toast.error(error.message);
+      if (context) {
+        void workspaceCache.patchCache((current) =>
+          applyWorkspaceChanges(current, { workspaceDelta: { pins: { remove: [{ id: context.pending }] } } }),
+        );
+      }
+    },
   });
+  const pinning = pin.isPending ? (pin.variables?.targetId ?? null) : null;
   const [renameOpen, setRenameOpen] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
   const fleet = trpc.fleet.profile.useQuery(undefined, { enabled: runtime === "kubernetes" });
@@ -169,11 +231,14 @@ export function RunWorkspace({
   const [exploreSeed, setExploreSeed] = useState("");
   const [workspaceTab, setWorkspaceTab] = useState<string | null>(null);
   // What Explore's filters leave: the Data tab tables and the Export menu
-  // read it, so a filter set on the canvas narrows both.
-  const [focus, setFocus] = useState<ExploreFocus>({ nodes: [], edges: [], summary: null });
+  // read it, so a filter set on the canvas narrows both. It is a store they
+  // subscribe to rather than state here, so a filter change renders them and
+  // not the whole workspace.
+  const [focusStore] = useState(() => createValueStore<ExploreFocus>({ nodes: [], edges: [], summary: null }));
   const [jump, setJump] = useState<{ id: string; nonce: number } | null>(null);
   const [neighborhoodJump, setNeighborhoodJump] = useState<{ communityId: string; nonce: number } | null>(null);
   const [clearFiltersNonce, setClearFiltersNonce] = useState(0);
+  useAskPanelPreload(capabilities.has("ask"));
 
   // A jump lands in the explorer with its search; the shell is told once the
   // jump has been taken so it does not fire again on the next graph.
@@ -190,6 +255,23 @@ export function RunWorkspace({
       onJumpConsumed?.();
     }
   }, [jumpSearch, onJumpConsumed]);
+
+  // Derived from the loaded graph once per load, not once per render.
+  const counts = useMemo(() => (graph.data ? graphCounts(graph.data) : null), [graph.data]);
+  const relationTypeIds = useMemo(
+    () => (graph.data ? graphFacetOptions(graph.data).relationTypes.map((item) => item.id) : []),
+    [graph.data],
+  );
+  const entityNames = useMemo(() => (graph.data ? graph.data.nodes.map((node) => graphNodeLabel(node)) : []), [graph.data]);
+  const graphQuestions = useMemo(
+    () => (graph.data ? graphStarterQuestions(graph.data.communities) : []),
+    [graph.data],
+  );
+  const graphId = run.data?.graphId;
+  const graphPerspectives = useMemo(
+    () => (workspace.data?.perspectives ?? []).filter((item) => item.graphId === graphId),
+    [graphId, workspace.data?.perspectives],
+  );
 
   // Pending covers a load that is waiting to be retried, not only one in
   // flight: until the run or an error arrives there is nothing to say.
@@ -237,18 +319,21 @@ export function RunWorkspace({
   const canWrite = access === "owner" || access === "write";
   const canOwn = access === "owner";
   const canRevise = operator && canWrite && capabilities.has("revise") && isSuccessStatus(status);
-  const nodeCount = graph.data ? graphCounts(graph.data).nodes : null;
+  const nodeCount = counts ? counts.nodes : null;
   const sentence = statusSentence(snapshot, { nodeCount });
   const zeroEntities = quality.data?.zeroEntityFailure || nodeCount === 0;
 
-  function cloneToCompose() {
+  async function cloneToCompose() {
+    // The catalog's row stands in for the run until runs.get answers, and it
+    // carries none of the run's configuration: a clone waits for the real one.
+    const source = run.isPlaceholderData ? await utils.runs.get.fetch({ runId }) : snapshot;
     const last = readLastIngestion(runtime);
-    const raw = snapshot.raw ?? {};
+    const raw = source.raw ?? {};
     writeLastIngestion({
       runtime,
-      graphName: snapshot.graphName || last?.graphName || "",
+      graphName: source.graphName || last?.graphName || "",
       sourceKind: String(raw.sourceKind || last?.sourceKind || "local_path"),
-      sourcePath: String(raw.sourcePath || watchPrefixFrom(snapshot) || last?.sourcePath || ""),
+      sourcePath: String(raw.sourcePath || watchPrefixFrom(source) || last?.sourcePath || ""),
       ...(raw.source && typeof raw.source === "object"
         ? { source: raw.source as Record<string, unknown> }
         : last?.source
@@ -275,7 +360,7 @@ export function RunWorkspace({
             {snapshot.graphId} · {snapshot.storageKind === "snowflake" ? snapshot.storageLocation : snapshot.outputPath} ·{" "}
             {formatRelativeTime(snapshot.updatedAt)}
             {versionLine(snapshot) ? <> · {versionLine(snapshot)}</> : null}
-            {graph.data ? <> · {graphCountsLine(graph.data)}</> : null}
+            {counts ? <> · {graphCountsLine(counts)}</> : null}
           </>
         }
         actions={
@@ -304,7 +389,7 @@ export function RunWorkspace({
                 snapshot={snapshot}
                 dataset={graph.data}
                 quality={quality.data}
-                focus={focus}
+                focusStore={focusStore}
                 estimate={workspace.data?.estimates[runId] ?? null}
                 reviewBundle={runtime !== "snowflake"}
                 snowflake={
@@ -413,7 +498,11 @@ export function RunWorkspace({
         <Tabs value={workspaceTab ?? (zeroEntities ? "quality" : "explore")} onValueChange={setWorkspaceTab}>
           <TabsList className="h-auto min-h-9 w-auto max-w-full flex-wrap justify-start">
             <TabsTrigger value="explore">Explore</TabsTrigger>
-            {capabilities.has("ask") ? <TabsTrigger value="ask">Ask</TabsTrigger> : null}
+            {capabilities.has("ask") ? (
+              <TabsTrigger value="ask" onPointerEnter={preloadAskPanel} onFocus={preloadAskPanel}>
+                Ask
+              </TabsTrigger>
+            ) : null}
             <TabsTrigger value="quality">Quality</TabsTrigger>
             <TabsTrigger value="review">Review</TabsTrigger>
             <TabsTrigger value="versions">Versions</TabsTrigger>
@@ -439,7 +528,7 @@ export function RunWorkspace({
             {graph.data ? (
               <GraphExplorer
                 dataset={graph.data}
-                perspectives={(workspace.data?.perspectives ?? []).filter((item) => item.graphId === snapshot.graphId)}
+                perspectives={graphPerspectives}
                 analyst={role === "analyst"}
                 missingGold={quality.data?.gold?.missingRequired ?? []}
                 goldPending={quality.isLoading}
@@ -450,7 +539,8 @@ export function RunWorkspace({
                     ? (targetId, kind) => pin.mutate({ graphId: snapshot.graphId, targetId, kind, note: "looks wrong" })
                     : undefined
                 }
-                onFocusChange={setFocus}
+                pinning={pinning}
+                onFocusChange={focusStore.set}
                 jump={jump}
                 neighborhoodJump={neighborhoodJump}
                 clearFiltersNonce={clearFiltersNonce}
@@ -462,10 +552,8 @@ export function RunWorkspace({
               <AskPanel
                 runId={runId}
                 polled={capabilities.has("ask_polled")}
-                perspectives={(workspace.data?.perspectives ?? []).filter(
-                  (item) => item.graphId === snapshot.graphId && (operator || item.lifecycle === "production"),
-                )}
-                graphQuestions={graph.data ? graphStarterQuestions(graph.data.communities) : []}
+                perspectives={graphPerspectives.filter((item) => operator || item.lifecycle === "production")}
+                graphQuestions={graphQuestions}
                 onOpenEntity={(name) => {
                   setExploreSeed(name);
                   setWorkspaceTab("explore");
@@ -490,8 +578,8 @@ export function RunWorkspace({
                 runId={runId}
                 canExport={runtime !== "snowflake"}
                 canReview={canWrite}
-                relationTypes={graph.data ? graphFacetOptions(graph.data).relationTypes.map((item) => item.id) : []}
-                entityNames={graph.data ? graph.data.nodes.map((node) => graphNodeLabel(node)) : []}
+                relationTypes={relationTypeIds}
+                entityNames={entityNames}
               />
           </TabsContent>
           {canRevise ? (
@@ -528,9 +616,9 @@ export function RunWorkspace({
           </TabsContent>
           <TabsContent value="data">
             {graph.data ? (
-              <GraphDataTables
+              <FocusedDataTables
                 dataset={graph.data}
-                focus={focus}
+                focusStore={focusStore}
                 missingGold={quality.data?.gold?.missingRequired ?? []}
                 selectedId={jump?.id ?? null}
                 onShowInGraph={(id) => {
@@ -562,10 +650,7 @@ export function RunWorkspace({
                 graphId={snapshot.graphId}
                 graphName={snapshot.graphName || snapshot.graphId}
                 viewer={session.data?.viewer.userName ?? ""}
-                onLeft={async () => {
-                  await utils.runs.list.invalidate();
-                  await onDeleted?.();
-                }}
+                onLeft={() => onDeleted?.()}
               />
             </TabsContent>
           ) : null}
@@ -1248,11 +1333,19 @@ function gapsByFile(gaps: ExtractionGaps | undefined): ReadonlyMap<string, numbe
  * the two graph formats follow Explore's filters while the bundle and the
  * consumption record are the whole run.
  */
+/** The Data tab's tables, following the focus Explore leaves. */
+function FocusedDataTables({
+  focusStore,
+  ...props
+}: Omit<ComponentProps<typeof GraphDataTables>, "focus"> & { focusStore: ValueStore<ExploreFocus> }) {
+  return <GraphDataTables {...props} focus={useStoreValue(focusStore)} />;
+}
+
 function ExportMenu({
   snapshot,
   dataset,
   quality,
-  focus,
+  focusStore,
   estimate,
   reviewBundle: offerBundle,
   snowflake,
@@ -1260,12 +1353,13 @@ function ExportMenu({
   snapshot: RunSnapshot;
   dataset: GraphDataset | undefined;
   quality: unknown;
-  focus: ExploreFocus;
+  focusStore: ValueStore<ExploreFocus>;
   estimate: ConsumptionEstimate | null;
   reviewBundle: boolean;
   /** On a fleet: whether its profile names a Snowflake account, and what to open. Null off the fleet. */
   snowflake: { available: boolean; onPublish: () => void } | null;
 }) {
+  const focus = useStoreValue(focusStore);
   const graphReady = Boolean(dataset) && focus.nodes.length > 0;
   const scope = focus.summary
     ? `${focus.nodes.length.toLocaleString()} entities · ${focus.edges.length.toLocaleString()} relations, filtered by ${focus.summary}`
@@ -1344,8 +1438,7 @@ function ExportMenu({
 }
 
 /** "49 docs · 6,526 entities · 847 relations · 11,871 evidence", where the graph is named. */
-function graphCountsLine(dataset: GraphDataset): string {
-  const counts = graphCounts(dataset);
+function graphCountsLine(counts: ReturnType<typeof graphCounts>): string {
   return `${counts.documents.toLocaleString()} docs · ${counts.nodes.toLocaleString()} entities · ${counts.edges.toLocaleString()} relations · ${counts.evidence.toLocaleString()} evidence`;
 }
 

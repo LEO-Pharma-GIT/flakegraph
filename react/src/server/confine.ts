@@ -43,7 +43,7 @@ export function canonicalPath(value: string): string {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     const parent = path.dirname(resolved);
-    return parent === resolved ? resolved : path.join(canonicalPath(parent), path.basename(resolved));
+    return parent === resolved ? resolved : path.join(/*turbopackIgnore: true*/ canonicalPath(parent), path.basename(resolved));
   }
 }
 

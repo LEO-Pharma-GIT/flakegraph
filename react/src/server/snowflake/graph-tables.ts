@@ -151,5 +151,38 @@ export const RETRIEVAL_BLOCK_QUERY =
   "SELECT ID, FILE_ID, PAGE_NUMBER, KIND, METADATA FROM KG_BLOCK " +
   "WHERE GRAPH_ID = ? AND KIND IN ('table', 'chart', 'figure') ORDER BY FILE_ID, PAGE_NUMBER, ID";
 
+/**
+ * Every table a graph is read from for answering questions, and the ledger a
+ * publication's generation is promoted through. Any write to one - an
+ * ingestion, a re-ingestion, a publication, a promotion - changes its
+ * LAST_ALTERED, and so the version a loaded graph is kept under.
+ */
+export const RETRIEVAL_VERSION_TABLES = [
+  "KG_BLOCK",
+  "KG_CHUNK",
+  "KG_COMMUNITY",
+  "KG_COMMUNITY_FINDING",
+  "KG_DATA_COLUMN",
+  "KG_DATA_TABLE",
+  "KG_DATA_VALUE",
+  "KG_DISCARDED_WINDOW",
+  "KG_DOCUMENT",
+  "KG_EDGE",
+  "KG_EDGE_OBSERVATION",
+  "KG_EVIDENCE",
+  "KG_FAILED_DOCUMENT",
+  "KG_GRAPH_METRICS",
+  "KG_GRAPH_PUBLICATION_FENCE",
+  "KG_NODE",
+  "KG_REJECTED_RECORD",
+  "KG_RUN_REPORT",
+] as const;
+
+/** When each of those tables last changed: one metadata statement, no warehouse scan. */
+export const RETRIEVAL_VERSION_QUERY =
+  "SELECT TABLE_NAME, LAST_ALTERED, ROW_COUNT FROM INFORMATION_SCHEMA.TABLES " +
+  `WHERE TABLE_SCHEMA = CURRENT_SCHEMA() AND TABLE_NAME IN (${RETRIEVAL_VERSION_TABLES.map((table) => `'${table}'`).join(", ")}) ` +
+  "ORDER BY TABLE_NAME";
+
 /** Every entity of a graph as question answering reads it, without its vector. */
 export const RETRIEVAL_NODE_QUERY = "SELECT * EXCLUDE EMBEDDING FROM KG_NODE WHERE GRAPH_ID = ? ORDER BY DEGREE DESC NULLS LAST, ID";

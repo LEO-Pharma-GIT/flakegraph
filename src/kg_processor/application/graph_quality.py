@@ -98,16 +98,26 @@ def evaluate_graph_quality(
     """
 
     return evaluate_graph_quality_rows(
-        [node.model_dump(mode="json") for node in nodes],
-        [edge.model_dump(mode="json") for edge in edges],
+        [_quality_row(node) for node in nodes],
+        [_quality_row(edge) for edge in edges],
         [item.model_dump(mode="json") for item in evidence],
         expected_embedding_dimension,
-        chunks=None if chunks is None else [chunk.model_dump(mode="json") for chunk in chunks],
-        communities=None
-        if communities is None
-        else [item.model_dump(mode="json") for item in communities],
+        chunks=None if chunks is None else [_quality_row(chunk) for chunk in chunks],
+        communities=None if communities is None else [_quality_row(item) for item in communities],
         ontology=ontology,
     )
+
+
+def _quality_row(model: GraphNode | GraphEdge | Chunk | Community) -> dict[str, Any]:
+    """Dump one record as a row, handing its embedding over as is.
+
+    The checks read only a vector's length, so copying every float through the
+    JSON dump would cost far more than the checks themselves.
+    """
+
+    row = model.model_dump(mode="json", exclude={"embedding"})
+    row["embedding"] = model.embedding
+    return row
 
 
 def evaluate_graph_quality_rows(

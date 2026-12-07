@@ -15,6 +15,7 @@ from llm_fakes import CountingLlm
 
 from kg_processor.adapters.embeddings.hash import HashEmbeddingProvider
 from kg_processor.adapters.llm.fake import FakeLlmProvider
+from kg_processor.application.cache_keys import llm_adapter_options
 from kg_processor.application.consumption import ConsumptionCollector
 from kg_processor.application.enrichment_batching import (
     COMMUNITY_BATCH_SIZE,
@@ -259,6 +260,86 @@ def test_spark_enrichment_provider_reuses_durable_cache_across_worker_restart(
 
     assert len(built) == 2
     assert sum(provider.description_calls for provider in built) == 1
+
+
+def test_spark_adjudication_replays_from_durable_cache_after_worker_restart(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A finalize retried after resolution pays for no adjudication call twice."""
+
+    settings = Settings.load(
+        env={},
+        overrides={
+            "job": {"graph_id": "graph"},
+            "llm": {"provider": "fake", "model": "fake"},
+            "cache": {"provider": "local", "path": tmp_path / "cache"},
+            "graph": {"resolution_adjudication_batch_size": 4},
+        },
+    )
+    built: list[CountingLlm] = []
+
+    def build(_settings: Settings, _consumption: Any = None) -> CountingLlm:
+        provider = CountingLlm()
+        built.append(provider)
+        return provider
+
+    monkeypatch.setattr("kg_processor.factories.build_llm_provider", build)
+    monkeypatch.setattr(
+        "kg_processor.application.spark_finalization._executor_consumption_collector",
+        lambda settings: ConsumptionCollector(settings.job.graph_id, job_id=settings.job.job_id),
+    )
+    payload = settings.model_dump(mode="json")
+    _clear_executor_provider_caches()
+    try:
+        first = list(_adjudicate_partition(iter(_candidate_rows(8)), payload))
+        _clear_executor_provider_caches()
+        second = list(_adjudicate_partition(iter(_candidate_rows(8)), payload))
+    finally:
+        _clear_executor_provider_caches()
+
+    assert second == first
+    assert [provider.structured_calls for provider in built] == [2, 0]
+
+
+def test_spark_enrichment_cache_key_carries_the_adapter_options(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A changed output limit or endpoint must not replay an earlier answer."""
+
+    def settings(max_output_tokens: int) -> Settings:
+        return Settings.load(
+            env={},
+            overrides={
+                "job": {"graph_id": "graph"},
+                "llm": {
+                    "provider": "openai_compatible",
+                    "model": "served-model",
+                    "endpoint": "http://models.invalid/v1",
+                    "max_output_tokens": max_output_tokens,
+                },
+                "cache": {"provider": "local", "path": tmp_path / "cache"},
+            },
+        )
+
+    monkeypatch.setattr(
+        "kg_processor.factories.build_llm_provider",
+        lambda _settings, _consumption=None: CountingLlm(),
+    )
+    monkeypatch.setattr(
+        "kg_processor.application.spark_finalization._executor_consumption_collector",
+        lambda settings: ConsumptionCollector(settings.job.graph_id, job_id=settings.job.job_id),
+    )
+    _clear_executor_provider_caches()
+    try:
+        small = _executor_enrichment_llm_provider(settings(1024))
+        large = _executor_enrichment_llm_provider(settings(4096))
+    finally:
+        _clear_executor_provider_caches()
+
+    assert small.adapter_options == llm_adapter_options("openai_compatible", settings(1024).llm)
+    assert small.adapter_options != large.adapter_options
 
 
 class _InFlight:

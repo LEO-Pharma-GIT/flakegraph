@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from kg_processor.adapters.embeddings.batching import embed_in_batches
 from kg_processor.adapters.snowflake import ConnectorFactory, SnowflakeConnectionConfig
 from kg_processor.adapters.snowflake_cortex_rest import EMBED_PATH, CortexRestClient
 from kg_processor.ports.embeddings import EMBEDDING_TIMEOUT_SECONDS, EmbedOptions
@@ -24,11 +25,18 @@ class SnowflakeCortexEmbeddingProvider:
         config: SnowflakeConnectionConfig,
         connector_factory: ConnectorFactory | None = None,
         client: CortexRestClient | None = None,
+        *,
+        concurrency: int = 1,
     ) -> None:
-        """Bind the credentials the REST client authenticates with."""
+        """Bind the credentials the REST client authenticates with.
+
+        ``concurrency`` batches of one call are sent at once; the REST client
+        and its session credentials are shared safely between threads.
+        """
 
         self.config = config
         self.connector_factory = connector_factory
+        self.concurrency = concurrency
         self._client = client or CortexRestClient.from_config(config, connector_factory)
 
     def close(self) -> None:
@@ -53,23 +61,28 @@ class SnowflakeCortexEmbeddingProvider:
 
         if not texts:
             return []
-        batch_size = min(options.batch_size, _MAX_TEXTS_PER_REQUEST)
-        vectors: list[list[float]] = []
-        for start in range(0, len(texts), batch_size):
-            batch = [text[:_MAX_TEXT_CHARACTERS] for text in texts[start : start + batch_size]]
-            events = self._client.post(
-                EMBED_PATH,
-                {"model": options.model, "text": batch},
-                timeout_seconds=EMBEDDING_TIMEOUT_SECONDS,
-                operation=f"embedding with model {options.model}",
-            )
-            for vector in _ordered_vectors(events[0], len(batch)):
-                if len(vector) != options.dimension:
-                    raise ValueError(
-                        "Embedding dimension mismatch: "
-                        f"expected {options.dimension}, got {len(vector)}"
-                    )
-                vectors.append(vector)
+        return embed_in_batches(
+            [text[:_MAX_TEXT_CHARACTERS] for text in texts],
+            min(options.batch_size, _MAX_TEXTS_PER_REQUEST),
+            self.concurrency,
+            lambda batch: self._embed_batch(batch, options),
+        )
+
+    def _embed_batch(self, batch: list[str], options: EmbedOptions) -> list[list[float]]:
+        """Send one request and check every vector's width."""
+
+        events = self._client.post(
+            EMBED_PATH,
+            {"model": options.model, "text": batch},
+            timeout_seconds=EMBEDDING_TIMEOUT_SECONDS,
+            operation=f"embedding with model {options.model}",
+        )
+        vectors = _ordered_vectors(events[0], len(batch))
+        for vector in vectors:
+            if len(vector) != options.dimension:
+                raise ValueError(
+                    f"Embedding dimension mismatch: expected {options.dimension}, got {len(vector)}"
+                )
         return vectors
 
 

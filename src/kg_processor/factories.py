@@ -179,7 +179,8 @@ def build_distributed_pipeline(
 
     Preparation needs OCR/cache, and the LLM too when it reads pictures
     (``ocr.read_figures``); extraction needs LLM/extractors, and local
-    finalization needs LLM/embeddings/writer. Spark finalization runs through
+    finalization needs LLM/embeddings/writer. Extraction and local finalization
+    also open the cache, which replays their model calls on a retry. Spark finalization runs through
     its executor composition and therefore does not require those providers in the
     lightweight queue worker process.
     """
@@ -224,7 +225,13 @@ def build_distributed_pipeline(
             else cast(EmbeddingProvider, unused)
         ),
         writer=build_writer(settings) if needs_local_finalize else cast(GraphWriter, unused),
-        cache=build_cache(settings) if needs_prepare else None,
+        # Extraction and local finalization replay paid model calls from the
+        # durable per-call cache when a window or finalize is retried.
+        cache=(
+            build_cache(settings)
+            if needs_prepare or needs_extract or needs_local_finalize
+            else None
+        ),
         progress_sink=progress_sink or JsonLineProgressSink(),
         entity_extractor=build_entity_extractor(settings, llm) if needs_extract else None,
         relation_extractor=build_relation_extractor(settings, llm) if needs_extract else None,
@@ -602,12 +609,16 @@ def build_embedding_provider(settings: Settings) -> EmbeddingProvider:
             device=settings.embedding.device,
             torch_dtype=settings.embedding.torch_dtype,
         )
+    # Remote adapters send a call's batches this many at a time. A Spark
+    # executor hands each call a single batch, so there it changes nothing.
+    concurrency = settings.graph.finalization_provider_concurrency
     if settings.embedding.provider == "openai_compatible":
         if not settings.embedding.endpoint or not settings.embedding.api_key:
             raise ValueError("openai_compatible embeddings require endpoint and api_key")
         return OpenAICompatibleEmbeddingProvider(
             settings.embedding.endpoint,
             settings.embedding.api_key,
+            concurrency=concurrency,
         )
     if settings.embedding.provider == "azure_openai":
         if not settings.embedding.endpoint or not settings.embedding.api_key:
@@ -616,9 +627,12 @@ def build_embedding_provider(settings: Settings) -> EmbeddingProvider:
             settings.embedding.endpoint,
             settings.embedding.api_key,
             settings.embedding.api_version,
+            concurrency=concurrency,
         )
     if settings.embedding.provider == "snowflake_cortex":
-        return SnowflakeCortexEmbeddingProvider(_snowflake_config(settings))
+        return SnowflakeCortexEmbeddingProvider(
+            _snowflake_config(settings), concurrency=concurrency
+        )
     raise ValueError(f"Unsupported embedding provider: {settings.embedding.provider}")
 
 

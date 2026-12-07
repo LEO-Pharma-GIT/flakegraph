@@ -1,9 +1,11 @@
 "use client";
 
 import Image from "next/image";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronRight, KeyRound, Plus, Search, Server, ShieldAlert, Trash2, Users } from "lucide-react";
-import { trpc } from "@/components/providers";
+import { queryKeys, trpc, useWorkspaceCache, type SessionView } from "@/components/providers";
+import { RUN_LIST_INPUT } from "@/deltas/runs";
+import { useQueryCacheUpdate } from "@/lib/use-query-cache-update";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -15,9 +17,11 @@ import {
   ARTIFACTS_UNAVAILABLE_STATUS,
   isActiveStatus,
   isSuccessStatus,
-  type Capability,
-  type RuntimeMode,
-  type RunSnapshot,
+} from "@/server/protocol/constants";
+import type {
+  Capability,
+  RuntimeMode,
+  RunSnapshot,
 } from "@/server/protocol/schema";
 import { useClientValue } from "@/lib/browser-storage";
 import { cn, formatRelativeTime } from "@/lib/utils";
@@ -79,7 +83,7 @@ const SCOPES: { value: CatalogScope; label: string; title: string }[] = [
 ];
 
 /** Graphs the catalog loads, newest first; the server allows up to 500. */
-const CATALOG_LIMIT = 500;
+const CATALOG_LIMIT = RUN_LIST_INPUT.limit;
 
 export function Sidebar(props: SidebarProps) {
   const [search, setSearch] = useState("");
@@ -95,25 +99,38 @@ export function Sidebar(props: SidebarProps) {
   const utils = trpc.useUtils();
   // The list's cap: search and the filters work on what is loaded, so the
   // cap has to be said when it is reached rather than look like the whole.
-  const runs = trpc.runs.list.useQuery({ limit: CATALOG_LIMIT }, { refetchInterval: 4_000 });
+  // A run under way moves every few seconds; otherwise the list changes
+  // through this console's own actions, which update it, or another
+  // person's, which a slow poll and returning to the tab pick up.
+  const runs = trpc.runs.list.useQuery(RUN_LIST_INPUT, {
+    refetchInterval: (query) => (query.state.data?.some((run) => isActiveStatus(run.status)) ? 4_000 : 60_000),
+    refetchOnWindowFocus: true,
+  });
   // One row per graph: its versions and attempts are one thing to open or delete.
   const graphs = useMemo(() => catalogGraphs(runs.data ?? []), [runs.data]);
   const graphOf = useMemo(() => new Map(graphs.map((graph) => [graph.graphId, graph])), [graphs]);
 
   async function graphsDeleted(graphIds: string[]) {
-    setSelected((current) => current.filter((id) => !graphIds.includes(id)));
+    const gone = new Set(graphIds);
+    setSelected((current) => current.filter((id) => !gone.has(id)));
     props.onDeleted?.(graphIds.flatMap((graphId) => graphOf.get(graphId)?.runIds ?? []));
   }
   const assume = trpc.auth.assume.useMutation({
     onSuccess: async () => {
+      // A new identity sees a different catalog and workspace: everything is read again.
       await utils.invalidate();
       setIdentityOpen(false);
     },
     onError: (error) => toast.error(error.message),
   });
+  const sessionCache = useQueryCacheUpdate<SessionView>(queryKeys.session());
+  const workspaceCache = useWorkspaceCache();
   const setSuggestions = trpc.auth.setSuggestions.useMutation({
-    onSuccess: async () => {
-      await utils.auth.session.invalidate();
+    onMutate: () => ({ session: sessionCache.prepareUpdate(), workspace: workspaceCache.prepareUpdate() }),
+    onSuccess: (changes, { mode }, revisions) => {
+      const suggestionMode = changes.workspacePatch?.suggestionMode ?? mode;
+      void sessionCache.updateCache((session) => ({ ...session, suggestionMode }), revisions.session);
+      workspaceCache.apply(changes, revisions.workspace);
     },
   });
   const analyst = props.role === "analyst";
@@ -125,6 +142,7 @@ export function Sidebar(props: SidebarProps) {
   // its row is in view without taking the choice away afterwards.
   const [scopedFor, setScopedFor] = useState<string | null>(null);
   const opened = props.page === "run" ? runs.data?.find((run) => run.runId === props.selectedRunId) : undefined;
+  const openGraphId = opened?.graphId ?? null;
   if (opened && scopedFor !== opened.runId) {
     setScopedFor(opened.runId);
     const belongs: CatalogScope = (opened.access ?? "owner") === "owner" ? "mine" : "shared";
@@ -133,6 +151,8 @@ export function Sidebar(props: SidebarProps) {
     }
   }
 
+  // Typing stays immediate; the list filters a beat behind on a long catalog.
+  const query = useDeferredValue(search).toLowerCase();
   const filtered = useMemo(() => {
     const rows = graphs.map((graph) => graph.run);
     if (analyst) {
@@ -143,7 +163,7 @@ export function Sidebar(props: SidebarProps) {
           return [];
         }
         const haystack = `${item.name} ${run.graphId}`.toLowerCase();
-        if (search && !haystack.includes(search.toLowerCase())) {
+        if (query && !haystack.includes(query)) {
           return [];
         }
         return [{ ...run, graphName: item.name }];
@@ -157,7 +177,7 @@ export function Sidebar(props: SidebarProps) {
         return false;
       }
       const haystack = `${run.graphName ?? ""} ${run.graphId} ${run.status}`.toLowerCase();
-      if (search && !haystack.includes(search.toLowerCase())) {
+      if (query && !haystack.includes(query)) {
         return false;
       }
       if (storage === "local" && run.storageKind !== "local_files") {
@@ -168,7 +188,7 @@ export function Sidebar(props: SidebarProps) {
       }
       return true;
     });
-  }, [analyst, graphs, search, storage, scope, workspace.data?.perspectives]);
+  }, [analyst, graphs, query, storage, scope, workspace.data?.perspectives]);
 
   const empty = catalogEmptyCopy({
     loading: runs.isLoading,
@@ -191,7 +211,9 @@ export function Sidebar(props: SidebarProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- canDelete reads only what is listed
     [filtered, analyst, props.capabilities],
   );
-  const selectedShown = selectable.filter((id) => selected.includes(id));
+  const selectableSet = useMemo(() => new Set(selectable), [selectable]);
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const selectedShown = selectable.filter((id) => selectedSet.has(id));
   const selectedHidden = selected.length - selectedShown.length;
   const allShownSelected = selectable.length > 0 && selectedShown.length === selectable.length;
   const selectedGraphs: DeletableGraph[] = selected.flatMap((graphId) => {
@@ -199,22 +221,37 @@ export function Sidebar(props: SidebarProps) {
     return graph ? [{ graphId, graphName: graph.run.graphName || graphId }] : [];
   });
 
-  function toggleRow(graphId: string, shift: boolean) {
+  // The rows' handlers stay the same function across polls and keystrokes,
+  // so a row redraws only when its own run or state changes; they read the
+  // latest props and list through this ref.
+  const latest = useRef({ props, selectable });
+  useLayoutEffect(() => {
+    latest.current = { props, selectable };
+  });
+  const toggleRow = useCallback((graphId: string, shift: boolean) => {
+    const { selectable: order } = latest.current;
     setSelected((current) => {
       const adding = !current.includes(graphId);
       let ids = [graphId];
       const anchor = lastToggled.current;
       if (shift && anchor && anchor !== graphId) {
-        const from = selectable.indexOf(anchor);
-        const to = selectable.indexOf(graphId);
+        const from = order.indexOf(anchor);
+        const to = order.indexOf(graphId);
         if (from >= 0 && to >= 0) {
-          ids = selectable.slice(Math.min(from, to), Math.max(from, to) + 1);
+          ids = order.slice(Math.min(from, to), Math.max(from, to) + 1);
         }
       }
       lastToggled.current = graphId;
-      return adding ? [...current, ...ids.filter((id) => !current.includes(id))] : current.filter((id) => !ids.includes(id));
+      const had = new Set(current);
+      const taken = new Set(ids);
+      return adding ? [...current, ...ids.filter((id) => !had.has(id))] : current.filter((id) => !taken.has(id));
     });
-  }
+  }, []);
+  const selectRow = useCallback((runId: string) => {
+    latest.current.props.onSelectRun(runId);
+    latest.current.props.onNavigate?.();
+  }, []);
+  const deleteRow = useCallback((graph: DeletableGraph) => setDeleting([graph]), []);
 
   const go = (action: () => void) => {
     action();
@@ -486,8 +523,8 @@ export function Sidebar(props: SidebarProps) {
               onSelectAll={() =>
                 setSelected((current) =>
                   allShownSelected
-                    ? current.filter((id) => !selectable.includes(id))
-                    : [...current, ...selectable.filter((id) => !current.includes(id))],
+                    ? current.filter((id) => !selectableSet.has(id))
+                    : [...current, ...selectable.filter((id) => !selectedSet.has(id))],
                 )
               }
               onClear={() => setSelected([])}
@@ -532,13 +569,13 @@ export function Sidebar(props: SidebarProps) {
               key={run.graphId}
               run={run}
               runCount={graphOf.get(run.graphId)?.runIds.length ?? 1}
-              selected={props.page === "run" && Boolean(graphOf.get(run.graphId)?.runIds.includes(props.selectedRunId ?? ""))}
+              selected={run.graphId === openGraphId}
               canDelete={canDelete(run)}
-              selectable={selectable.includes(run.graphId)}
-              checked={selected.includes(run.graphId)}
-              onToggle={(shift) => toggleRow(run.graphId, shift)}
-              onSelect={() => go(() => props.onSelectRun(run.runId))}
-              onDelete={() => setDeleting([{ graphId: run.graphId, graphName: run.graphName || run.graphId }])}
+              selectable={selectableSet.has(run.graphId)}
+              checked={selectedSet.has(run.graphId)}
+              onToggle={toggleRow}
+              onSelect={selectRow}
+              onDelete={deleteRow}
             />
           ))}
         </div>
@@ -581,7 +618,8 @@ function sharingLine(run: RunSnapshot): string | null {
   return count > 0 ? `Shared with ${count} ${count === 1 ? "person" : "people"}` : null;
 }
 
-function RunRow({
+/** One graph in the catalog; redrawn only when its own props change, not on every poll or keystroke. */
+const RunRow = memo(function RunRow({
   run,
   runCount,
   selected,
@@ -600,16 +638,17 @@ function RunRow({
   /** Whether a bulk delete may take it: an owner's graph with nothing under way. */
   selectable: boolean;
   checked: boolean;
-  onToggle: (shift: boolean) => void;
-  onSelect: () => void;
-  onDelete: () => void;
+  onToggle: (graphId: string, shift: boolean) => void;
+  onSelect: (runId: string) => void;
+  onDelete: (graph: DeletableGraph) => void;
 }) {
   const name = run.graphName || run.graphId;
   const active = isActiveStatus(run.status);
   return (
     <div
       className={cn(
-        "group flex items-start gap-2 rounded-md border border-transparent border-l-4 px-2 py-1.5",
+        // Rows off screen skip layout and paint until scrolled to.
+        "group flex items-start gap-2 rounded-md border border-transparent border-l-4 px-2 py-1.5 [content-visibility:auto] [contain-intrinsic-size:auto_4rem]",
         selected ? "bg-accent" : "hover:bg-accent/60",
         statusAccent(run),
       )}
@@ -622,11 +661,11 @@ function RunRow({
           title={selectable ? undefined : "Still running - cancel it before deleting the graph"}
           disabled={!selectable}
           checked={checked}
-          onClick={(event) => onToggle(event.shiftKey)}
+          onClick={(event) => onToggle(run.graphId, event.shiftKey)}
           onChange={() => undefined}
         />
       ) : null}
-      <button type="button" className="min-w-0 flex-1 text-left" onClick={onSelect}>
+      <button type="button" className="min-w-0 flex-1 text-left" onClick={() => onSelect(run.runId)}>
         <span className="block truncate text-[13px] font-medium leading-tight">{name}</span>
         <p className="mt-0.5 truncate text-xs text-muted-foreground">{statusSentence(run, { nodeCount: asCount(run.raw?.nodeCount) })}</p>
         <p className="truncate text-[11px] text-muted-foreground">
@@ -648,14 +687,14 @@ function RunRow({
           aria-label={`Delete ${name}`}
           title={active ? "Delete - cancel its running work first" : "Delete this graph and everything stored for it"}
           className="size-7 shrink-0"
-          onClick={onDelete}
+          onClick={() => onDelete({ graphId: run.graphId, graphName: name })}
         >
           <Trash2 className="size-3.5" />
         </Button>
       ) : null}
     </div>
   );
-}
+});
 
 /**
  * One row above the list that makes a selection visible and actionable:

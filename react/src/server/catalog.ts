@@ -14,6 +14,32 @@ const WITHDRAWN_RUNS_FILE = "withdrawn-runs.json";
 const GRAPH_NAMES_FILE = "graph-names.json";
 const graphNameQueues = new Map<string, Promise<void>>();
 
+/**
+ * Process-wide catalog state, on `globalThis` because Next may bundle the
+ * routes that read and write the catalog apart: a counter that moves whenever
+ * what a run list shows changes, and the parsed files a scan reads, keyed by
+ * what `stat` says about them.
+ */
+const shared = globalThis as typeof globalThis & {
+  flakegraphCatalog?: { generation: number; parsed: Map<string, { stamp: string; value: unknown }> };
+};
+function catalogState() {
+  shared.flakegraphCatalog ??= { generation: 0, parsed: new Map() };
+  return shared.flakegraphCatalog;
+}
+/** Parsed files kept for scans; a catalog holds a few thousand runs. */
+const PARSED_FILES_KEPT = 20_000;
+
+/** Moves whenever a run, a graph's name or the withdrawn list changes: anything a run list shows. */
+export function catalogGeneration(): number {
+  return catalogState().generation;
+}
+
+/** Say that the catalog changed, so a cached run list is read again. */
+export function catalogChanged(): void {
+  catalogState().generation += 1;
+}
+
 /** Serialize the complete shared name-map update, including graph deletion. */
 export async function changeGraphNames(stateRoot: string, change: (names: Record<string, string>) => void): Promise<void> {
   await mkdir(stateRoot, { recursive: true });
@@ -22,6 +48,7 @@ export async function changeGraphNames(stateRoot: string, change: (names: Record
     const names = await readGraphNames(stateRoot);
     change(names);
     await atomicWriteJson(file, names);
+    catalogChanged();
   });
   graphNameQueues.set(file, next);
   try { await next; } finally {
@@ -85,26 +112,56 @@ export function runDirectory(stateRoot: string, runId: string): string {
   return path.join(stateRoot, "runs", assertSafeId(runId, "runId"));
 }
 
+const runRecordQueues = new Map<string, Promise<unknown>>();
+
+/** Fields a live run's progress moves; a change to them alone leaves cached run lists standing. */
+const PROGRESS_FIELDS = new Set(["updatedAt", "documentsTotal", "documentsCompleted", "documentsFailed"]);
+
+/**
+ * Merge values into a run's record. Writes to one run are applied one at a
+ * time, each on the record as the previous one left it, so a status poll
+ * cannot write back a record read before a cancel landed; a write that
+ * changes nothing leaves the file alone.
+ */
 export async function writeRunRecord(
   directory: string,
   values: Partial<CatalogRecord> & Record<string, unknown>,
 ): Promise<CatalogRecord> {
-  await mkdir(directory, { recursive: true });
-  const current = await readRunRecord(directory);
-  const overrides = Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined));
-  const payload: CatalogRecord = {
-    ...current,
-    ...overrides,
-    runId: String(overrides.runId ?? current.runId ?? path.basename(directory)),
-    graphId: String(overrides.graphId ?? current.graphId ?? path.basename(directory)),
-    status: String(overrides.status ?? current.status ?? "unknown"),
-    runtime: String(overrides.runtime ?? current.runtime ?? "local"),
-  };
-  if (payload.cancellationRequestedAt) {
-    payload.status = "cancelled";
+  const file = path.join(path.resolve(directory), "run.json");
+  const next = (runRecordQueues.get(file) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+    await mkdir(directory, { recursive: true });
+    const existed = runRecordExists(directory);
+    const current = await readRunRecord(directory);
+    const overrides = Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined));
+    const payload: CatalogRecord = {
+      ...current,
+      ...overrides,
+      runId: String(overrides.runId ?? current.runId ?? path.basename(directory)),
+      graphId: String(overrides.graphId ?? current.graphId ?? path.basename(directory)),
+      status: String(overrides.status ?? current.status ?? "unknown"),
+      runtime: String(overrides.runtime ?? current.runtime ?? "local"),
+    };
+    if (payload.cancellationRequestedAt) {
+      payload.status = "cancelled";
+    }
+    const changed = Object.keys(payload).filter((key) => JSON.stringify(payload[key]) !== JSON.stringify(current[key]));
+    if (existed && changed.length === 0) {
+      return payload;
+    }
+    await atomicWriteJson(file, payload);
+    if (!existed || changed.some((key) => !PROGRESS_FIELDS.has(key))) {
+      catalogChanged();
+    }
+    return payload;
+  });
+  runRecordQueues.set(file, next);
+  try {
+    return await next;
+  } finally {
+    if (runRecordQueues.get(file) === next) {
+      runRecordQueues.delete(file);
+    }
   }
-  await atomicWriteJson(path.join(directory, "run.json"), payload);
-  return payload;
 }
 
 export async function readRunRecord(directory: string): Promise<CatalogRecord> {
@@ -137,7 +194,7 @@ export async function listRunRecords(
       const file = path.join(directory, "run.json");
       try {
         const info = await stat(file);
-        return { directory, mtime: info.mtimeMs };
+        return { directory, mtime: info.mtimeMs, stamp: fileStamp(info) };
       } catch {
         return null;
       }
@@ -146,12 +203,51 @@ export async function listRunRecords(
   return (
     await Promise.all(
       withTimes
-        .filter((entry): entry is { directory: string; mtime: number } => entry !== null)
+        .filter((entry): entry is { directory: string; mtime: number; stamp: string } => entry !== null)
         .sort((left, right) => right.mtime - left.mtime)
         .slice(0, limit)
-        .map(async ({ directory }) => ({ directory, record: await readRunRecord(directory) })),
+        .map(async ({ directory, stamp }) => {
+          const value = await parsedJson<CatalogRecord>(path.join(directory, "run.json"), stamp);
+          // normalizeRecord copies: callers may change the record they are handed.
+          return { directory, record: value ? normalizeRecord(value) : emptyRecord(path.basename(directory)) };
+        }),
     )
   ).filter((item) => Boolean(item.record.runId) && !withdrawn.has(item.record.runId));
+}
+
+function fileStamp(info: { mtimeMs: number; size: number; ino: number }): string {
+  return `${info.mtimeMs}:${info.size}:${info.ino}`;
+}
+
+/**
+ * A JSON file parsed once per version: read again only when `stat` says it
+ * changed. Records are replaced by rename, so a new version is a new inode.
+ * Callers get the cached value and must not change it.
+ */
+async function parsedJson<T>(file: string, stamp?: string): Promise<T | null> {
+  if (stamp === undefined) {
+    try {
+      stamp = fileStamp(await stat(file));
+    } catch {
+      return null;
+    }
+  }
+  const { parsed } = catalogState();
+  const cached = parsed.get(file);
+  if (cached?.stamp === stamp) {
+    return cached.value as T | null;
+  }
+  const value = await readJsonFile<T>(file);
+  if (parsed.size >= PARSED_FILES_KEPT) {
+    parsed.clear();
+  }
+  parsed.set(file, { stamp, value });
+  return value;
+}
+
+/** A small JSON file read often and rarely changed, such as a graph's run report: parsed once per version. */
+export function readJsonFileCached<T>(file: string): Promise<T | null> {
+  return parsedJson<T>(file);
 }
 
 export async function withdrawnRunIds(stateRoot: string): Promise<Set<string>> {
@@ -197,6 +293,7 @@ async function changeWithdrawn(stateRoot: string, change: (withdrawn: Set<string
       const withdrawn = await withdrawnRunIds(stateRoot);
       change(withdrawn);
       await atomicWriteJson(file, [...withdrawn].sort());
+      catalogChanged();
     });
   withdrawnQueues.set(file, next);
   try {
@@ -214,12 +311,17 @@ export function runRecordExists(directory: string): boolean {
 
 export async function readGraphNames(stateRoot: string): Promise<Record<string, string>> {
   const value = await readJsonFile<Record<string, unknown>>(path.join(stateRoot, GRAPH_NAMES_FILE));
+  // Without a prototype, so looking up any graph id finds only a name.
+  const names: Record<string, string> = Object.create(null);
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return {};
+    return names;
   }
-  return Object.fromEntries(
-    Object.entries(value).flatMap(([key, item]) => (typeof item === "string" ? [[key, item] as const] : [])),
-  );
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === "string") {
+      names[key] = item;
+    }
+  }
+  return names;
 }
 
 export async function graphName(stateRoot: string, graphId: string): Promise<string | null> {

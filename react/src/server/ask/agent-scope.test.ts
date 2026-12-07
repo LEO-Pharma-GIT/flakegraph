@@ -80,13 +80,43 @@ const dataset = {
   failedDocuments: [],
 } as unknown as GraphDataset;
 
+// A question asked after an earlier answer in the same conversation.
+const later = (question: string) => [
+  { role: "user" as const, content: "Which studies are there?" },
+  { role: "assistant" as const, content: "Study A." },
+  { role: "user" as const, content: question },
+];
+
 describe("a question that spans documents", () => {
-  it("starts by reading the documents one by one, told what it takes for granted", async () => {
+  it("starts by reading the documents one by one for the question as asked, without a model call, told what it takes for granted", async () => {
     calls.length = 0;
     classification = JSON.stringify({ scope: "collection", assumptions: ["Every study surveyed growers"], counts: true });
-    const result = await createAskAgent({ dataset }).generate({ prompt: "How many studies surveyed growers?" });
+    const result = await createAskAgent({ dataset }).stream({ prompt: "How many studies surveyed growers?" });
+    const chunks = [];
+    for await (const part of result.fullStream) chunks.push(part.type);
+    const steps = await result.steps;
 
-    expect(result.text).toBe("The answer.");
+    expect(await result.text).toBe("The answer.");
+    // The reading ran, and streamed, as the model's own call would have.
+    expect(steps[0]?.toolCalls.map((call) => [call.toolName, call.input])).toEqual([["readEachDocument", { question: "How many studies surveyed growers?" }]]);
+    expect(JSON.stringify(steps[0]?.toolResults)).toContain("Read 1 document");
+    expect(chunks).toContain("tool-result");
+    // No model was asked for it: the first call offered tools is the agent's next step, free to choose among them all.
+    const first = calls.find((call) => call.tools?.length);
+    expect(first?.toolChoice).toEqual({ type: "auto" });
+    expect(first?.tools?.length).toBeGreaterThan(1);
+    expect(calls.filter((call) => call.toolChoice?.type === "required")).toEqual([]);
+    // The reading comes after the question and what it takes for granted, as the model's call did.
+    const prompt = JSON.stringify(first?.prompt);
+    expect(prompt).toContain("Every study surveyed growers");
+    expect(prompt.indexOf("Every study surveyed growers")).toBeLessThan(prompt.indexOf(`"toolName":"readEachDocument"`));
+  });
+
+  it("asks the model for the reading of a later question in a conversation, which may name earlier documents", async () => {
+    calls.length = 0;
+    classification = JSON.stringify({ scope: "collection", assumptions: ["Every study surveyed growers"], counts: true });
+    await createAskAgent({ dataset }).generate({ messages: later("How many studies surveyed growers?") });
+
     const first = calls[1];
     expect(first?.toolChoice).toEqual({ type: "required" });
     // Offered alone, as an engine may stream past the forced choice.
@@ -98,7 +128,7 @@ describe("a question that spans documents", () => {
     calls.length = 0;
     classification = JSON.stringify({ scope: "collection", assumptions: [], counts: false });
     strays = 2;
-    const result = await createAskAgent({ dataset }).stream({ prompt: "Which studies surveyed growers?" });
+    const result = await createAskAgent({ dataset }).stream({ messages: later("Which studies surveyed growers?") });
     const errors = [];
     for await (const part of result.fullStream) if (part.type === "error" || part.type === "tool-error") errors.push(part);
     const [steps, text] = [await result.steps, await result.text];
@@ -118,7 +148,7 @@ describe("a question that spans documents", () => {
     calls.length = 0;
     classification = JSON.stringify({ scope: "collection", assumptions: [], counts: false });
     forcedInput = { question: "What did study A find?", documentIds: ["doc_made_up"] };
-    const result = await createAskAgent({ dataset }).generate({ prompt: "Which studies surveyed growers?" });
+    const result = await createAskAgent({ dataset }).generate({ messages: later("Which studies surveyed growers?") });
     forcedInput = { question: "q" };
 
     const read = JSON.stringify(result.steps[0]?.toolResults);
@@ -130,7 +160,7 @@ describe("a question that spans documents", () => {
     calls.length = 0;
     classification = JSON.stringify({ scope: "collection", assumptions: [], counts: false });
     forcedInput = { question: "What did study A find?", documentIds: '["doc_a"]' };
-    const result = await createAskAgent({ dataset }).stream({ prompt: "Which studies surveyed growers?" });
+    const result = await createAskAgent({ dataset }).stream({ messages: later("Which studies surveyed growers?") });
     const errors = [];
     for await (const part of result.fullStream) if (part.type === "error" || part.type === "tool-error") errors.push(part);
     const steps = await result.steps;

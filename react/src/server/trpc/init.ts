@@ -1,6 +1,6 @@
 import { initTRPC, TRPCError } from "@trpc/server";
 import { Cause, Effect, Exit, Option } from "effect";
-import superjson from "superjson";
+import { transformer } from "@/lib/transformer";
 import { presentedCredential, type PresentedCredential } from "../api-keys";
 import {
   administersConsole,
@@ -69,7 +69,7 @@ export async function createContext(opts: { headers: Headers }): Promise<TrpcCon
 }
 
 const t = initTRPC.context<TrpcContext>().create({
-  transformer: superjson,
+  transformer,
   errorFormatter({ shape, error }) {
     return {
       ...shape,

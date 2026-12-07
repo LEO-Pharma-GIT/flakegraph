@@ -323,6 +323,15 @@ describe("the searchPassages tool", () => {
     });
   });
 
+  it("sends the model to the graph when the graph holds no passages", async () => {
+    const tools = createAskTools({ dataset: { ...fixture(), chunks: [] } });
+    expect(await tools.searchPassages.execute!({ query: "lantern" }, options)).toMatchObject({
+      code: "GRAPH_EMPTY_RESULT",
+      tool: "searchPassages",
+      reason: expect.stringContaining("searchGraph"),
+    });
+  });
+
   it("respects the session's document scope and the ids the model passes", async () => {
     const scoped = createAskTools({ dataset: fixture(), scope: { documentIds: ["doc_b"] } });
     const output = (await scoped.searchPassages.execute!({ query: "dunes" }, options)) as { passages: { documentId: string }[] };

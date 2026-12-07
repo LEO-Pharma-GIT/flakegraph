@@ -241,6 +241,25 @@ describe("data SQL", { timeout: 30_000 }, () => {
     expect(await outcome(runDataSql(data(), "SELECT COUNT(*) AS n FROM regions", ALL))).toContain("| 3 |");
   }, 30_000);
 
+  it("runs a query in a sandbox started ahead of it, used once and then ended", async () => {
+    const sandboxes = () => {
+      try {
+        return execFileSync("pgrep", ["-P", String(process.pid), "-f", "data-sql-worker"]).toString().trim().split("\n").filter(Boolean);
+      } catch {
+        return [];
+      }
+    };
+    expect(await outcome(runDataSql(data(), "SELECT COUNT(*) AS n FROM regions", ALL))).toContain("| 3 |");
+    const [waiting] = sandboxes();
+    expect(sandboxes()).toHaveLength(1);
+
+    expect(await outcome(runDataSql(data(), "SELECT COUNT(*) AS n FROM visits_2024", ALL))).toContain("| n |");
+    // The waiting sandbox ran that query and was ended; another waits for the next.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(sandboxes()).toHaveLength(1);
+    expect(sandboxes()).not.toContain(waiting);
+  });
+
   it("shows at most forty columns of a result", async () => {
     const wide = Array.from({ length: 100 }, (_, index) => `visits AS v${index}`).join(", ");
     const result = await outcome(runDataSql(data(), `SELECT ${wide} FROM visits_2024 LIMIT 1`, ALL));
