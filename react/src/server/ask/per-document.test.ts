@@ -681,3 +681,43 @@ describe("fitting findings to a budget", () => {
     expect((block.match(/Finding number/g) ?? []).length).toBeGreaterThan(20);
   });
 });
+
+describe("readEachDocument as a tool, with a document filed twice", () => {
+  it("reads it once and names its other file", async () => {
+    const lines = ["With irrigation the yield rose 12%.", ...Array.from({ length: 40 }, (_, line) => `Plot ${line + 1}: yield measured in week ${line + 3}.`)];
+    const filed = (id: string, folder: string) => ({
+      document: { id, source_uri: `s3://bucket/${folder}/irrigation-trial.pdf`, folder, summary: "Title: Irrigation trial" },
+      chunk: { id: `${id}-1`, document_id: id, page_number: 1, chunk_index: 0, content: lines.join("\n") },
+    });
+    const files = [filed("doc_trial", "Trials/2021"), filed("doc_trial_copy", "Archive/Trials")];
+    const dataset = {
+      graphId: "graph",
+      nodes: [],
+      edges: [],
+      communities: [],
+      evidence: [],
+      documents: files.map((file) => file.document),
+      chunks: files.map((file) => file.chunk),
+      discardedWindows: [],
+      rejectedRecords: [],
+      failedDocuments: [],
+      runReport: {},
+      graphMetrics: {},
+    } as unknown as import("../protocol/schema").GraphDataset;
+    const { createAskTools } = await import("./tools");
+    const tools = createAskTools({ dataset });
+    const before = prompts.length;
+
+    const output = (await tools.readEachDocument.execute!(
+      { question: "What did irrigation change?", documentIds: ["doc_trial", "doc_trial_copy"] },
+      { toolCallId: "fixture", messages: [], context: {} },
+    )) as { text: string; studies: { documentId: string; alsoFiledAs?: string[] }[] };
+
+    expect(prompts.slice(before).filter((prompt) => prompt.includes("irrigation-trial.pdf"))).toHaveLength(1);
+    expect(output.text).toContain("Read 1 documents one by one: 1 bear on the question");
+    expect(output.text).toContain(
+      "## irrigation-trial.pdf (doc_trial)\nAlso filed as irrigation-trial.pdf (doc_trial_copy) [folder Archive/Trials] - the same text",
+    );
+    expect(output.studies).toEqual([expect.objectContaining({ documentId: "doc_trial", alsoFiledAs: ["irrigation-trial.pdf [folder Archive/Trials]"] })]);
+  });
+});

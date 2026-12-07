@@ -1,6 +1,7 @@
 import { jsonSchema, NoObjectGeneratedError, Output, parsePartialJson, streamText, zodSchema } from "ai";
 import { z } from "zod";
 import { FINDINGS_CHAR_BUDGET } from "./constants";
+import { renderCopies, type CopyFile } from "./copies";
 import { errorMessage } from "./errors";
 import { FairGate } from "./gate";
 import { answerModel, resolveAskModel, resolveReaderModel } from "./model";
@@ -130,6 +131,8 @@ export interface DocumentFinding {
   salvaged?: boolean;
   /** For a document read in sections: how many readings it took, and how many of them failed. */
   sections?: { read: number; failed: number };
+  /** The document's other files, when it is filed more than once: read once, as this one, and counted once. */
+  copies?: { files: CopyFile[]; differingLines: number };
 }
 
 /**
@@ -800,6 +803,7 @@ export function renderFindings(
     groups.set(key, [...(groups.get(key) ?? []), finding]);
   }
   const grouped = [...groups.values()].some((members) => members.length > 1);
+  const filedTwice = relevant.filter((finding) => finding.copies?.files.length).length;
   const lines: string[] = [
     `Read ${findings.length} documents one by one` +
       (collectionSize && collectionSize > findings.length
@@ -808,6 +812,9 @@ export function renderFindings(
       `: ${relevant.length} bear on the question` +
       (grouped ? `, in ${groups.size} folders` : "") +
       `, ${silent.length} do not${unread.length ? `, ${unread.length} could not be read` : ""}. ` +
+      (filedTwice
+        ? `${filedTwice === 1 ? "One of those that bear on it is" : `${filedTwice} of those that bear on it are`} filed more than once: each was read once, from one of its files, and is one document to count once - its other files are named with it. `
+        : "") +
       "Every document that bears on it is listed below, those the answer should rest on first. Each one's findings are added after your answer, study by study, " +
       "so write what they show together - patterns, comparisons, counts, differences, with their numbers - naming the studies behind each point, " +
       "rather than going through them one by one. Open with what they show. Never say that a document listed below does not bear on the question, " +
@@ -826,7 +833,13 @@ export function renderFindings(
   }
   if (options.counts && relevant.length) {
     // Counted here, not by the writer: a list it numbers itself drifts from the total it states.
-    const numbered = relevant.map((finding, index) => `${index + 1}. ${finding.documentName}${finding.group ? ` [folder ${finding.group}]` : ""}`);
+    const numbered = relevant.map(
+      (finding, index) =>
+        `${index + 1}. ${finding.documentName}${finding.group ? ` [folder ${finding.group}]` : ""}` +
+        (finding.copies?.files.length
+          ? `; also filed as ${finding.copies.files.map((file) => `${file.name}${file.folder ? ` [folder ${file.folder}]` : ""}`).join("; ")}`
+          : ""),
+    );
     lines.push(
       "",
       `The documents that bear on it, counted: ${relevant.length} document${relevant.length === 1 ? "" : "s"} in ${groups.size} folder${groups.size === 1 ? "" : "s"}. ` +
@@ -869,6 +882,7 @@ export function renderFindings(
   const blocks = relevant.map((finding) => {
     const head = [
       `${grouped ? "###" : "##"} ${finding.documentName} (${finding.documentId})${finding.side ? " - touches on it" : ""}`,
+      ...(finding.copies?.files.length ? [renderCopies(finding.copies.files, finding.copies.differingLines)] : []),
       ...(finding.record ? [`Record: ${finding.record}`] : []),
       finding.answer,
     ];
@@ -962,6 +976,8 @@ export interface StudyFinding {
   answer: string;
   /** Pages its facts rest on. */
   pages: number[];
+  /** Its other files, by name and folder, when it is filed more than once. */
+  alsoFiledAs?: string[];
 }
 
 /** The findings that bear on the question, as the answer lists them study by study. */
@@ -976,6 +992,9 @@ export function studyFindings(findings: DocumentFinding[]): StudyFinding[] {
       pages: [...new Set(finding.facts.map((fact) => fact.page).filter((page): page is number => page != null))].sort(
         (left, right) => left - right,
       ),
+      ...(finding.copies?.files.length
+        ? { alsoFiledAs: finding.copies.files.map((file) => (file.folder ? `${file.name} [folder ${file.folder}]` : file.name)) }
+        : {}),
     }));
 }
 
@@ -1015,7 +1034,8 @@ export function renderStudies(studies: readonly StudyFinding[]): string {
     lines.push("", `### ${group}`);
     for (const study of members) {
       const pages = study.pages.length ? ` (p. ${study.pages.join(", ")})` : "";
-      lines.push(study.group ? `- **${study.documentName}**${pages}: ${study.answer}` : `${study.answer}${pages}`);
+      const also = study.alsoFiledAs?.length ? ` (also filed as ${study.alsoFiledAs.join("; ")})` : "";
+      lines.push(study.group ? `- **${study.documentName}**${also}${pages}: ${study.answer}` : `${study.answer}${pages}${also}`);
     }
   }
   return lines.join("\n");

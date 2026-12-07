@@ -36,7 +36,16 @@ import { structuredObservation } from "./observations";
 import { documentPassageCount, searchPassages, type PassageHit } from "./passages";
 import { documentRecords, ORGANIZATION_ROLES, renderRecord } from "./card-record";
 import { selectDocuments } from "./select-documents";
-import { CATALOGUE_GROUPS, findDocuments, queryCatalogue, recordedRole, renderCards, renderCatalogueQuery } from "./catalogue";
+import {
+  CATALOGUE_GROUPS,
+  copiesOf,
+  distinctCards,
+  findDocuments,
+  queryCatalogue,
+  recordedRole,
+  renderCards,
+  renderCatalogueQuery,
+} from "./catalogue";
 import { spansDocuments, type QuestionScope } from "./question-scope";
 import {
   PER_DOCUMENT_CONTEXT_CHAR_LIMIT,
@@ -325,9 +334,11 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
               })
             : null;
         const seenCards = new Set<string>();
-        const chosen = [...picked, ...(selection?.cards ?? [])]
-          .filter((card) => !seenCards.has(card.documentId) && Boolean(seenCards.add(card.documentId)))
-          .slice(0, PER_DOCUMENT_MAX_DOCUMENTS);
+        // A document filed more than once is read once, from the first of its files chosen.
+        const chosen = distinctCards(
+          session.dataset,
+          [...picked, ...(selection?.cards ?? [])].filter((card) => !seenCards.has(card.documentId) && Boolean(seenCards.add(card.documentId))),
+        ).slice(0, PER_DOCUMENT_MAX_DOCUMENTS);
         if (chosen.length === 0) {
           return structuredObservation("GRAPH_EMPTY_RESULT", { question, tool: "readEachDocument" });
         }
@@ -451,6 +462,20 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
             }
           });
         }
+        // Each reading names the document's other files, so the answer counts it once and may cite either.
+        const copies = copiesOf(session.dataset, chosen.map((card) => card.documentId));
+        findings.forEach((finding, index) => {
+          const copy = copies.get(finding.documentId);
+          if (copy) {
+            findings[index] = {
+              ...finding,
+              copies: {
+                files: copy.cards.map((card) => ({ documentId: card.documentId, name: card.name, folder: card.folder })),
+                differingLines: copy.differingLines,
+              },
+            };
+          }
+        });
         const recorded = session.question?.scope ? recordedRole(session.dataset, session.question.scope.filter) : null;
         const read = renderFindings(findings, selection ? selection.trace.total : undefined, {
           aspects: session.question?.scope?.aspects ?? [],
@@ -704,15 +729,28 @@ If the user names a document, pass its exact document id from listDocuments. Omi
 
 Use this as the first action when the user refers to "the file", a document name, or an attachment without giving an exact document id. Then pass that id to searchGraph via documentIds, or read ordered quotes with readDocumentEvidence.`,
       inputSchema: z.object({}),
-      execute: async () => ({
-        documents: listGraphDocuments(session.dataset).map((document) => ({
-          id: document.id,
-          title: document.title,
-          path: document.path,
-          quoteCount: document.quoteCount,
-          graphAvailable: true,
-        })),
-      }),
+      execute: async () => {
+        const documents = listGraphDocuments(session.dataset);
+        const copies = copiesOf(session.dataset, documents.map((document) => document.id));
+        const distinct = distinctCards(session.dataset, documents.map((document) => ({ documentId: document.id }))).length;
+        return {
+          documents: documents.map((document) => ({
+            id: document.id,
+            title: document.title,
+            path: document.path,
+            quoteCount: document.quoteCount,
+            graphAvailable: true,
+            // The other files of a document filed more than once.
+            ...(copies.has(document.id) ? { sameTextAs: copies.get(document.id)!.cards.map((card) => card.documentId) } : {}),
+          })),
+          ...(distinct < documents.length
+            ? {
+                distinctDocuments: distinct,
+                copies: `${documents.length - distinct === 1 ? "One document is a copy" : `${documents.length - distinct} documents are copies`} of another - the same text filed again, listed with sameTextAs. A copy is one document: count it once, and cite it from either file.`,
+              }
+            : {}),
+        };
+      },
     }),
     findDataColumns: tool({
       description: `Find the columns of the graph's data tables - spreadsheets and CSV files kept as data: one row per respondent, sample or record, one column per variable - that a question is about.

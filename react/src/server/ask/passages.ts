@@ -370,8 +370,8 @@ export function trailingContext(hit: Record<string, unknown>, after: Record<stri
  * offsets span their texts exactly.
  */
 function pageOverlap(earlier: Record<string, unknown>, later: Record<string, unknown>): number {
-  const first = offsets(earlier);
-  const second = offsets(later);
+  const first = chunkOffsets(earlier);
+  const second = chunkOffsets(later);
   if (!first || !second || asNumber(earlier.page_number, Number.NaN) !== asNumber(later.page_number, Number.NaN)) {
     return 0;
   }
@@ -379,7 +379,7 @@ function pageOverlap(earlier: Record<string, unknown>, later: Record<string, unk
 }
 
 /** A chunk's offsets into its page, when they span its text exactly. */
-function offsets(chunk: Record<string, unknown>): { start: number; end: number } | null {
+export function chunkOffsets(chunk: Record<string, unknown>): { start: number; end: number } | null {
   const start = asNumber(chunk.start_offset, Number.NaN);
   const end = asNumber(chunk.end_offset, Number.NaN);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end - start !== chunkText(chunk).length) {
