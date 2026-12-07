@@ -74,5 +74,33 @@ describe("run records", () => {
     expect(new Map(runs.map((run) => [run.runId, run.graphName]))).toEqual(
       new Map([["run_a", null], ["run_b", "Named graph"], ["run_c", null]]),
     );
+    // Runs are checked at once but listed in the catalog's order, newest first.
+    expect(runs.map((run) => run.runId)).toEqual((await listRunRecords(root)).map(({ record }) => record.runId));
+  });
+
+  it("checks each listed run's graph files as before", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "fg-catalog-"));
+    const output = (name: string) => path.join(root, "graphs", name);
+    const write = async (name: string, files: Record<string, string>) => {
+      await fs.mkdir(output(name), { recursive: true });
+      for (const [file, text] of Object.entries(files)) await writeFile(path.join(output(name), file), text);
+    };
+    const report = (runId: string) => JSON.stringify({ job_id: runId, graph_id: "graph_a" });
+    await write("complete", { "nodes.json": "[]", "edges.json": "[]", "run_report.json": report("run_done") });
+    await write("superseded", { "nodes.json": "[]", "edges.json": "[]", "run_report.json": report("run_other") });
+    await write("report_only", { "run_report.json": report("run_partial") });
+    await write("recovered", { "nodes.json": "[]", "edges.json": "[]", "run_report.json": report("run_lost") });
+    const runs: Array<[string, string, string]> = [
+      ["run_done", "succeeded", "complete"], ["run_old", "succeeded", "superseded"],
+      ["run_partial", "succeeded", "report_only"], ["run_lost", "running", "recovered"], ["run_gone", "running", "missing"],
+    ];
+    for (const [runId, status, name] of runs) {
+      await writeRunRecord(runDirectory(root, runId), { runId, graphId: "graph_a", runtime: "local", status, outputPath: output(name) });
+    }
+    const listed = await Effect.runPromise(new LocalRuntime(root, root).listRuns());
+    expect(Object.fromEntries(listed.map((run) => [run.runId, run.status]))).toEqual({
+      run_done: "succeeded", run_old: "unavailable", run_partial: "unavailable",
+      run_lost: "succeeded", run_gone: "interrupted",
+    });
   });
 });

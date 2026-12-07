@@ -213,19 +213,17 @@ export class LocalRuntime implements ControlPlane {
         const rows = await listRunRecords(this.stateRoot, limit);
         // One read of the names for the whole list, not one per run.
         const names = await readGraphNames(this.stateRoot);
-        const snapshots: RunSnapshot[] = [];
-        for (const { directory, record } of rows) {
-          if (String(record.runtime || "local") !== "local") {
-            continue;
-          }
-          const managed = processRegistry.get(record.runId);
-          if (managed && (managed.process.exitCode === null || isActiveStatus(String(record.status)))) {
-            snapshots.push(await this.snapshotFromLive(record.runId, names));
-          } else {
-            snapshots.push(await this.catalogSnapshot(directory, record, false, names));
-          }
-        }
-        return snapshots;
+        // Each run's checks wait on the disk, not on each other: they run at once, in listing order.
+        return Promise.all(
+          rows
+            .filter(({ record }) => String(record.runtime || "local") === "local")
+            .map(({ directory, record }) => {
+              const managed = processRegistry.get(record.runId);
+              return managed && (managed.process.exitCode === null || isActiveStatus(String(record.status)))
+                ? this.snapshotFromLive(record.runId, names)
+                : this.catalogSnapshot(directory, record, false, names);
+            }),
+        );
       },
       catch: (cause) => fromCause(cause, "Unable to list runs"),
     });
@@ -497,29 +495,28 @@ export class LocalRuntime implements ControlPlane {
       : { events: [], stages: [], documentsTotal: null, documentsCompleted: 0, documentsFailed: 0, updatedAt: null };
     const outputPath = record.outputPath ?? null;
     const storageKind = record.storageKind ?? "local_files";
+    const artifacts = outputPath ? this.artifactDirectory(outputPath) : null;
+    // Whether the graph files are there, looked at no more than once per run.
+    let found: boolean | undefined;
+    const artifactsExist = () => (found ??= graphArtifactsExist(artifacts!));
     let status = String(record.status || "unknown").toLowerCase();
     if (record.cancellationRequestedAt || status === "cancelled") {
       status = "cancelled";
     } else if (status === "failed") {
       status = "failed";
     } else if (status === "succeeded") {
-      status = storageKind === "local_files" && outputPath &&
-        !await artifactsBelongToRun(this.artifactDirectory(outputPath), record.runId, record.graphId)
+      status = storageKind === "local_files" && artifacts &&
+        !await artifactsBelongToRun(artifacts, record.runId, record.graphId)
         ? ARTIFACTS_UNAVAILABLE_STATUS : "succeeded";
     } else if (pidIsRunning(record.pid)) {
       status = "running";
-    } else if (storageKind === "local_files" && outputPath && graphArtifactsExist(this.artifactDirectory(outputPath)) &&
-      await artifactsBelongToRun(this.artifactDirectory(outputPath), record.runId, record.graphId)) {
+    } else if (storageKind === "local_files" && artifacts && artifactsExist() &&
+      await artifactsBelongToRun(artifacts, record.runId, record.graphId)) {
       status = "succeeded";
     } else if (isActiveStatus(status)) {
       status = "interrupted";
     }
-    if (
-      status === "succeeded" &&
-      storageKind === "local_files" &&
-      outputPath &&
-      !graphArtifactsExist(this.artifactDirectory(outputPath))
-    ) {
+    if (status === "succeeded" && storageKind === "local_files" && artifacts && !artifactsExist()) {
       status = ARTIFACTS_UNAVAILABLE_STATUS;
     }
     const name = names ? names[record.graphId] : await graphName(this.stateRoot, record.graphId);
