@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Direct Snowflake writer using parameterized row-level MERGE statements.
+"""Direct Snowflake writer using parameterized multi-row MERGE statements.
 
 This writer favors clarity and smoke-testability. The bulk writer reuses the
 same row mapping and table column specs for production-sized loads.
@@ -42,6 +42,7 @@ __all__ = [
     "SnowflakeConnectionConfig",
     "SnowflakeDirectWriter",
     "build_merge_statement",
+    "build_merge_statements",
     "preserved_columns",
     "build_node_reconciliation_statements",
     "build_reindex_delete_statements",
@@ -376,7 +377,7 @@ _FILE_BATCH_DELETE_ORDER = (
 
 
 class SnowflakeDirectWriter:
-    """Persist graph snapshots with parameterized row-level Snowflake statements.
+    """Persist graph snapshots with parameterized multi-row Snowflake statements.
 
     This implementation favors transparent SQL and small-run simplicity. It
     creates the required schema, removes stale snapshot rows, merges current
@@ -419,14 +420,13 @@ class SnowflakeDirectWriter:
                 for sql, params in build_reindex_delete_statements(batch):
                     cursor.execute(sql, params)
                 for table_name, rows in build_snowflake_rows(batch).items():
-                    for row in rows:
-                        sql, params = build_merge_statement(
-                            table_name,
-                            row,
-                            TABLE_COLUMNS[table_name],
-                            self.embedding_dimension,
-                            preserve_on_match=preserved_columns(batch, table_name),
-                        )
+                    for sql, params in build_merge_statements(
+                        table_name,
+                        rows,
+                        TABLE_COLUMNS[table_name],
+                        self.embedding_dimension,
+                        preserve_on_match=preserved_columns(batch, table_name),
+                    ):
                         cursor.execute(sql, params)
                 for sql, params in build_edge_reconciliation_statements(batch):
                     cursor.execute(sql, params)
@@ -764,20 +764,113 @@ def build_merge_statement(
         params.extend(expression_params)
 
     source_sql = "SELECT " + ", ".join(select_parts)
-    update_columns = [
-        column.name
+    sql = f"MERGE INTO {table} target USING ({source_sql}) source ON target.ID = source.ID " + (
+        _merge_actions(columns, preserve_on_match)
+    )
+    return sql, params
+
+
+# A multi-row MERGE carries at most this many rows, and about this many
+# characters of bound values: a graph with 1024-wide embeddings binds some 20 kB
+# a row, and one statement must stay well inside a request Snowflake accepts.
+MERGE_MAX_ROWS = 1000
+MERGE_MAX_BOUND_CHARACTERS = 4_000_000
+
+
+def build_merge_statements(
+    table_name: str,
+    rows: Sequence[Mapping[str, object]],
+    columns: Sequence[ColumnSpec],
+    embedding_dimension: int,
+    preserve_on_match: Set[str] = frozenset(),
+) -> list[tuple[str, list[object]]]:
+    """Build multi-row MERGE statements that leave the table as one MERGE per row would.
+
+    Rows go out in order, in chunks bounded by ``MERGE_MAX_ROWS`` and
+    ``MERGE_MAX_BOUND_CHARACTERS``. A row whose ID is already in the current
+    chunk starts the next one, so a repeated ID is applied after its earlier
+    row exactly as sequential statements did, rather than making one MERGE
+    match a target row twice.
+    """
+
+    statements: list[tuple[str, list[object]]] = []
+    chunk: list[list[object]] = []
+    chunk_ids: set[object] = set()
+    chunk_characters = 0
+    for row in rows:
+        values = [_bound_value(column, row.get(column.name)) for column in columns]
+        characters = sum(len(value) for value in values if isinstance(value, str))
+        if chunk and (
+            row.get("ID") in chunk_ids
+            or len(chunk) >= MERGE_MAX_ROWS
+            or chunk_characters + characters > MERGE_MAX_BOUND_CHARACTERS
+        ):
+            statements.append(
+                _multi_row_merge(table_name, chunk, columns, embedding_dimension, preserve_on_match)
+            )
+            chunk, chunk_ids, chunk_characters = [], set(), 0
+        chunk.append(values)
+        chunk_ids.add(row.get("ID"))
+        chunk_characters += characters
+    if chunk:
+        statements.append(
+            _multi_row_merge(table_name, chunk, columns, embedding_dimension, preserve_on_match)
+        )
+    return statements
+
+
+def _multi_row_merge(
+    table_name: str,
+    rows: list[list[object]],
+    columns: Sequence[ColumnSpec],
+    embedding_dimension: int,
+    preserve_on_match: Set[str],
+) -> tuple[str, list[object]]:
+    """One MERGE whose source binds plain values and casts them as ``_select_expression`` does."""
+
+    table = _validate_identifier(table_name)
+    casts = ", ".join(
+        f"{_cast_expression(column, f'column{index}', embedding_dimension)} AS {column.name}"
+        for index, column in enumerate(columns, start=1)
+    )
+    placeholders = "(" + ", ".join("?" for _column in columns) + ")"
+    source_sql = f"SELECT {casts} FROM VALUES " + ", ".join(placeholders for _row in rows)
+    sql = f"MERGE INTO {table} target USING ({source_sql}) source ON target.ID = source.ID " + (
+        _merge_actions(columns, preserve_on_match)
+    )
+    return sql, [value for row in rows for value in row]
+
+
+def _merge_actions(columns: Sequence[ColumnSpec], preserve_on_match: Set[str]) -> str:
+    update_sql = ", ".join(
+        f"{column.name} = source.{column.name}"
         for column in columns
         if column.name != "ID" and column.name not in preserve_on_match
-    ]
-    update_sql = ", ".join(f"{name} = source.{name}" for name in update_columns)
+    )
     column_names = ", ".join(column.name for column in columns)
     value_names = ", ".join(f"source.{column.name}" for column in columns)
-    sql = (
-        f"MERGE INTO {table} target USING ({source_sql}) source ON target.ID = source.ID "
+    return (
         f"WHEN MATCHED THEN UPDATE SET {update_sql}, UPDATED_AT = CURRENT_TIMESTAMP() "
         f"WHEN NOT MATCHED THEN INSERT ({column_names}) VALUES ({value_names})"
     )
-    return sql, params
+
+
+def _bound_value(column: ColumnSpec, value: object) -> object:
+    """The parameter one value binds as: JSON text for cast kinds, None for NULL."""
+
+    if value is None or column.kind == "scalar":
+        return value
+    return _json(value)
+
+
+def _cast_expression(column: ColumnSpec, operand: str, embedding_dimension: int) -> str:
+    if column.kind == "vector":
+        return f"PARSE_JSON({operand})::VECTOR(FLOAT, {embedding_dimension})"
+    if column.kind == "array":
+        return f"PARSE_JSON({operand})::ARRAY"
+    if column.kind == "variant":
+        return f"PARSE_JSON({operand})"
+    return operand
 
 
 def _select_expression(
@@ -787,13 +880,7 @@ def _select_expression(
 ) -> tuple[str, list[object]]:
     if value is None:
         return "NULL", []
-    if column.kind == "vector":
-        return f"PARSE_JSON(?)::VECTOR(FLOAT, {embedding_dimension})", [_json(value)]
-    if column.kind == "array":
-        return "PARSE_JSON(?)::ARRAY", [_json(value)]
-    if column.kind == "variant":
-        return "PARSE_JSON(?)", [_json(value)]
-    return "?", [value]
+    return _cast_expression(column, "?", embedding_dimension), [_bound_value(column, value)]
 
 
 def _document_row(graph_id: str, row: Mapping[str, object]) -> dict[str, object]:
