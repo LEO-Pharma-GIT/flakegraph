@@ -59,16 +59,17 @@ export function GoldCard({
   const [reading, setReading] = useState(false);
   const utils = trpc.useUtils();
   const upload = trpc.graphs.gold.upload.useMutation({
-    onSuccess: async (result) => {
+    // Quality is derived from the gold, so it is read again; the button does not wait for it.
+    onSuccess: (result) => {
       toast.success(`Gold kept: ${result.entities} entities, ${result.relations} relations.`);
-      await onChanged();
+      void onChanged();
     },
     onError: (error) => toast.error(error.message),
   });
   const remove = trpc.graphs.gold.remove.useMutation({
-    onSuccess: async () => {
+    onSuccess: () => {
       toast.success("Gold removed. The graph is no longer held to it.");
-      await onChanged();
+      void onChanged();
     },
     onError: (error) => toast.error(error.message),
   });

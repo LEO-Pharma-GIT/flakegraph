@@ -97,10 +97,10 @@ async function createApiKey(request: APIRequestContext): Promise<{ secret: strin
   });
   expect(response.ok(), await response.text()).toBeTruthy();
   const payload = (await response.json()) as {
-    result?: { data?: { json?: { secret?: string; state?: { apiKeys?: Array<{ id: string }> } } } };
+    result?: { data?: { json?: { secret?: string; workspaceDelta?: { apiKeys?: { add?: Array<{ id: string }> } } } } };
   };
   const secret = payload.result?.data?.json?.secret;
-  const id = payload.result?.data?.json?.state?.apiKeys?.at(-1)?.id;
+  const id = payload.result?.data?.json?.workspaceDelta?.apiKeys?.add?.[0]?.id;
   expect(secret).toMatch(/^fg_/);
   expect(id).toBeTruthy();
   return { secret: secret!, id: id! };

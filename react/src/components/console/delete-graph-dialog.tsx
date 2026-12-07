@@ -3,7 +3,11 @@
 import { AlertTriangle } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { trpc } from "@/components/providers";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKeys, trpc } from "@/components/providers";
+import { dropGraphs } from "@/deltas/graphs";
+import { useQueryCacheUpdate } from "@/lib/use-query-cache-update";
+import type { RunSnapshot } from "@/server/protocol/schema";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -18,6 +22,9 @@ export interface DeletableGraph {
 /** Names listed in a bulk confirmation before "and N more". */
 const NAME_LIMIT = 8;
 
+/** Graphs deleted at once in a bulk delete. */
+const DELETE_CONCURRENCY = 4;
+
 function plural(count: number, one: string, many: string = `${one}s`): string {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }
@@ -26,8 +33,8 @@ function plural(count: number, one: string, many: string = `${one}s`): string {
  * The one confirmation before graphs are deleted for good, for one graph or
  * many. For a single graph it says what goes - every version and attempt,
  * the upload folders only it used, and who it is shared with - and holds the
- * delete while a run is still under way. Graphs are deleted one after
- * another with the count shown; any the server refuses are named with its
+ * delete while a run is still under way. Graphs are deleted a few at a
+ * time with the count shown; any the server refuses are named with its
  * reason and the rest still go.
  */
 export function DeleteGraphDialog({
@@ -42,7 +49,8 @@ export function DeleteGraphDialog({
   /** The graphs that were deleted, once the dialog is done with them. */
   onDeleted?: (graphIds: string[]) => void | Promise<void>;
 }) {
-  const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
+  const listCache = useQueryCacheUpdate<RunSnapshot[]>(queryKeys.runList());
   const single = graphs.length === 1 ? graphs[0]! : null;
   const preview = trpc.graphs.deletion.useQuery(
     { graphId: single?.graphId ?? "" },
@@ -58,19 +66,26 @@ export function DeleteGraphDialog({
   async function confirm() {
     setFailures([]);
     setProgress({ done: 0, total: graphs.length });
+    const revision = listCache.prepareUpdate();
     const deleted: string[] = [];
     const failed: Array<{ graphName: string; message: string }> = [];
-    for (const [index, graph] of graphs.entries()) {
-      try {
-        await remove.mutateAsync({ graphId: graph.graphId });
-        deleted.push(graph.graphId);
-      } catch (error) {
-        failed.push({ graphName: graph.graphName, message: error instanceof Error ? error.message : String(error) });
+    // A few at a time rather than one after another; the count moves as each settles.
+    let done = 0;
+    const queue = [...graphs];
+    const worker = async () => {
+      for (let graph = queue.shift(); graph; graph = queue.shift()) {
+        try {
+          await remove.mutateAsync({ graphId: graph.graphId });
+          deleted.push(graph.graphId);
+        } catch (error) {
+          failed.push({ graphName: graph.graphName, message: error instanceof Error ? error.message : String(error) });
+        }
+        done += 1;
+        setProgress({ done, total: graphs.length });
       }
-      setProgress({ done: index + 1, total: graphs.length });
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(DELETE_CONCURRENCY, graphs.length) }, worker));
     setProgress(null);
-    await utils.runs.list.invalidate();
     if (deleted.length > 0) {
       toast.success(
         deleted.length === 1
@@ -78,7 +93,15 @@ export function DeleteGraphDialog({
           : `Deleted ${deleted.length} graphs`,
         { description: "Every run, its stored data and the uploads only it used are gone." },
       );
+      // Leave the deleted graph's page first, then tidy the caches behind it.
       await onDeleted?.(deleted);
+      void listCache.updateCache((list) => dropGraphs(list, deleted), revision);
+      const gone = new Set(deleted);
+      queryClient.removeQueries({
+        queryKey: queryKeys.runs(),
+        type: "inactive",
+        predicate: (query) => gone.has((query.state.data as RunSnapshot | undefined)?.graphId ?? ""),
+      });
     }
     if (failed.length > 0) {
       setFailures(failed);

@@ -4,7 +4,8 @@ import { Suspense, useCallback, useEffect, useState } from "react";
 import dynamic from "next/dynamic";
 import { Menu } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
-import { AppProviders, trpc } from "@/components/providers";
+import { AppProviders, trpc, useSession } from "@/components/providers";
+import { RUN_LIST_INPUT } from "@/deltas/runs";
 import { Sidebar } from "@/components/console/sidebar";
 import { IngestionForm } from "@/components/console/ingestion-form";
 import { RunWorkspace } from "@/components/console/run-workspace";
@@ -64,8 +65,10 @@ function ConsoleInner() {
   const [navOpen, setNavOpen] = useState(false);
   const [jumpSearch, setJumpSearch] = useState("");
   const utils = trpc.useUtils();
-  const session = trpc.auth.session.useQuery();
-  const runs = trpc.runs.list.useQuery({ limit: 100 });
+  const session = useSession();
+  // Read with the session, in its batch, so the compose form has them when it opens.
+  trpc.auth.samplePacks.useQuery();
+  const runs = trpc.runs.list.useQuery(RUN_LIST_INPUT);
   const role = session.data?.role ?? "operator";
   const analyst = role === "analyst";
   const canCluster = Boolean(session.data?.capabilities?.includes("cluster"));
@@ -260,8 +263,8 @@ function ConsoleInner() {
             capabilities={capabilities}
             lastSuccessRuntime={session.data?.lastSuccessRuntime ?? null}
             suggestionMode={session.data?.suggestionMode ?? "on-request"}
+            // The form has already put the new run in the caches.
             onSubmitted={async (id) => {
-              await utils.runs.list.invalidate();
               await navigateTo("run", id);
             }}
           />
@@ -288,13 +291,12 @@ function ConsoleInner() {
               setJumpSearch("");
               await navigateTo("new", null);
             }}
+            // A delete, or leaving a shared graph, has already taken it out of the catalog.
             onDeleted={async () => {
-              await utils.runs.list.invalidate();
               await navigateTo("new", null);
             }}
             onOpenRun={async (id) => {
               setJumpSearch("");
-              await utils.runs.list.invalidate();
               await navigateTo("run", id);
             }}
           />

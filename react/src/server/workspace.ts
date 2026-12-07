@@ -163,6 +163,13 @@ export async function saveWorkspace(state: WorkspaceState, stateRoot = appEnv().
 
 const workspaceWrites = new Map<string, Promise<unknown>>();
 
+/**
+ * A condition a write holds to, checked on the state it is about to change
+ * and inside its transaction, so nothing changes between the check and the
+ * write. A refusal throws and nothing is written.
+ */
+export type WorkspaceCheck = (current: WorkspaceState) => void | Promise<void>;
+
 /** Serialize each complete read-modify-write transaction, including async patches. */
 export async function patchWorkspace(
   patch: (current: WorkspaceState) => WorkspaceState | Promise<WorkspaceState>,
@@ -264,8 +271,12 @@ export async function recordEstimate(runId: string, estimate: ConsumptionEstimat
   }));
 }
 
-export async function upsertPerspective(perspective: Omit<Perspective, "id"> & { id?: string }): Promise<WorkspaceState> {
-  return patchWorkspace((current) => {
+export async function upsertPerspective(
+  perspective: Omit<Perspective, "id"> & { id?: string },
+  check?: WorkspaceCheck,
+): Promise<WorkspaceState> {
+  return patchWorkspace(async (current) => {
+    await check?.(current);
     const id = perspective.id ?? `perspective_${randomId()}`;
     const next: Perspective = { ...perspective, id };
     const others = current.perspectives.filter((item) => item.id !== id);
@@ -273,11 +284,14 @@ export async function upsertPerspective(perspective: Omit<Perspective, "id"> & {
   });
 }
 
-export async function promotePerspective(id: string, lifecycle: PerspectiveLifecycle): Promise<WorkspaceState> {
-  return patchWorkspace((current) => ({
-    ...current,
-    perspectives: current.perspectives.map((item) => (item.id === id ? { ...item, lifecycle } : item)),
-  }));
+export async function promotePerspective(id: string, lifecycle: PerspectiveLifecycle, check?: WorkspaceCheck): Promise<WorkspaceState> {
+  return patchWorkspace(async (current) => {
+    await check?.(current);
+    return {
+      ...current,
+      perspectives: current.perspectives.map((item) => (item.id === id ? { ...item, lifecycle } : item)),
+    };
+  });
 }
 
 export async function createWatch(input: { graphId: string; prefix: string }): Promise<WorkspaceState> {
@@ -378,11 +392,14 @@ export async function pinTarget(pin: Omit<Pin, "id" | "createdAt">): Promise<Wor
   }));
 }
 
-export async function decideReview(id: string, decision: ReviewDecision): Promise<WorkspaceState> {
-  return patchWorkspace((current) => ({
-    ...current,
-    reviews: current.reviews.map((item) => (item.id === id ? { ...item, decision } : item)),
-  }));
+export async function decideReview(id: string, decision: ReviewDecision, check?: WorkspaceCheck): Promise<WorkspaceState> {
+  return patchWorkspace(async (current) => {
+    await check?.(current);
+    return {
+      ...current,
+      reviews: current.reviews.map((item) => (item.id === id ? { ...item, decision } : item)),
+    };
+  });
 }
 
 export async function publishVersion(graphId: string, note: string): Promise<WorkspaceState> {
@@ -404,15 +421,19 @@ export async function publishVersion(graphId: string, note: string): Promise<Wor
   });
 }
 
-export async function toggleWatch(id: string): Promise<WorkspaceState> {
-  return patchWorkspace((current) => ({
-    ...current,
-    watches: current.watches.map((item) => (item.id === id ? { ...item, paused: !item.paused } : item)),
-  }));
+export async function toggleWatch(id: string, check?: WorkspaceCheck): Promise<WorkspaceState> {
+  return patchWorkspace(async (current) => {
+    await check?.(current);
+    return {
+      ...current,
+      watches: current.watches.map((item) => (item.id === id ? { ...item, paused: !item.paused } : item)),
+    };
+  });
 }
 
-export async function applyIncremental(id: string): Promise<WorkspaceState> {
-  return patchWorkspace((current) => {
+export async function applyIncremental(id: string, check?: WorkspaceCheck): Promise<WorkspaceState> {
+  return patchWorkspace(async (current) => {
+    await check?.(current);
     const watch = current.watches.find((item) => item.id === id);
     if (!watch || watch.paused) {
       return current;

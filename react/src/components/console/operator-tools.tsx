@@ -2,17 +2,20 @@
 
 import { useState } from "react";
 import { toast } from "sonner";
-import { trpc } from "@/components/providers";
+import { useQueryClient } from "@tanstack/react-query";
+import { queryKeys, trpc, useSession, useWorkspaceCache } from "@/components/providers";
+import { upsertRun } from "@/deltas/runs";
+import { prepareQueryUpdate, updateQueryCache } from "@/lib/query-cache";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import type { PreflightResult } from "@/server/protocol/schema";
+import type { PreflightResult, RunSnapshot } from "@/server/protocol/schema";
 import { PageHeader } from "@/components/console/page-header";
 
 export function StaffIncidentPage() {
-  const session = trpc.auth.session.useQuery();
+  const session = useSession();
   const operator = Boolean(session.data?.operator);
   const incident = trpc.workspace.incident.useQuery();
   const workspace = trpc.workspace.get.useQuery();
@@ -21,10 +24,13 @@ export function StaffIncidentPage() {
   const [owner, setOwner] = useState("BOB");
   const [grants, setGrants] = useState("ROLE ANALYST");
   const [bulkIntent, setBulkIntent] = useState<"recover" | "cancel" | null>(null);
+  const queryClient = useQueryClient();
+  const workspaceCache = useWorkspaceCache();
   const save = trpc.workspace.identityIncident.useMutation({
-    onSuccess: async () => {
+    onMutate: workspaceCache.prepareUpdate,
+    onSuccess: (changes, _input, revision) => {
       toast.success("Incident note built");
-      await workspace.refetch();
+      workspaceCache.apply(changes, revision);
     },
     onError: (error) => toast.error(error.message),
   });
@@ -37,10 +43,23 @@ export function StaffIncidentPage() {
     const ids = incident.data?.activeRunIds ?? [];
     setBulkIntent(null);
     setBulkRunning(intent);
+    const revision = prepareQueryUpdate(queryClient, queryKeys.runList());
     const results = await Promise.allSettled(
       ids.map((runId) => (intent === "recover" ? recover.mutateAsync({ runId }) : cancel.mutateAsync({ runId }))),
     );
     setBulkRunning(null);
+    // A cancellation answers with each run as it now stands, for the catalog.
+    const cancelled = results.flatMap((result) =>
+      result.status === "fulfilled" && typeof result.value === "object" ? [result.value] : [],
+    );
+    if (cancelled.length > 0) {
+      void updateQueryCache<RunSnapshot[]>(
+        queryClient,
+        queryKeys.runList(),
+        (list) => cancelled.reduce<RunSnapshot[]>((rows, snapshot) => upsertRun(rows, snapshot), list),
+        { revision },
+      );
+    }
     const failed = results.filter((result) => result.status === "rejected").length;
     const verb = intent === "recover" ? "Recovered" : "Requested cancellation of";
     if (failed === 0) {
@@ -48,7 +67,7 @@ export function StaffIncidentPage() {
     } else {
       toast.error(`${verb} ${ids.length - failed} of ${ids.length} runs; ${failed} failed`);
     }
-    await incident.refetch();
+    void incident.refetch();
   }
   return (
     <div className="space-y-4">

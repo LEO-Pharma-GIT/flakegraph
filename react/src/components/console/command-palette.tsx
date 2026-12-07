@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { trpc } from "@/components/providers";
+import { newestRuns, RUN_LIST_INPUT } from "@/deltas/runs";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
@@ -35,7 +36,7 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
-  const runs = trpc.runs.list.useQuery({ limit: 100 }, { enabled: open });
+  const runs = trpc.runs.list.useQuery(RUN_LIST_INPUT, { enabled: open, select: newestRuns(100) });
   const workspace = trpc.workspace.get.useQuery(undefined, { enabled: open });
   const graph = trpc.graphs.loadRun.useQuery(
     { runId: runId ?? "" },

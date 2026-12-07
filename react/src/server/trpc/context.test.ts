@@ -39,16 +39,28 @@ describe("request context", () => {
     });
     await recordRuntimeSuccess("kubernetes", "local_path:/synthetic/alice/documents");
     const caller = appRouter.createCaller(ctx);
-    const response = await caller.auth.setSuggestions({ mode: "off" });
-    expect(response.reviews).toEqual([]);
-    expect(response.apiKeys).toEqual([]);
-    expect(response).not.toHaveProperty("lastConfigDigest");
+    // A mutation answers with its own change only, never the workspace.
+    expect(await caller.auth.setSuggestions({ mode: "off" })).toEqual({ workspacePatch: { suggestionMode: "off" } });
+    const workspace = await caller.workspace.get();
+    expect(workspace.reviews).toEqual([]);
+    expect(workspace.apiKeys).toEqual([]);
+    expect(workspace).not.toHaveProperty("lastConfigDigest");
     expect(await caller.auth.session()).not.toHaveProperty("lastConfigDigest");
     const key = await caller.workspace.createKey({ name: "bob" });
     expect(key.secret).toMatch(/^fg_/);
-    expect(key.state.apiKeys).toHaveLength(1);
-    expect(key.state.apiKeys[0]).not.toHaveProperty("secretHash");
-    expect(key.state.reviews).toEqual([]);
+    expect(Object.keys(key)).toEqual(["secret", "workspaceDelta"]);
+    expect(key.workspaceDelta.apiKeys.add).toHaveLength(1);
+    expect(key.workspaceDelta.apiKeys.add[0]).not.toHaveProperty("secretHash");
+    expect(JSON.stringify(key.workspaceDelta)).not.toContain(key.secret);
+    expect((await caller.workspace.get()).apiKeys).toHaveLength(1);
+  });
+
+  it("leaves the sample packs out of a session that reads them separately", async () => {
+    const caller = appRouter.createCaller(await context({}, { FLAKEGRAPH_DEMO_IDENTITIES: "1" }));
+    expect(await caller.auth.session()).toHaveProperty("samplePacks");
+    expect(await caller.auth.session(null as never)).toHaveProperty("samplePacks");
+    expect(await caller.auth.session({ samplePacks: false })).not.toHaveProperty("samplePacks");
+    expect(await caller.auth.samplePacks()).toEqual((await caller.auth.session()).samplePacks);
   });
 
   it("keeps revocations committed during overlapping preference writes", async () => {
