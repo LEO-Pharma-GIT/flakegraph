@@ -15,21 +15,31 @@ FROM registry.k8s.io/kubectl:${KG_KUBECTL_VERSION} AS kubectl
 # runtime copied below. Building it in its own stage keeps its toolchain out of
 # the image everything else runs; the standalone output it produces carries the
 # server and the exact node_modules it traced, nothing more.
-FROM oven/bun:1.3-slim@sha256:d56a2534ffd262e92c12fd3249d3924d296d97086da773f821d7d0477435ea04 AS console-build
+#
+# The Bun here is the one react/package.json names (packageManager) and CI
+# runs; keep the three in step.
+FROM oven/bun:1.4.3-slim@sha256:14a223fa35747ec728bce300ef85888bc5f7958164d15bbba6a54b22b52a3288 AS console-build
 WORKDIR /console
 COPY react/package.json react/bun.lock ./
 # A build host whose egress is TLS-intercepted hands its trust bundle in as a
 # build secret (--secret id=ca-bundle,src=...); it is read for this one
 # install and never lands in a layer. Without one, the registry is trusted as
-# shipped.
+# shipped. Bun's download cache persists on the builder between builds, so a
+# lockfile change fetches only what changed.
 RUN --mount=type=secret,id=ca-bundle \
+    --mount=type=cache,target=/root/.bun/install/cache,sharing=locked \
     if [ -f /run/secrets/ca-bundle ]; then \
         bun install --frozen-lockfile --cafile /run/secrets/ca-bundle; \
     else \
         bun install --frozen-lockfile; \
     fi
 COPY react/ ./
-RUN bun run build
+# The build cache persists likewise. The read bits are normalised here, where
+# the files are made, for the reason given at the final chmod below: the
+# console's layers then need no chmod of their own after they are copied.
+RUN --mount=type=cache,target=/console/.next/cache,sharing=locked \
+    bun run build \
+    && chmod -R a+rX .next/standalone .next/static public
 
 FROM node:22-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS node
 
@@ -170,6 +180,17 @@ RUN if [ "$KG_INSTALL_MINERU" = "true" ]; then \
 # asking which architecture is being built - about 50 MB.
 COPY --from=kubectl /bin/kubectl /usr/local/bin/kubectl
 
+# The console: the Node runtime and the standalone server the build stage
+# produced. Node is one binary; the copies are multi-arch, so they are right on
+# arm64 without asking. The control plane is a component of the deployment, not
+# a script an operator runs on a node by hand, so the image serves it like
+# anything else - about 280 MB, half of it Node. These layers sit above the Python source so
+# that a change to it rebuilds and re-pushes neither.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=console-build --chown=kgprocessor:kgprocessor /console/.next/standalone /app/react
+COPY --from=console-build --chown=kgprocessor:kgprocessor /console/.next/static /app/react/.next/static
+COPY --from=console-build --chown=kgprocessor:kgprocessor /console/public /app/react/public
+
 # --chown, and the chmod below, because COPY preserves the *build host's* file
 # modes. A source tree synced onto a build machine under a restrictive umask
 # produced a 0640 root-owned application file, which the container - running as
@@ -205,19 +226,10 @@ COPY --chown=kgprocessor:kgprocessor data/martial_arts/gold.json data/martial_ar
 COPY --chown=kgprocessor:kgprocessor data/martial_arts/results /app/data/martial_arts/results
 COPY --chown=kgprocessor:kgprocessor data/atopic_dermatitis /app/data/atopic_dermatitis
 
-# The console: the Node runtime and the standalone server the build stage
-# produced. Node is one binary; the copies are multi-arch, so they are right on
-# arm64 without asking. The control plane is a component of the deployment, not
-# a script an operator runs on a node by hand, so the image serves it like
-# anything else - about 200 MB.
-COPY --from=node /usr/local/bin/node /usr/local/bin/node
-COPY --from=console-build --chown=kgprocessor:kgprocessor /console/.next/standalone /app/react
-COPY --from=console-build --chown=kgprocessor:kgprocessor /console/.next/static /app/react/.next/static
-COPY --from=console-build --chown=kgprocessor:kgprocessor /console/public /app/react/public
-
 # Normalise read bits for the same reason: ownership alone still leaves a 0600
 # file unreadable to anything but its owner, and these are read-only inputs.
-RUN chmod -R a+rX /app/README.md /app/LICENSE /app/NOTICE /app/THIRD_PARTY_NOTICES.md /app/src /app/configs /app/react
+# The console's files were normalised in its build stage.
+RUN chmod -R a+rX /app/README.md /app/LICENSE /app/NOTICE /app/THIRD_PARTY_NOTICES.md /app/src /app/configs
 
 USER kgprocessor
 
