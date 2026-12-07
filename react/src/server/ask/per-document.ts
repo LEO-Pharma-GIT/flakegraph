@@ -457,11 +457,12 @@ function shownInContext(source: PerDocumentSource, limit: number): { text: strin
 /**
  * Read every source for the question, in parallel, and return their findings
  * in the order given. A document whose call fails is reported as unread
- * rather than left out, so the answer can say it could not check it.
+ * rather than left out, so the answer can say it could not check it. A source
+ * still being gathered is read as soon as it is ready, not when every one is.
  */
 export async function readEachDocument(
   question: string,
-  sources: PerDocumentSource[],
+  pending: ReadonlyArray<PerDocumentSource | Promise<PerDocumentSource>>,
   options: {
     concurrency?: number;
     signal?: AbortSignal;
@@ -472,22 +473,24 @@ export async function readEachDocument(
     aspects?: readonly string[];
   } = {},
 ): Promise<DocumentFinding[]> {
+  // Each is awaited in turn below; one failing first must not leave the others' failures unhandled.
+  for (const source of pending) if (source instanceof Promise) source.catch(() => undefined);
   const model = resolveReaderModel();
   if (!model) {
     throw new Error("Reading documents one by one needs the console's model.");
   }
-  const results: DocumentFinding[] = new Array(sources.length);
+  const sources: PerDocumentSource[] = new Array(pending.length);
+  const results: DocumentFinding[] = new Array(pending.length);
   const gate = sharedGate();
   const tenant = Symbol(question);
-  const each = async (task: (source: PerDocumentSource, index: number) => Promise<void>): Promise<void> => {
+  const each = async (task: (index: number) => Promise<void>): Promise<void> => {
     let next = 0;
     const worker = async () => {
-      while (next < sources.length) {
-        const index = next++;
-        await task(sources[index]!, index);
+      while (next < pending.length) {
+        await task(next++);
       }
     };
-    const width = Math.max(1, Math.min(options.concurrency ?? PER_DOCUMENT_CONCURRENCY, sources.length));
+    const width = Math.max(1, Math.min(options.concurrency ?? PER_DOCUMENT_CONCURRENCY, pending.length));
     await Promise.all(Array.from({ length: width }, worker));
   };
   const read = async (part: PerDocumentSource): Promise<DocumentFinding> => {
@@ -510,14 +513,16 @@ export async function readEachDocument(
     return finding;
   };
   let done = 0;
-  await each(async (source, index) => {
+  await each(async (index) => {
+    const source = (sources[index] = await pending[index]!);
     // A document's sections are read side by side, each through the shared slots.
     results[index] = mergeFindings(await Promise.all(sectionSources(source).map(read)));
     done += 1;
-    options.onProgress?.(done, sources.length);
+    options.onProgress?.(done, pending.length);
   });
   const main = await mainDocuments(question, results, options.signal, options.aspects ?? []);
-  await each(async (source, index) => {
+  await each(async (index) => {
+    const source = sources[index]!;
     const finding = results[index]!;
     let found: DocumentFinding = main && finding.relevant && !main.has(index) ? { ...finding, side: true } : finding;
     // What the answer rests on is read further.

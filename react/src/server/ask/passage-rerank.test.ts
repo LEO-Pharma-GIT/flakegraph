@@ -73,4 +73,75 @@ describe("passage reranker", () => {
     expect(await reranker.rerank("q2", ["c", "d"])).toBeNull();
     expect(down).toHaveBeenCalledTimes(1);
   });
+
+  it("scores one query's passages from searches made together in one request, each search getting its own order", async () => {
+    configure({ FLAKEGRAPH_ASK_RERANK_MODEL: "ranker", FLAKEGRAPH_ASK_BASE_URL: "http://gateway/v1" });
+    const calls = stubRerank((text) => text.length);
+    const reranker = resolvePassageReranker()!;
+    const [first, second, other] = await Promise.all([
+      reranker.rerank("q", ["a", "ccc", "shared"]),
+      reranker.rerank("q", ["bb", "shared"]),
+      reranker.rerank("other", ["dddd"]),
+    ]);
+    expect(first?.map((item) => item.position)).toEqual([2, 1, 0]);
+    expect(second?.map((item) => [item.position, item.score])).toEqual([[1, 6], [0, 2]]);
+    expect(other?.[0]?.score).toBe(4);
+    expect(calls.map((call) => [call.body.query, call.body.documents])).toEqual([
+      ["q", ["a", "ccc", "shared", "bb"]],
+      ["other", ["dddd"]],
+    ]);
+  });
+
+  it("splits a query's passages into requests of at most 500, a few at a time", async () => {
+    configure({ FLAKEGRAPH_ASK_RERANK_MODEL: "ranker", FLAKEGRAPH_ASK_BASE_URL: "http://gateway/v1" });
+    let inFlight = 0;
+    let most = 0;
+    const sizes: number[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body)) as { documents: string[] };
+        sizes.push(body.documents.length);
+        most = Math.max(most, (inFlight += 1));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+        return new Response(JSON.stringify({ results: body.documents.map((_, index) => ({ index, relevance_score: 0.5 })) }));
+      }),
+    );
+    const reranker = resolvePassageReranker()!;
+    const searches = Array.from({ length: 60 }, (_, search) =>
+      reranker.rerank("q", Array.from({ length: 40 }, (_, at) => `passage ${search}-${at}`)),
+    );
+    const orders = await Promise.all(searches);
+    expect(orders.every((order) => order?.length === 40)).toBe(true);
+    expect(sizes).toEqual([500, 500, 500, 500, 400]);
+    expect(most).toBeLessThanOrEqual(4);
+  });
+
+  it("stops waiting when its question is stopped, and abandons a request no question waits for", async () => {
+    configure({ FLAKEGRAPH_ASK_RERANK_MODEL: "ranker", FLAKEGRAPH_ASK_BASE_URL: "http://gateway/v1" });
+    let aborted = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        (_url: string, init: RequestInit) =>
+          new Promise((_, reject) =>
+            init.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(new DOMException("aborted", "AbortError"));
+            }),
+          ),
+      ),
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stop = new AbortController();
+    const waiting = resolvePassageReranker()!.rerank("q", ["a"], stop.signal);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    stop.abort(new DOMException("stopped", "AbortError"));
+    await expect(waiting).rejects.toThrow("stopped");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(aborted).toBe(true);
+    // Abandoned, the request is no failure of the service's.
+    expect(warn).not.toHaveBeenCalled();
+  });
 });

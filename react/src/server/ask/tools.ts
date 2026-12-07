@@ -410,7 +410,9 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
               .map(toPassage),
           );
         };
-        const sources: PerDocumentSource[] = await Promise.all(chosen.map((card) => sourceFor(card, false)));
+        // Each document is read as soon as its own passages are found; its
+        // searches are reranked together with the other documents' (passage-rerank.ts).
+        const sources = chosen.map((card) => sourceFor(card, false));
         const readOptions = {
           signal: options?.abortSignal,
           assumptions: session.question?.scope?.assumptions ?? [],
@@ -427,8 +429,7 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
         );
         let reread = 0;
         if (silentExact.length) {
-          const deeper = await Promise.all(silentExact.map((index) => sourceFor(chosen[index]!, true)));
-          const second = await readEachDocument(question, deeper, readOptions);
+          const second = await readEachDocument(question, silentExact.map((index) => sourceFor(chosen[index]!, true)), readOptions);
           second.forEach((finding, position) => {
             if (finding.relevant) {
               findings[silentExact[position]!] = finding;
