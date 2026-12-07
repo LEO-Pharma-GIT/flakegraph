@@ -46,6 +46,13 @@ export function AskPanel({
   const production = perspectives.filter((item) => item.lifecycle === "production");
   const starters = uniqueQuestions([...(production[0]?.suggestedQuestions ?? []), ...graphQuestions]).slice(0, STARTER_LIMIT);
   const [question, setQuestion] = useState(starters[0] ?? "");
+  // The tab can open before the graph's questions arrive: the first one fills
+  // the box when it does, unless something was typed meanwhile.
+  const [seeded, setSeeded] = useState(Boolean(starters[0]));
+  if (!seeded && starters[0]) {
+    setSeeded(true);
+    setQuestion((current) => current || starters[0]!);
+  }
   // The planner picks local, global or drift per question; a person should
   // only have to choose when they know better.
   const [mode, setMode] = useState<QueryMode | "auto">("auto");
