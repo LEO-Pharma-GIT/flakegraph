@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
 import { Button } from "@/components/ui/button";
@@ -13,10 +14,47 @@ import { PageHeader } from "@/components/console/page-header";
 import { ShowMore } from "@/components/console/show-more";
 import { useStorageItem, writeStorage } from "@/lib/browser-storage";
 import { orderVersions } from "@/lib/paging";
-import { AskPanel } from "@/components/console/ask-panel";
+import { Skeleton } from "@/components/ui/skeleton";
 import type { HitlItem } from "@/server/workspace";
 
-export { AskPanel };
+// Ask brings the AI SDK, zod and the markdown renderer - over a third of the
+// console's script - so it loads apart from the first page: fetched once the
+// browser is idle, or when a pointer or focus reaches the Ask tab, whichever
+// comes first. Until it arrives the panel's own header stands in for it.
+const loadAskPanel = () => import("@/components/console/ask-panel");
+export function preloadAskPanel() {
+  void loadAskPanel();
+}
+/** Fetch the Ask panel once the browser is idle, while `enabled` (the graph offers Ask). */
+export function useAskPanelPreload(enabled: boolean) {
+  useEffect(() => {
+    if (!enabled) return;
+    if (typeof window.requestIdleCallback !== "function") {
+      const timer = setTimeout(preloadAskPanel, 1500);
+      return () => clearTimeout(timer);
+    }
+    const handle = window.requestIdleCallback(preloadAskPanel, { timeout: 5000 });
+    return () => window.cancelIdleCallback(handle);
+  }, [enabled]);
+}
+export const AskPanel = dynamic(() => loadAskPanel().then((m) => m.AskPanel), {
+  ssr: false,
+  loading: () => (
+    <Card aria-busy="true">
+      <CardHeader>
+        <CardTitle>Ask the graph</CardTitle>
+        <CardDescription>
+          The model queries entities, communities, relations, documents, and neighborhoods, then streams the answer.
+          Other programs can call the same endpoint at <span className="font-mono text-xs">POST /api/ask</span>.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <Skeleton className="h-8 w-72 max-w-full" />
+        <Skeleton className="h-9 w-full" />
+      </CardContent>
+    </Card>
+  ),
+});
 
 /** Workspace versions on screen before "Show more"; each publish and each watch ingest adds one. */
 const VERSION_PAGE_SIZE = 10;

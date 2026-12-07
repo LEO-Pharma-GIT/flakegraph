@@ -48,17 +48,26 @@ import { DocumentTable, PhaseSummary, documentsNeedingAttention } from "@/compon
 import { GraphEditor, GraphVersionsCard } from "@/components/console/graph-editor";
 import { PageHeader } from "@/components/console/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
-import { AskPanel, ReviewPanel, VersionsPanel, WatchPanel } from "@/components/console/workspace-panels";
+import {
+  AskPanel,
+  preloadAskPanel,
+  ReviewPanel,
+  useAskPanelPreload,
+  VersionsPanel,
+  WatchPanel,
+} from "@/components/console/workspace-panels";
 import { ShowMore } from "@/components/console/show-more";
 import {
   ARTIFACTS_UNAVAILABLE_STATUS,
   graphCounts,
   isActiveStatus,
   isSuccessStatus,
-  type Capability,
-  type GraphDataset,
-  type RunSnapshot,
-  type StageProgress,
+} from "@/server/protocol/constants";
+import type {
+  Capability,
+  GraphDataset,
+  RunSnapshot,
+  StageProgress,
 } from "@/server/protocol/schema";
 import { readLastIngestion, writeLastIngestion } from "@/lib/last-ingestion";
 import { tailLabel } from "@/lib/paging";
@@ -174,6 +183,7 @@ export function RunWorkspace({
   const [jump, setJump] = useState<{ id: string; nonce: number } | null>(null);
   const [neighborhoodJump, setNeighborhoodJump] = useState<{ communityId: string; nonce: number } | null>(null);
   const [clearFiltersNonce, setClearFiltersNonce] = useState(0);
+  useAskPanelPreload(capabilities.has("ask"));
 
   // A jump lands in the explorer with its search; the shell is told once the
   // jump has been taken so it does not fire again on the next graph.
@@ -413,7 +423,11 @@ export function RunWorkspace({
         <Tabs value={workspaceTab ?? (zeroEntities ? "quality" : "explore")} onValueChange={setWorkspaceTab}>
           <TabsList className="h-auto min-h-9 w-auto max-w-full flex-wrap justify-start">
             <TabsTrigger value="explore">Explore</TabsTrigger>
-            {capabilities.has("ask") ? <TabsTrigger value="ask">Ask</TabsTrigger> : null}
+            {capabilities.has("ask") ? (
+              <TabsTrigger value="ask" onPointerEnter={preloadAskPanel} onFocus={preloadAskPanel}>
+                Ask
+              </TabsTrigger>
+            ) : null}
             <TabsTrigger value="quality">Quality</TabsTrigger>
             <TabsTrigger value="review">Review</TabsTrigger>
             <TabsTrigger value="versions">Versions</TabsTrigger>
