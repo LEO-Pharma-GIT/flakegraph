@@ -12,7 +12,8 @@ vi.mock("./model", () => ({
 }));
 
 vi.mock("./load", () => ({
-  loadAskRunGraph: async () => ({ dataset: mixedCorpus, snapshot: { graphId: "mixed-corpus" } }),
+  resolveAskRun: async () => ({ ctx: {}, snapshot: { graphId: "mixed-corpus" } }),
+  loadAskDataset: async () => mixedCorpus,
   perspectiveScope: async () => undefined,
 }));
 vi.mock("../auth", () => ({

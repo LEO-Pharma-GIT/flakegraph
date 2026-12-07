@@ -6,7 +6,7 @@ import { dataTableOverview, dataTableReminder, dataTablesNamed, graphDataTables 
 import { AskModelMissingError } from "./errors";
 import { budgetedTools, EvidenceBudget } from "./evidence-budget";
 import { answerModel, refusesForcedTool, resolveAskModel } from "./model";
-import { classifyQuestion, scopeNote, spansDocuments } from "./question-scope";
+import { classifyQuestion, scopeNote, spansDocuments, type QuestionScope } from "./question-scope";
 import { repairToolInput } from "./repair-tool-input";
 import { scopedDocumentIds } from "./scope";
 import { createAskTools, type AskQuestionContext, type AskToolSession } from "./tools";
@@ -26,7 +26,13 @@ const DATA_TOOL_NAMES = ["findDataColumns", "queryDataTable"] as const;
 const READ_THE_DOCUMENT =
   "Read the document this question is about with readEachDocument: pass its documentId from the passages found, and the question as asked.";
 
-export function createAskAgent(session: AskToolSession) {
+/** A question already being classified, started as the request arrived. */
+export interface ClassifiedQuestion {
+  question: string;
+  scope: Promise<QuestionScope>;
+}
+
+export function createAskAgent(session: AskToolSession & { classified?: ClassifiedQuestion }) {
   const model = resolveAskModel();
   if (!model) {
     throw new AskModelMissingError();
@@ -100,7 +106,9 @@ Rules:
         // for document after document, and what the question takes for
         // granted. Such a question starts by reading the documents one by one.
         question.asked = lastUserText(messages);
-        question.scope = await classifyQuestion(question.asked);
+        question.scope = await (session.classified?.question === question.asked.trim()
+          ? session.classified.scope
+          : classifyQuestion(question.asked, session.signal));
         const note = scopeNote(question.scope);
         // One about a single document starts from its text: a catalogue card
         // summarises a document, and an answer written from it alone denies
