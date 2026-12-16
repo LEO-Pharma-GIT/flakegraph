@@ -479,7 +479,14 @@ def test_snowflake_cortex_sends_a_claude_request_to_the_messages_api() -> None:
     )
     body = server.bodies[0]
     assert body["model"] == "claude-sonnet-5-5"
-    assert body["system"] == "Extract grounded entities."
+    # Marked for caching: every window of a stage sends the same system prompt.
+    assert body["system"] == [
+        {
+            "type": "text",
+            "text": "Extract grounded entities.",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
     assert body["messages"] == [
         {
             "role": "user",
@@ -506,6 +513,50 @@ def test_snowflake_cortex_sends_a_claude_request_to_the_messages_api() -> None:
     assert result.usage.completion_tokens == 7
     assert result.provider_metadata["model"] == "claude-sonnet-5-5"
     assert provider.capabilities().supports_images
+
+
+def test_snowflake_cortex_caches_the_opening_every_window_shares() -> None:
+    """The ontology that opens each window's message is cached with the system prompt."""
+
+    server = FakeCortexServer(_message_reply('{"records": []}'))
+    provider = SnowflakeCortexLlmProvider(CONFIG, "claude-haiku-5-5", client=server.client())
+    shared = 'INPUT_JSON:\n{"entity_types": ["PERSON"]'
+
+    provider.complete_structured(
+        _extraction_request(
+            model="claude-haiku-5-5",
+            user=f'{shared}, "chunks": ["Alice"]}}',
+            shared_prefix_chars=len(shared),
+        )
+    )
+
+    assert server.bodies[0]["messages"][0]["content"] == [
+        {"type": "text", "text": shared, "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": ', "chunks": ["Alice"]}'},
+    ]
+
+
+def test_snowflake_cortex_counts_cached_prompt_tokens_as_prompt() -> None:
+    """Cortex leaves cache reads and writes out of input_tokens; they are still prompt."""
+
+    completion, metadata = _completion_from_message_events(
+        [
+            {
+                "type": "message",
+                "content": [{"type": "text", "text": "{}"}],
+                "usage": {
+                    "input_tokens": 50,
+                    "cache_creation_input_tokens": 1000,
+                    "cache_read_input_tokens": 9000,
+                    "output_tokens": 20,
+                },
+            }
+        ]
+    )
+
+    assert completion.usage.prompt_tokens == 10_050
+    assert completion.usage.total_tokens == 10_070
+    assert metadata["usage"]["cache_read_input_tokens"] == 9000
 
 
 def test_snowflake_cortex_refuses_pictures_for_a_model_outside_claude() -> None:

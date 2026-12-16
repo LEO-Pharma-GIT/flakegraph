@@ -71,6 +71,10 @@ _MESSAGES_MAX_OUTPUT_TOKENS = 64000
 # Anthropic's name for a declined reply, and the shared loop's.
 _STOP_REASONS = {"refusal": "content_filter"}
 _DATA_URI = re.compile(r"^data:(?P<media_type>[^;,]+);base64,(?P<data>.+)$", re.S)
+# A Messages API cache breakpoint. Cortex caches the prompt up to each marked
+# block and bills a later call that repeats it at the cache-read rate: the
+# system prompt and the ontology repeat in every window of a run.
+_CACHE_BREAKPOINT = {"type": "ephemeral"}
 
 
 def _uses_messages(model: str) -> bool:
@@ -173,6 +177,7 @@ class SnowflakeCortexLlmProvider:
                 max_tokens=max_tokens,
                 schema=_snowflake_json_schema(request.json_schema),
                 timeout_seconds=request.timeout_seconds,
+                shared_prefix=request.user[: request.shared_prefix_chars],
             )
             successful_metadata.clear()
             successful_metadata.update(metadata)
@@ -284,6 +289,7 @@ class SnowflakeCortexLlmProvider:
         max_tokens: int,
         schema: dict[str, object],
         timeout_seconds: int,
+        shared_prefix: str = "",
     ) -> tuple[ChatCompletion, dict[str, Any]]:
         """Send one completion and separate the reply from Cortex usage metadata.
 
@@ -291,7 +297,8 @@ class SnowflakeCortexLlmProvider:
         is what ``AI_COMPLETE`` makes of a string prompt, so the model reads the
         same thing over REST as over SQL. Metadata stays apart from the reply so
         traces can show usage and model details without leaking provider
-        response shapes.
+        response shapes. On the Messages API the system prompt, and the opening
+        of the user message every window shares, are marked for caching.
         """
 
         if _uses_messages(model):
@@ -300,12 +307,14 @@ class SnowflakeCortexLlmProvider:
             body: dict[str, object] = {
                 "model": model,
                 "max_tokens": max_tokens,
-                "messages": [{"role": "user", "content": _messages_content(user)}],
+                "messages": [{"role": "user", "content": _messages_content(user, shared_prefix)}],
                 "output_config": {"format": {"type": "json_schema", "schema": schema}},
                 "stream": True,
             }
             if system:
-                body["system"] = system
+                body["system"] = [
+                    {"type": "text", "text": system, "cache_control": _CACHE_BREAKPOINT}
+                ]
             events = self._client.post(
                 MESSAGES_PATH,
                 body,
@@ -332,14 +341,24 @@ class SnowflakeCortexLlmProvider:
         return _completion_from_events(events)
 
 
-def _messages_content(user: str | list[dict[str, Any]]) -> str | list[dict[str, Any]]:
+def _messages_content(
+    user: str | list[dict[str, Any]],
+    shared_prefix: str = "",
+) -> str | list[dict[str, Any]]:
     """A user message as Messages API content: its pictures first, then its text.
 
     The shared loop writes pictures as OpenAI ``image_url`` data URIs. Anthropic
     takes base64 image blocks and reads best with pictures ahead of the question.
+    A text message that opens with ``shared_prefix`` is sent as two blocks, the
+    first marked for caching, so the next window reads it from the cache.
     """
 
     if isinstance(user, str):
+        if shared_prefix and user.startswith(shared_prefix) and len(user) > len(shared_prefix):
+            return [
+                {"type": "text", "text": shared_prefix, "cache_control": _CACHE_BREAKPOINT},
+                {"type": "text", "text": user[len(shared_prefix) :]},
+            ]
         return user
     images: list[dict[str, Any]] = []
     texts: list[dict[str, Any]] = []
@@ -415,7 +434,7 @@ def _completion_from_message_events(
             )
     finish_reason = _STOP_REASONS.get(stop_reason, stop_reason)
     usage_payload = dict(usage) or None
-    token_usage = TokenUsage.from_provider_payload(usage_payload)
+    token_usage = TokenUsage.from_provider_payload(_prompt_with_cache(usage_payload))
     content = "".join(parts)
     if not content.strip():
         raise ChatResponseError(
@@ -431,6 +450,27 @@ def _completion_from_message_events(
         ChatCompletion(content=content, usage=token_usage, finish_reason=finish_reason),
         metadata,
     )
+
+
+def _prompt_with_cache(usage: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """Count tokens written to or read from the cache as prompt tokens.
+
+    Anthropic's ``input_tokens`` leaves them out. They are still prompt the
+    model read and Cortex billed, so a run's consumption keeps counting them;
+    the raw usage, with the split, stays in the call's metadata.
+    """
+
+    if not usage:
+        return usage
+    cached = sum(
+        value
+        for key in ("cache_creation_input_tokens", "cache_read_input_tokens")
+        if isinstance(value := usage.get(key), int) and not isinstance(value, bool)
+    )
+    if not cached:
+        return usage
+    prompt = usage.get("input_tokens")
+    return {**usage, "input_tokens": (prompt if isinstance(prompt, int) else 0) + cached}
 
 
 def _completion_from_events(

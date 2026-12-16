@@ -82,6 +82,10 @@ class StructuredCompletionRequest(BaseModel):
     prompt_metadata: dict[str, str] = Field(default_factory=dict)
     # Pictures the model reads alongside the user message, in order.
     images: list[ImageInput] = Field(default_factory=list)
+    # How many leading characters of `user` are the same in every window of a
+    # run (the ontology). A provider that caches prompts by explicit breakpoint
+    # marks the end of them. Left out of dumps, so it never changes a cache key.
+    shared_prefix_chars: int = Field(default=0, exclude=True)
 
 
 class StructuredCompletionResult(BaseModel):
