@@ -35,6 +35,17 @@ EXTRACTION_SYSTEM_PROMPTS = (
 # a data table's model is cached per call, so its prompt is no part of the
 # extraction cache's fingerprint and editing it re-extracts nothing.
 STRUCTURED_SYSTEM_PROMPTS = ("data_table_model",)
+# The payload keys that are the same in every window of a run: the ontology.
+# Builders write them first, so the user message opens with a run of them.
+SHARED_PAYLOAD_KEYS = frozenset(
+    {
+        "entity_type_definitions",
+        "entity_types",
+        "identifier_patterns",
+        "relation_type_definitions",
+        "relation_types",
+    }
+)
 
 PROMPT_REVISIONS = {
     "document_context_extraction": TWO_PASS_PROMPT_REVISION,
@@ -77,6 +88,8 @@ class GraphPrompt:
     system: str
     user: str
     template: PromptTemplate
+    # How many leading characters of `user` repeat in every window of a run.
+    shared_user_chars: int = 0
 
 
 @cache
@@ -134,7 +147,34 @@ def extraction_prompt(name: str, payload: dict[str, Any]) -> GraphPrompt:
         "extraction_input",
         input_json=json.dumps(payload, ensure_ascii=False, sort_keys=False),
     )
-    return GraphPrompt(system=system.text, user=user.text, template=system)
+    return GraphPrompt(
+        system=system.text,
+        user=user.text,
+        template=system,
+        shared_user_chars=_shared_prefix_chars(payload, user.text),
+    )
+
+
+def _shared_prefix_chars(payload: dict[str, Any], user: str) -> int:
+    """Count the characters of ``user`` that only the payload's leading shared keys wrote.
+
+    The prefix ends where the first window-specific key begins, so a provider
+    that caches by explicit breakpoint can cache the ontology with the system
+    prompt. Zero when the payload does not open with a shared key.
+    """
+
+    leading: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key not in SHARED_PAYLOAD_KEYS:
+            break
+        leading[key] = value
+    if not leading or len(leading) == len(payload):
+        return 0
+    opening = render_prompt_template(
+        "extraction_input",
+        input_json=json.dumps(leading, ensure_ascii=False, sort_keys=False),
+    ).text.removesuffix("}")
+    return len(opening) if user.startswith(opening) else 0
 
 
 def structured_output_repair_system(system: str) -> str:

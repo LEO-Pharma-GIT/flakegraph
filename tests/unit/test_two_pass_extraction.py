@@ -1516,6 +1516,11 @@ def test_extraction_prompts_put_the_unchanging_parts_first() -> None:
     )
     assert head(a) == head(b)
     assert len(head(a)) > 200
+    # The request marks where that head ends, for a provider that caches by
+    # breakpoint, without the mark joining the request's cache key.
+    assert a.shared_prefix_chars == b.shared_prefix_chars > 0
+    assert a.user[: a.shared_prefix_chars] == head(a).removesuffix(", ")
+    assert "shared_prefix_chars" not in a.model_dump(mode="json")
 
 
 class _ScriptedRelationExtractor:

@@ -1126,6 +1126,7 @@ def _request(
             **metadata,
             "prompt_sha256": request_checksum,
         },
+        shared_prefix_chars=prompt.shared_user_chars,
     )
 
 

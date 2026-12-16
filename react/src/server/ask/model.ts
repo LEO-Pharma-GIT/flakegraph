@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createAzure } from "@ai-sdk/azure";
 import { createOpenAI } from "@ai-sdk/openai";
-import type { SharedV4ProviderOptions as ProviderOptions } from "@ai-sdk/provider";
+import type { LanguageModelV4, SharedV4ProviderOptions as ProviderOptions } from "@ai-sdk/provider";
 import { wrapLanguageModel, type LanguageModel } from "ai";
 import {
   DEFAULT_AZURE_API_VERSION,
@@ -278,7 +278,7 @@ export function snowflakeCortexModel(
   };
   if (model.startsWith("claude-")) {
     return {
-      languageModel: createAnthropic(settings)(model),
+      languageModel: cachingPrompts(createAnthropic(settings)(model)),
       provider: "snowflake",
       api: "anthropic",
       modelId: model,
@@ -294,6 +294,27 @@ export function snowflakeCortexModel(
     billed: true,
     structuredOptions: structured,
   };
+}
+
+/**
+ * Claude on Cortex with every request marked for caching. Cortex then caches
+ * each prompt up to its last block, and the next step of the same question,
+ * which resends the tools, the instructions and every step so far, reads all
+ * of that at the cache-read rate instead of paying for it again.
+ */
+function cachingPrompts(model: LanguageModelV4): LanguageModelV4 {
+  return wrapLanguageModel({
+    model,
+    middleware: {
+      transformParams: async ({ params }) => ({
+        ...params,
+        providerOptions: {
+          ...params.providerOptions,
+          anthropic: { ...params.providerOptions?.anthropic, cacheControl: { type: "ephemeral" } },
+        },
+      }),
+    },
+  });
 }
 
 /**

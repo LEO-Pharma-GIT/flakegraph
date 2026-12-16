@@ -90,7 +90,7 @@ export const LLM_PROVIDERS: ProviderOption[] = [
     needsEndpoint: true,
     needsApiKey: true,
   },
-  { name: "snowflake_cortex", label: "Snowflake Cortex", needsModel: true, defaultModel: "claude-sonnet-5-5" },
+  { name: "snowflake_cortex", label: "Snowflake Cortex", needsModel: true, defaultModel: "claude-haiku-5-5" },
 ];
 
 export const EMBEDDING_PROVIDERS: ProviderOption[] = [

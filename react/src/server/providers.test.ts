@@ -4,7 +4,7 @@ import { defaultProvider, embeddingDimension, providerOptions, providerSelection
 describe("provider defaults by runtime", () => {
   it("starts a Snowflake run on Cortex throughout, as the Snowflake profile does", () => {
     expect(defaultProvider("ocr", "snowflake").provider).toBe("fallback");
-    expect(defaultProvider("llm", "snowflake")).toMatchObject({ provider: "snowflake_cortex", model: "claude-sonnet-5-5" });
+    expect(defaultProvider("llm", "snowflake")).toMatchObject({ provider: "snowflake_cortex", model: "claude-haiku-5-5" });
     // Without an answer from the account, the width this deployment's tables use.
     expect(defaultProvider("embedding", "snowflake")).toMatchObject({
       provider: "snowflake_cortex",
