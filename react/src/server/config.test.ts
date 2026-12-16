@@ -314,7 +314,7 @@ describe("reading documents inside Snowflake", () => {
   const snowflakeRequest = (overrides: Partial<IngestionRequest> = {}) =>
     request({
       runtime: "snowflake",
-      llm: cortex("claude-sonnet-5-5"),
+      llm: cortex("claude-haiku-5-5"),
       embedding: { ...cortex("snowflake-arctic-embed-l-v2.0"), dimension: 1024 },
       ...overrides,
     });
