@@ -12,6 +12,14 @@ to an external provider, and the workers only ever address the gateway.
 Speculation needs a method to speculate with; the engine's error for a missing
 one names an internal config class rather than the values key.
 */}}
+{{- if eq .Values.modelServing.runtime "infernix" }}
+{{- if .Values.modelServing.kvEvents.enabled }}
+{{- fail "modelServing.kvEvents.enabled needs vLLM's ZMQ cache events, which Infernix does not publish: the picker would wait for events that never come. Set kvEvents.enabled=false; the picker then estimates prefixes instead." }}
+{{- end }}
+{{- if gt (int $spec.speculativeTokens) 0 }}
+{{- fail "modelServing.server.speculativeTokens configures vLLM's drafter. Infernix takes its drafter as --spec/--draft-model in modelServing.infernix.extraArgs; set speculativeTokens to 0." }}
+{{- end }}
+{{- end }}
 {{- if and (gt (int $spec.speculativeTokens) 0) (not $spec.speculativeMethod) }}
 {{- fail "modelServing.server.speculativeTokens is set but speculativeMethod is empty. Name the drafter (mtp, dflash, eagle, ...), or set speculativeTokens to 0." }}
 {{- end }}
@@ -186,12 +194,21 @@ spec:
               value: {{ printf "/etc/flakegraph/serving/%s" .Values.modelServing.sidecar.keySecret.key | quote }}
             - name: FLAKEGRAPH_SIDECAR_BANDS
               value: {{ .Values.modelServing.sidecar.bands | toJson | quote }}
+            {{- /*
+            The startup check models vLLM's own allocator: the KV cache is
+            whatever a utilization fraction leaves after weights. Infernix is
+            handed its KV capacity as a number instead, so the check has
+            nothing to predict there and the sidecar skips it when both inputs
+            are absent.
+            */}}
+            {{- if eq .Values.modelServing.runtime "vllm" }}
             - name: FLAKEGRAPH_SIDECAR_GEOMETRY
               value: {{ include "flakegraph.modelServingGeometry" . | quote }}
             - name: FLAKEGRAPH_SIDECAR_DEVICE_BUDGET
               value: {{ include "flakegraph.modelServingDeviceBudget" . | quote }}
             - name: FLAKEGRAPH_SIDECAR_EXPECTED_CONTEXT_TOKENS
               value: {{ .Values.modelServing.sizing.expectedContextTokens | quote }}
+            {{- end }}
             - name: FLAKEGRAPH_SIDECAR_MAX_NUM_SEQS
               value: {{ .Values.modelServing.server.maxNumSeqs | quote }}
             {{- with .Values.modelServing.sidecar.interactiveFirst }}
@@ -237,6 +254,7 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+        {{- if eq .Values.modelServing.runtime "vllm" }}
         - name: vllm
           image: {{ include "flakegraph.componentImage" .Values.modelServing.image }}
           imagePullPolicy: {{ .Values.modelServing.image.pullPolicy }}
@@ -445,6 +463,55 @@ spec:
             {{- with .Values.modelServing.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+        {{- else }}
+        # Infernix (github.com/eugene-kamenev/Infernix-dgx-spark-gb10): a
+        # native GB10 engine that reads converted .infernix artifacts from a
+        # mounted path rather than downloading from the Hub, so the weights
+        # arrive through extraVolumes. It has no priority queue: the sidecar's
+        # interactive-first hold is what keeps a person ahead of batch work.
+        - name: infernix
+          image: {{ include "flakegraph.componentImage" .Values.modelServing.image }}
+          imagePullPolicy: {{ .Values.modelServing.image.pullPolicy }}
+          command: [infernix-serve]
+          args:
+            - {{ required "modelServing.infernix.artifact is required when modelServing.runtime is infernix" .Values.modelServing.infernix.artifact | quote }}
+            - --model-id
+            - {{ .Values.modelServing.model.name | quote }}
+            # Bound to loopback so the sidecar is the only route in.
+            - --host
+            - 127.0.0.1
+            - --port
+            - {{ .Values.modelServing.server.enginePort | quote }}
+            - --max-context
+            - {{ .Values.modelServing.server.maxModelLen | quote }}
+            - --max-concurrency
+            - {{ .Values.modelServing.server.maxNumSeqs | quote }}
+            {{- with .Values.modelServing.infernix.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            - name: HOME
+              value: /tmp/infernix-home
+            - name: HF_HUB_DISABLE_TELEMETRY
+              value: "1"
+            {{- with .Values.modelServing.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- include "flakegraph.modelServingResources" . | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.modelServing.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - name: models
+              mountPath: /models
+            - name: tmp
+              mountPath: /tmp
+            - name: dshm
+              mountPath: /dev/shm
+            {{- with .Values.modelServing.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- end }}
       volumes:
         - name: serving-keys
           secret:
