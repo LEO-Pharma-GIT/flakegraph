@@ -29,12 +29,15 @@ spec:
     - name: flakegraph.serving
       rules:
         {{- if .Values.modelServing.enabled }}
+        # Engine series: vLLM's names, or Infernix's where it publishes the same
+        # quantity under its own (it already uses vLLM's for some).
+        #
         # The core invariant. An engine that runs out of KV blocks preempts a
         # *running* request and evicts the lowest-priority one, which is batch
         # work, mid-flight. The sizing block and the sidecar's startup check
         # exist so that this never happens; if it does, one of them is wrong.
         - alert: FlakeGraphEnginePreempted
-          expr: increase(vllm:num_preemptions_total{ {{- $ns -}} }[10m]) > 0
+          expr: increase({__name__=~"vllm:num_preemptions_total|infernix_preemptions_total", {{ $ns }}}[10m]) > 0
           labels:
             severity: critical
           annotations:
@@ -60,7 +63,13 @@ spec:
               traffic on it; capacity is down by one replica.
             runbook: {{ $runbook }}
         - alert: FlakeGraphKvCacheSaturated
-          expr: vllm:kv_cache_usage_perc{ {{- $ns -}} } > {{ $t.kvCacheUsage }}
+          # Infernix's used pages include prefix-cache blocks no request holds,
+          # which vLLM counts as free; they are taken off before dividing.
+          expr: >-
+            (vllm:kv_cache_usage_perc{ {{- $ns -}} }
+              or ((infernix_device_kv_used_pages{ {{- $ns -}} } - infernix_prefix_cache_evictable_blocks{ {{- $ns -}} })
+                / infernix_device_kv_capacity_pages{ {{- $ns -}} }))
+            > {{ $t.kvCacheUsage }}
           for: {{ $t.kvCacheUsageFor }}
           labels:
             severity: warning
@@ -75,7 +84,7 @@ spec:
         - alert: FlakeGraphTimeToFirstTokenSlow
           expr: >-
             histogram_quantile(0.95,
-              sum by (engine, le) (rate(vllm:time_to_first_token_seconds_bucket{ {{- $ns -}} }[5m]))
+              sum by (engine, le) (rate({__name__=~"vllm:time_to_first_token_seconds_bucket|infernix_time_to_first_token_seconds_bucket", {{ $ns }}}[5m]))
             ) > {{ $t.ttftP95Seconds }}
           for: {{ $t.ttftFor }}
           labels:
