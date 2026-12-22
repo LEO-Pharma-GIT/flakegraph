@@ -2888,6 +2888,10 @@ def test_an_infernix_engine_keeps_the_floor_and_takes_its_limits_from_values() -
     assert flags["--max-context"] == str(values["server"]["maxModelLen"])
     assert flags["--max-concurrency"] == str(values["server"]["maxNumSeqs"])
     assert flags["--kv-dtype"] == "fp8"
+    # Requests beyond maxNumSeqs wait as they do in vLLM, rather than failing
+    # after Infernix's default 30 s queue limit.
+    assert flags["--pending-timeout-ms"] == "3600000"
+    assert int(flags["--max-pending-requests"]) >= 1024
     # vLLM's allocator model does not describe a fixed KV capacity, so the
     # sidecar is given no sizing inputs and skips that check.
     sidecar_env = _env(_container(pod, "sidecar"))
