@@ -170,3 +170,33 @@ def test_no_panel_legend_exposes_a_hashed_api_key() -> None:
                 raw_sql = target.get("rawSql", "")
                 for exposed in ("api_key AS", "api_key,", "token AS", "t.token,", "user_api_key'"):
                     assert exposed not in raw_sql, f"{panel['title']} selects a key column"
+
+
+def test_engine_panels_read_either_runtime_as_the_same_engine() -> None:
+    """A GPU node's engine is one series whether vLLM or Infernix serves it.
+
+    Where Infernix publishes a quantity under its own name, a query matches
+    both names in one selector, so a fleet mid-roll adds up in the same sums.
+    Its KV use counts only pages a request holds: the rest of its pool is
+    reusable prefix cache, which vLLM counts as free.
+    """
+
+    neutral = _generator().engine_neutral
+    sel = 'namespace="$namespace", engine=~"$engine"'
+    assert neutral(f"sum(rate(vllm:generation_tokens_total{{{sel}}}[5m]))") == (
+        'sum(rate({__name__=~"vllm:generation_tokens_total|infernix_generation_tokens_total", '
+        f"{sel}}}[5m]))"
+    )
+    assert "infernix_request_duration_seconds_bucket" in neutral(
+        f"rate(vllm:e2e_request_latency_seconds_bucket{{{sel}}}[5m])"
+    )
+    kv = neutral(f"vllm:kv_cache_usage_perc{{{sel}}}")
+    assert kv.startswith(f"(vllm:kv_cache_usage_perc{{{sel}}} or ")
+    assert f"- infernix_prefix_cache_evictable_blocks{{{sel}}}" in kv
+    # Series Infernix already publishes under vLLM's name are left alone.
+    running = f"sum(vllm:num_requests_running{{{sel}}})"
+    assert neutral(running) == running
+
+    queries = json.dumps(_generated())
+    for name in ("infernix_generation_tokens_total", "infernix_time_to_first_token_seconds_bucket"):
+        assert name in queries

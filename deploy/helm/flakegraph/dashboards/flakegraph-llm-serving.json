@@ -257,7 +257,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "vllm:kv_cache_usage_perc{namespace=\"$namespace\", engine=~\"$engine\"}",
+          "expr": "(vllm:kv_cache_usage_perc{namespace=\"$namespace\", engine=~\"$engine\"} or ((infernix_device_kv_used_pages{namespace=\"$namespace\", engine=~\"$engine\"} - infernix_prefix_cache_evictable_blocks{namespace=\"$namespace\", engine=~\"$engine\"}) / infernix_device_kv_capacity_pages{namespace=\"$namespace\", engine=~\"$engine\"}))",
           "instant": false,
           "legendFormat": "{{engine}}",
           "range": true,
@@ -492,7 +492,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate({__name__=~\"vllm:time_to_first_token_seconds_bucket|infernix_time_to_first_token_seconds_bucket\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
           "instant": false,
           "legendFormat": "p50",
           "range": true,
@@ -504,7 +504,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate({__name__=~\"vllm:time_to_first_token_seconds_bucket|infernix_time_to_first_token_seconds_bucket\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
           "instant": false,
           "legendFormat": "p95",
           "range": true,
@@ -516,7 +516,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate({__name__=~\"vllm:time_to_first_token_seconds_bucket|infernix_time_to_first_token_seconds_bucket\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
           "instant": false,
           "legendFormat": "p99",
           "range": true,
@@ -676,7 +676,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate({__name__=~\"vllm:e2e_request_latency_seconds_bucket|infernix_request_duration_seconds_bucket\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
           "instant": false,
           "legendFormat": "p50",
           "range": true,
@@ -688,7 +688,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate({__name__=~\"vllm:e2e_request_latency_seconds_bucket|infernix_request_duration_seconds_bucket\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
           "instant": false,
           "legendFormat": "p95",
           "range": true,
@@ -700,7 +700,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate({__name__=~\"vllm:e2e_request_latency_seconds_bucket|infernix_request_duration_seconds_bucket\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
           "instant": false,
           "legendFormat": "p99",
           "range": true,
@@ -774,7 +774,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "histogram_quantile(0.95, sum by (le, engine) (rate(vllm:request_queue_time_seconds_bucket{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, engine) (rate({__name__=~\"vllm:request_queue_time_seconds_bucket|infernix_request_queue_seconds_bucket\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])))",
           "instant": false,
           "legendFormat": "{{engine}}",
           "range": true,
@@ -1083,7 +1083,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum by (engine) (rate(vllm:prompt_tokens_total{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval]))",
+          "expr": "sum by (engine) (rate({__name__=~\"vllm:prompt_tokens_total|infernix_prompt_tokens_total\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval]))",
           "instant": false,
           "legendFormat": "{{engine}}",
           "range": true,
@@ -1157,7 +1157,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum by (engine) (rate(vllm:generation_tokens_total{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval]))",
+          "expr": "sum by (engine) (rate({__name__=~\"vllm:generation_tokens_total|infernix_generation_tokens_total\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval]))",
           "instant": false,
           "legendFormat": "{{engine}}",
           "range": true,
@@ -1231,7 +1231,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum(rate(vllm:generation_tokens_total{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])) / (sum(vllm:num_requests_running{namespace=\"$namespace\", engine=~\"$engine\"}) > 0)",
+          "expr": "sum(rate({__name__=~\"vllm:generation_tokens_total|infernix_generation_tokens_total\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval])) / (sum(vllm:num_requests_running{namespace=\"$namespace\", engine=~\"$engine\"}) > 0)",
           "instant": false,
           "legendFormat": "per request",
           "range": true,
@@ -2104,7 +2104,7 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "sum by (engine) (rate(vllm:num_preemptions_total{namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval]))",
+          "expr": "sum by (engine) (rate({__name__=~\"vllm:num_preemptions_total|infernix_preemptions_total\", namespace=\"$namespace\", engine=~\"$engine\"}[$__rate_interval]))",
           "instant": false,
           "legendFormat": "{{engine}}",
           "range": true,

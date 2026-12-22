@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -61,6 +62,59 @@ GREEN, YELLOW, ORANGE, RED, BLUE = "green", "yellow", "orange", "red", "blue"
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Engine runtimes
+# ---------------------------------------------------------------------------
+
+# An engine is one GPU node's model server, vLLM or Infernix, and every panel
+# shows it as the same series whichever runtime serves it. Infernix already
+# publishes some series under vLLM's names (requests running and waiting,
+# finished requests, prefix-cache and speculative-decoding counters, equal to
+# its own), so those queries need nothing. For the rest a query matches either
+# runtime's name in one selector, so both add up in the same sums and rates
+# while a fleet rolls from one to the other. Series only vLLM has read
+# "No data" on an Infernix engine.
+INFERNIX_COUNTERPART = {
+    "vllm:generation_tokens_total": "infernix_generation_tokens_total",
+    "vllm:prompt_tokens_total": "infernix_prompt_tokens_total",
+    "vllm:num_preemptions_total": "infernix_preemptions_total",
+    "vllm:time_to_first_token_seconds_bucket": "infernix_time_to_first_token_seconds_bucket",
+    "vllm:request_queue_time_seconds_bucket": "infernix_request_queue_seconds_bucket",
+    "vllm:e2e_request_latency_seconds_bucket": "infernix_request_duration_seconds_bucket",
+}
+_SELECTED = re.compile(r"(vllm:[a-z0-9_]+)\{([^{}]*)\}")
+_KV_USAGE = re.compile(r"vllm:kv_cache_usage_perc\{([^{}]*)\}")
+
+
+def engine_neutral(expr: str) -> str:
+    """Rewrite vLLM series selectors to match the Infernix counterpart too.
+
+    ``vllm:x{sel}`` becomes ``{__name__=~"vllm:x|infernix_x", sel}``. KV-cache
+    use has no single Infernix series. Its used pages include prefix-cache
+    blocks no request holds, which keep the pool full at all times; vLLM counts
+    those as free, so they are taken off before dividing by capacity.
+    """
+
+    def either(match: re.Match[str]) -> str:
+        name, selector = match.group(1), match.group(2)
+        other = INFERNIX_COUNTERPART.get(name)
+        if other is None:
+            return match.group(0)
+        names = f'__name__=~"{name}|{other}"'
+        return "{" + (f"{names}, {selector}" if selector.strip() else names) + "}"
+
+    def kv_usage(match: re.Match[str]) -> str:
+        selector = match.group(1)
+        return (
+            f"(vllm:kv_cache_usage_perc{{{selector}}} or "
+            f"((infernix_device_kv_used_pages{{{selector}}} "
+            f"- infernix_prefix_cache_evictable_blocks{{{selector}}}) "
+            f"/ infernix_device_kv_capacity_pages{{{selector}}}))"
+        )
+
+    return _KV_USAGE.sub(kv_usage, _SELECTED.sub(either, expr))
+
+
 def prom(expr: str, legend: str = "__auto", *, instant: bool = False) -> Target:
     """Return a Prometheus query target.
 
@@ -71,7 +125,7 @@ def prom(expr: str, legend: str = "__auto", *, instant: bool = False) -> Target:
     return {
         "datasource": PROMETHEUS,
         "editorMode": "code",
-        "expr": expr,
+        "expr": engine_neutral(expr),
         "instant": instant,
         "range": not instant,
         "legendFormat": legend,
@@ -532,7 +586,10 @@ def dcgm_namespace_variable() -> dict[str, Any]:
 
 
 def engine_variable() -> dict[str, Any]:
-    """Engine pods, from the pod-name label the ServiceMonitor stamps on vLLM."""
+    """Engine pods, from the pod-name label the ServiceMonitor stamps on them.
+
+    Infernix publishes this series under vLLM's name, so it lists either runtime.
+    """
 
     return variable(
         "engine",
@@ -793,7 +850,15 @@ def fleet_overview() -> dict[str, Any]:
                 [
                     bargauge(
                         "KV-cache usage",
-                        [prom(f"vllm:kv_cache_usage_perc{{{ENGINE}}}", "{{engine}}")],
+                        # Latest value only: over the window an engine that changed
+                        # runtime would list once per runtime.
+                        [
+                            prom(
+                                f"vllm:kv_cache_usage_perc{{{ENGINE}}}",
+                                "{{engine}}",
+                                instant=True,
+                            )
+                        ],
                         description="Share of each engine's KV cache in use. Above 0.9 the next "
                         "burst preempts a running request.",
                         w=6,

@@ -385,8 +385,20 @@ def test_alerts_cover_each_plane_and_take_every_threshold_from_values(tmp_path: 
         assert "`" not in json.dumps(rule)
 
     assert alerts["FlakeGraphEnginePreempted"]["labels"]["severity"] == "critical"
+    # Engine alerts hold for either runtime: vLLM's series name, or Infernix's
+    # where it publishes the same quantity under its own.
     assert alerts["FlakeGraphEnginePreempted"]["expr"].startswith(
-        "increase(vllm:num_preemptions_total"
+        'increase({__name__=~"vllm:num_preemptions_total|infernix_preemptions_total"'
+    )
+    kv = alerts["FlakeGraphKvCacheSaturated"]["expr"]
+    assert "vllm:kv_cache_usage_perc" in kv
+    # Infernix keeps its page pool full of reusable prefix cache, which vLLM
+    # counts as free: only pages a request holds may count as used.
+    assert "infernix_device_kv_used_pages" in kv
+    assert "- infernix_prefix_cache_evictable_blocks" in kv
+    assert (
+        "infernix_time_to_first_token_seconds_bucket"
+        in (alerts["FlakeGraphTimeToFirstTokenSlow"]["expr"])
     )
     assert alerts["FlakeGraphEngineDown"]["expr"] == (
         f'up{{job="{_FULLNAME}-vllm-headless", namespace="{_NAMESPACE}"}} == 0'
