@@ -87,11 +87,11 @@ dev = [
 local-embeddings = [
   "sentence-transformers>=3.3",
   "torch>=2.6,<3",
-  "transformers>=5.10,<5.11",
+  "transformers>=5.25,<5.26",
 ]
 extract-gliner = [
   "gliner>=0.2",
-  "transformers>=5.10,<5.11",
+  "transformers>=5.25,<5.26",
 ]
 distributed-spark = [
   "graphframes-py==0.12.1",
