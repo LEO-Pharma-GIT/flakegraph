@@ -1072,6 +1072,10 @@
                     "prefixCache": {
                       "type": "integer",
                       "minimum": 0
+                    },
+                    "inFlight": {
+                      "type": "integer",
+                      "minimum": 0
                     }
                   }
                 },
