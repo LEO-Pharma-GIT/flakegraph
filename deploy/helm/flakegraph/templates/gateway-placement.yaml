@@ -12,7 +12,7 @@ is ever refused for want of a label. Derived rather than configured, so
 re-tuning the other weights cannot quietly demote it.
 */}}
 {{- $lanes := include "flakegraph.lanesEnabled" . }}
-{{- $laneWeight := add1 (add $epp.scorerWeights.queue $epp.scorerWeights.kvCacheUtilization $epp.scorerWeights.prefixCache) }}
+{{- $laneWeight := add1 (add $epp.scorerWeights.queue $epp.scorerWeights.kvCacheUtilization $epp.scorerWeights.prefixCache $epp.scorerWeights.inFlight) }}
 {{- $envoy := $placement.envoy }}
 ---
 apiVersion: v1
@@ -204,15 +204,22 @@ data:
                         socket_address:
                           address: 127.0.0.1
                           port_value: {{ $epp.extProcPort }}
-  # Prefix affinity carries the most weight: a replica already holding the
-  # prefix skips recomputing it. Queue depth and KV utilisation keep that from
-  # piling every shared-prefix request onto one saturated replica.
+  # Prefix affinity pulls a request to the replica already holding its prefix,
+  # which skips recomputing it. The in-flight count pushes back: queue depth
+  # only moves once a replica's slots are all taken, so without it a shared
+  # prefix keeps landing on one busy replica while the rest idle. The count is
+  # the picker's own, so it holds for any engine, including one that publishes
+  # no vLLM metrics for the queue and KV scorers to read.
   default-plugins.yaml: |
     apiVersion: llm-d.ai/v1alpha1
     kind: EndpointPickerConfig
     plugins:
       - type: queue-scorer
       - type: kv-cache-utilization-scorer
+      - type: inflight-load-producer
+      - type: active-request-scorer
+        parameters:
+          inFlightLoadProducerName: inflight-load-producer
       {{- if .Values.modelServing.kvEvents.enabled }}
       # Turning a prompt into the engine's own token ids. The byte-packing
       # fallback the picker would otherwise invent cannot match, because what it
@@ -283,6 +290,8 @@ data:
             weight: {{ $epp.scorerWeights.kvCacheUtilization }}
           - pluginRef: prefix-cache-scorer
             weight: {{ $epp.scorerWeights.prefixCache }}
+          - pluginRef: active-request-scorer
+            weight: {{ $epp.scorerWeights.inFlight }}
           {{- if $lanes }}
           - pluginRef: lane-affinity
             weight: {{ $laneWeight }}

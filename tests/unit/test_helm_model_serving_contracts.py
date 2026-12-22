@@ -2600,8 +2600,8 @@ def test_the_lane_outweighs_every_other_scorer_together_whatever_they_are_set_to
     re-tuning the others cannot quietly demote it.
     """
 
-    for weights in ((2, 2, 3), (2, 2, 5), (7, 1, 9)):
-        queue, kv, prefix = weights
+    for weights in ((2, 2, 3, 3), (2, 2, 5, 0), (7, 1, 9, 6)):
+        queue, kv, prefix, in_flight = weights
         profile = _picker_config(
             _render(
                 (
@@ -2609,12 +2609,37 @@ def test_the_lane_outweighs_every_other_scorer_together_whatever_they_are_set_to
                     f"gateway.placement.endpointPicker.scorerWeights.queue={queue}",
                     f"gateway.placement.endpointPicker.scorerWeights.kvCacheUtilization={kv}",
                     f"gateway.placement.endpointPicker.scorerWeights.prefixCache={prefix}",
+                    f"gateway.placement.endpointPicker.scorerWeights.inFlight={in_flight}",
                 )
             )
         )["schedulingProfiles"][0]["plugins"]
         weight = {entry["pluginRef"]: entry["weight"] for entry in profile}
         others = sum(value for name, value in weight.items() if name != "lane-affinity")
         assert weight["lane-affinity"] > others, weights
+
+
+def test_the_picker_weighs_what_each_replica_is_already_serving() -> None:
+    """Queue depth only moves once every slot on a replica is taken.
+
+    Before that, a shared prefix kept landing on the replica that held it: on
+    the fleet one engine ran 8 requests with 3 queued while four others ran 1
+    or 2. The picker's own in-flight count weighs against that, and because it
+    is counted by the picker rather than read from vLLM metrics it also holds
+    for an engine that publishes none. Exact upstream plugin and parameter
+    names, so a rename fails here rather than as a picker that will not start.
+    """
+
+    for extra in ((), ("modelServing.kvEvents.enabled=false",)):
+        config = _picker_config(_render((*_SERVING, *extra)))
+        types = {plugin.get("name") or plugin["type"]: plugin for plugin in config["plugins"]}
+        assert "inflight-load-producer" in types
+        scorer = types["active-request-scorer"]
+        assert scorer["parameters"]["inFlightLoadProducerName"] == "inflight-load-producer"
+        weight = {
+            entry["pluginRef"]: entry["weight"]
+            for entry in config["schedulingProfiles"][0]["plugins"]
+        }
+        assert weight["active-request-scorer"] == weight["prefix-cache-scorer"]
 
 
 def test_without_the_balancer_routing_is_unchanged_and_nothing_experimental_loads() -> None:
