@@ -813,12 +813,15 @@ gateway:
       # An unreachable picker means no destination header, so passing traffic
       # through would fail anyway. Refusing loudly beats routing blindly.
       failOpen: false
-      # Relative weights over the picker's default scorers. Prefix affinity leads
-      # because a replica that already holds the prefix skips recomputing it.
+      # Relative weights over the picker's scorers. Prefix affinity saves
+      # recomputing a shared prefix; inFlight (requests the picker has sent a
+      # replica and not seen finish) matches it, so a large imbalance outweighs
+      # a prefix hit and the prefix decides between replicas loaded alike.
       scorerWeights:
         queue: 2
         kvCacheUtilization: 2
         prefixCache: 3
+        inFlight: 3
       resources:
         requests:
           cpu: "1"
