@@ -332,7 +332,8 @@
         },
         "runtime": {
           "enum": [
-            "vllm"
+            "vllm",
+            "infernix"
           ]
         },
         "replicas": {
@@ -659,6 +660,21 @@
           "type": "array",
           "items": {
             "type": "object"
+          }
+        },
+        "infernix": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "artifact": {
+              "type": "string"
+            },
+            "extraArgs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
           }
         },
         "networkPolicy": {

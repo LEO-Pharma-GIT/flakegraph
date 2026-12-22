@@ -243,6 +243,7 @@ spark:
 # complete worked profile for a unified-memory DGX Spark fleet.
 modelServing:
   enabled: false
+  # vllm, or infernix: a native GB10 engine (see modelServing.infernix).
   runtime: vllm
   replicas: 1
   # vLLM mainline. The tag is a multi-architecture index, so the same values
@@ -548,6 +549,14 @@ modelServing:
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []
+  # Only read when runtime is infernix. The engine loads a converted .infernix
+  # artifact from a path, so mount it through extraVolumes and name it here;
+  # model.name becomes the served model id. maxModelLen and maxNumSeqs become
+  # --max-context and --max-concurrency; every other flag (KV capacity and
+  # dtype, n-gram volume, drafter, sampling defaults) goes in extraArgs.
+  infernix:
+    artifact: ""
+    extraArgs: []
   # Defence in depth behind the loopback bind. Only the router may reach the
   # sidecar, so nothing in the cluster can route around the gateway's metering.
   # Some CNIs enforce this against kubelet probe traffic as well; where they do,

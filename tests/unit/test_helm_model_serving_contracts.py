@@ -2858,3 +2858,58 @@ def test_console_admission_requires_gate_or_explicit_isolated_operator() -> None
             for doc in _render(values=(profile,))
             if doc["kind"] == "Deployment" and doc["metadata"]["name"] == f"{_FULLNAME}-app"
         ]
+
+
+_INFERNIX = (
+    *_SERVING,
+    "modelServing.runtime=infernix",
+    "modelServing.kvEvents.enabled=false",
+    "modelServing.server.speculativeTokens=0",
+    "modelServing.infernix.artifact=/weights/model.infernix",
+    "modelServing.infernix.extraArgs[0]=--kv-dtype",
+    "modelServing.infernix.extraArgs[1]=fp8",
+)
+
+
+def test_an_infernix_engine_keeps_the_floor_and_takes_its_limits_from_values() -> None:
+    """Serve Infernix behind the same sidecar, with context and concurrency from values."""
+
+    values = _values()["modelServing"]
+    pod = _pod(_one(_render(_INFERNIX), "StatefulSet", _VLLM))
+    names = [container["name"] for container in pod["containers"]]
+    assert names == ["sidecar", "infernix"]
+    engine = _container(pod, "infernix")
+    assert engine["command"] == ["infernix-serve"]
+    assert engine["args"][0] == "/weights/model.infernix"
+    flags = _args(engine)
+    assert flags["--host"] == "127.0.0.1"
+    assert flags["--port"] == str(values["server"]["enginePort"])
+    assert flags["--model-id"] == values["model"]["name"]
+    assert flags["--max-context"] == str(values["server"]["maxModelLen"])
+    assert flags["--max-concurrency"] == str(values["server"]["maxNumSeqs"])
+    assert flags["--kv-dtype"] == "fp8"
+    # vLLM's allocator model does not describe a fixed KV capacity, so the
+    # sidecar is given no sizing inputs and skips that check.
+    sidecar_env = _env(_container(pod, "sidecar"))
+    assert "FLAKEGRAPH_SIDECAR_GEOMETRY" not in sidecar_env
+    assert "FLAKEGRAPH_SIDECAR_DEVICE_BUDGET" not in sidecar_env
+    assert sidecar_env["FLAKEGRAPH_SIDECAR_MAX_NUM_SEQS"]["value"] == str(
+        values["server"]["maxNumSeqs"]
+    )
+
+
+def test_infernix_refuses_vllm_only_settings() -> None:
+    """Refuse cache events and a vLLM drafter, which Infernix would silently not honour."""
+
+    base = [item for item in _INFERNIX if not item.startswith("modelServing.kvEvents")]
+    assert "cache events" in _fails((*base, "modelServing.kvEvents.enabled=true"))
+    drafted = [item for item in _INFERNIX if "speculativeTokens" not in item]
+    assert "speculativeTokens" in _fails(
+        (
+            *drafted,
+            "modelServing.server.speculativeTokens=4",
+            "modelServing.server.speculativeMethod=mtp",
+        )
+    )
+    no_artifact = [item for item in _INFERNIX if "artifact" not in item]
+    assert "infernix.artifact" in _fails(tuple(no_artifact))
