@@ -67,6 +67,13 @@ jobs:
       # The export resolves Linux Torch from PyTorch's CPU wheel index, as
       # pyproject's [tool.uv.sources] does, so pip-audit's own resolver has to
       # see that index too or it cannot find the exported torch pin at all.
+      #
+      # Ignored, each with a reason and a date to look again:
+      # - GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940, Pillow): ImageMath integer
+      #   divide and modulo crash on INT32_MIN / -1. FlakeGraph never calls
+      #   ImageMath (Pillow only opens and converts pictures here), and no
+      #   fixed release exists yet. Revisit 2027-01-31 or at the fix, whichever
+      #   comes first; drop the ignore when Pillow ships one.
       - name: Audit runtime dependencies
         run: |
           uv export --locked --no-dev --no-emit-project --all-extras \
@@ -74,6 +81,7 @@ jobs:
           uvx --python ${{ matrix.python-version }} pip-audit==2.10.1 \
             --requirement /tmp/flakegraph-runtime-requirements.txt \
             --extra-index-url https://download.pytorch.org/whl/cpu \
+            --ignore-vuln GHSA-rr9w-vmjp-9cg9 \
             --progress-spinner off
 
       - name: Ruff
