@@ -486,6 +486,16 @@ spec:
             - {{ .Values.modelServing.server.maxModelLen | quote }}
             - --max-concurrency
             - {{ .Values.modelServing.server.maxNumSeqs | quote }}
+            # Infernix answers 500 to a request that waits in its queue past
+            # 30 s, or arrives when 16 already wait. vLLM queues without
+            # either limit, and the sidecar and router forward on that
+            # assumption, so a burst of batch work beyond maxNumSeqs would
+            # fail instead of waiting. Queue as long as the workers wait for a
+            # reply (an hour). A later flag in extraArgs overrides these.
+            - --max-pending-requests
+            - "4096"
+            - --pending-timeout-ms
+            - "3600000"
             {{- with .Values.modelServing.infernix.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
