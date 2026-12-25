@@ -78,6 +78,11 @@ UNAUTHENTICATED_PATHS = frozenset(
     }
 )
 
+# The sidecar's own liveness, answered without asking the engine. ``/health`` is
+# the engine's answer, and an engine reading many pictures at once gives it late;
+# restarting the sidecar for that would cut every request it is relaying.
+LIVENESS_ROUTE = "/live"
+
 # Adapter management mutates what the pod serves, and the platform pins one model
 # per pod. The token-level routes come with the render routes the picker needs:
 # they generate without passing the priority stamp or the gate, and abort any
@@ -843,6 +848,8 @@ async def _answer_without_inference(
     if route in REFUSED_PATHS:
         refused = _Accounting(metrics, UNAUTHENTICATED_CLASS, route)
         return refused.close(JSONResponse({"error": "this route is disabled"}, status_code=404))
+    if route == LIVENESS_ROUTE:
+        return JSONResponse({"status": "alive"})
     if route == "/metrics":
         return await _scrape(request.app.state.client, metrics)
     if route == ADMISSION_ROUTE:
