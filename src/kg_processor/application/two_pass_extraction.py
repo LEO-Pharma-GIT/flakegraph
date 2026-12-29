@@ -43,6 +43,7 @@ from kg_processor.application.window_errors import is_systemic_provider_error
 from kg_processor.config.settings import GraphSettings
 from kg_processor.domain.extraction import (
     ColumnRelation,
+    EntityExtractionOutcome,
     EntityMention,
     EntityVerificationDecision,
     ExtractionObservations,
@@ -573,57 +574,30 @@ def _extract_window_entities(
             ],
         )
 
-    entity_outcome = entity_extractor.extract(
-        window,
-        ontology,
-        model=model,
-        timeout_seconds=timeout_seconds,
-        max_entities=settings.max_entities_per_batch,
-    )
-    local_entities = entity_outcome.entities
-    trace.append(entity_outcome.trace)
-    for pass_index in range(1, settings.gleaning_max_passes + 1):
-        audit_window = _entity_audit_window(
-            window,
-            settings.gleaning_min_uncovered_tokens,
-            pass_index,
-        )
-        if audit_window is None:
-            break
-        try:
-            entity_gleaned = entity_extractor.extract(
-                audit_window,
-                ontology,
-                model=model,
-                timeout_seconds=timeout_seconds,
-                max_entities=settings.max_entities_per_batch,
-                previous_entities=local_entities,
+    # Names and statements are asked for apart: asked for both at once, a model
+    # lists the names and leaves out most of what the text states.
+    named_things, statements = ontology.named_things(), ontology.statements()
+    local_entities: list[EntityMention] = []
+    for part in (named_things, statements):
+        if part.entity_types:
+            local_entities.extend(
+                _entities_with_gleaning(
+                    entity_extractor,
+                    window,
+                    part,
+                    settings,
+                    model=model,
+                    timeout_seconds=timeout_seconds,
+                    trace=trace,
+                )
             )
-        except Exception as exc:
-            if is_systemic_provider_error(exc):
-                raise
-            trace.append(
-                {
-                    "stage": "entity_gleaning_error",
-                    "window_id": window.id,
-                    "gleaning_pass": pass_index,
-                    "error": error_metadata(exc),
-                }
-            )
-            break
-        trace.append({**entity_gleaned.trace, "gleaning_pass": pass_index})
-        if not entity_gleaned.entities:
-            break
-        local_entities = _dedupe_mentions([*local_entities, *entity_gleaned.entities])
-        if len(entity_gleaned.entities) < settings.gleaning_saturation_threshold:
-            break
 
     cue_entity_audit = _cue_entity_audit_window(window, local_entities, ontology)
-    if cue_entity_audit is not None:
+    if cue_entity_audit is not None and named_things.entity_types:
         try:
             entity_audited = entity_extractor.extract(
                 cue_entity_audit,
-                ontology,
+                named_things,
                 model=model,
                 timeout_seconds=timeout_seconds,
                 max_entities=settings.max_entities_per_batch,
@@ -1332,6 +1306,122 @@ def _verify_held(  # noqa: PLR0913 - one window's verification context.
     ]
 
 
+def _entities_with_gleaning(
+    entity_extractor: EntityExtractor,
+    window: ExtractionWindow,
+    ontology: OntologyProfile,
+    settings: GraphSettings,
+    *,
+    model: str,
+    timeout_seconds: int,
+    trace: list[dict[str, object]],
+) -> list[EntityMention]:
+    """Ask for a window's entities of one kind, then for what the answer missed.
+
+    Gleaning stops at the first pass that adds nothing or few enough entities to
+    call the window covered.
+    """
+
+    entity_outcome = _primary_entities(
+        entity_extractor,
+        window,
+        ontology,
+        settings,
+        model=model,
+        timeout_seconds=timeout_seconds,
+        trace=trace,
+    )
+    local_entities = entity_outcome.entities
+    for pass_index in range(1, settings.gleaning_max_passes + 1):
+        audit_window = _entity_audit_window(
+            window,
+            settings.gleaning_min_uncovered_tokens,
+            pass_index,
+        )
+        if audit_window is None:
+            break
+        try:
+            entity_gleaned = entity_extractor.extract(
+                audit_window,
+                ontology,
+                model=model,
+                timeout_seconds=timeout_seconds,
+                max_entities=settings.max_entities_per_batch,
+                previous_entities=local_entities,
+            )
+        except Exception as exc:
+            if is_systemic_provider_error(exc):
+                raise
+            trace.append(
+                {
+                    "stage": "entity_gleaning_error",
+                    "window_id": window.id,
+                    "gleaning_pass": pass_index,
+                    "error": error_metadata(exc),
+                }
+            )
+            break
+        trace.append({**entity_gleaned.trace, "gleaning_pass": pass_index})
+        if not entity_gleaned.entities:
+            break
+        local_entities = _dedupe_mentions([*local_entities, *entity_gleaned.entities])
+        if len(entity_gleaned.entities) < settings.gleaning_saturation_threshold:
+            break
+    return local_entities
+
+
+def _primary_entities(
+    entity_extractor: EntityExtractor,
+    window: ExtractionWindow,
+    ontology: OntologyProfile,
+    settings: GraphSettings,
+    *,
+    model: str,
+    timeout_seconds: int,
+    trace: list[dict[str, object]],
+) -> EntityExtractionOutcome:
+    """Ask for a window's entities, and ask again while the model proposes none.
+
+    A model can answer a window full of entities with an empty list, and answer
+    the same request in full the next time. Nothing later recovers the loss: the
+    relation pass only sees entities found here. A window that truly names
+    nothing costs little, because an empty answer comes back in under a second.
+    """
+
+    def ask(seed: int | None = None) -> EntityExtractionOutcome:
+        return entity_extractor.extract(
+            window,
+            ontology,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            max_entities=settings.max_entities_per_batch,
+            seed=seed,
+        )
+
+    outcome = ask()
+    trace.append(outcome.trace)
+    for retry in range(1, settings.entity_empty_retry_max_attempts + 1):
+        if outcome.entities or _proposed_records(outcome.trace) or outcome.trace.get("skipped"):
+            break
+        try:
+            # Another seed also gives the call its own key in a reply cache.
+            outcome = ask(settings.deterministic_seed + retry)
+        except Exception as exc:
+            if is_systemic_provider_error(exc):
+                raise
+            trace.append(
+                {
+                    "stage": "entity_empty_retry_error",
+                    "window_id": window.id,
+                    "empty_retry": retry,
+                    "error": error_metadata(exc),
+                }
+            )
+            break
+        trace.append({**outcome.trace, "empty_retry": retry})
+    return outcome
+
+
 def _primary_relations(
     relation_extractor: RelationExtractor,
     window: ExtractionWindow,
@@ -1345,7 +1435,7 @@ def _primary_relations(
     added: list[EntityMention],
     held: list[RelationObservation],
 ) -> list[RelationObservation]:
-    """Ask for a window's relations: one call, a retry if it came back empty
+    """Ask for a window's relations: one call, retries while it comes back empty
     over a large inventory, and continuations while calls fill their limit.
 
     Endpoints any call adds are appended to ``added`` and offered to the next;
@@ -1362,15 +1452,20 @@ def _primary_relations(
     )
     trace.append(relation_outcome.trace)
     added.extend(relation_outcome.entities)
-    if (
+    large_inventory = bool(
         settings.relation_empty_retry_min_entities
         and len(relation_entities) >= settings.relation_empty_retry_min_entities
-        and _proposed_records(relation_outcome.trace) == 0
-        and not relation_outcome.trace.get("skipped")
-    ):
+    )
+    for retry in range(1, settings.relation_empty_retry_max_attempts + 1):
         # An empty answer over a large inventory is as often a sampling accident
-        # as a window that states nothing; one retry with another seed is cheap
+        # as a window that states nothing; a retry with another seed is cheap
         # because an empty answer comes back in seconds.
+        if (
+            not large_inventory
+            or _proposed_records(relation_outcome.trace)
+            or relation_outcome.trace.get("skipped")
+        ):
+            break
         retried = _optional_relation_pass(
             relation_extractor,
             window,
@@ -1379,13 +1474,14 @@ def _primary_relations(
             model=model,
             timeout_seconds=timeout_seconds,
             max_relations=settings.max_relations_per_batch,
-            seed=settings.deterministic_seed + 1,
-            label={"empty_retry": True},
+            seed=settings.deterministic_seed + retry,
+            label={"empty_retry": retry},
             trace=trace,
         )
-        if retried is not None:
-            relation_outcome = retried
-            added.extend(retried.entities)
+        if retried is None:
+            break
+        relation_outcome = retried
+        added.extend(retried.entities)
     relations = relation_outcome.relations
     held.extend(relation_outcome.held_relations)
     last_outcome = relation_outcome
@@ -1668,7 +1764,7 @@ def _relation_audit_window(
 def _entities_grounded_in_window(
     entities: list[EntityMention], window: ExtractionWindow
 ) -> list[EntityMention]:
-    """Return inventory entries whose names or aliases occur in an audit window.
+    """Return inventory entries whose names, aliases or passages occur in an audit window.
 
     Selecting by source provenance alone loses endpoints that were first extracted
     from an overlapping chunk but are also stated in the audited text. Exact surface
@@ -1685,7 +1781,12 @@ def _entities_grounded_in_window(
         entity
         for entity in entities
         if entity.is_document_context
-        or any(indexed_surface_occurs(index, [entity.name, *entity.aliases]) for index in exact)
+        or any(
+            indexed_surface_occurs(
+                index, [entity.name, *entity.aliases, *entity.contextual_surfaces]
+            )
+            for index in exact
+        )
         or any(
             indexed_ocr_tolerant_surface_occurs(index, [entity.name, *entity.aliases])
             for index in tolerant
@@ -1831,15 +1932,14 @@ def _relation_completion_inventory(
 
 
 def _entities_grounded_in_text(entities: list[EntityMention], text: str) -> list[EntityMention]:
-    """Return mentions grounded by identity or document-context surfaces in text."""
+    """Return mentions grounded by identity or contextual surfaces in text."""
 
     index = build_surface_text_index(text)
     return [
         entity
         for entity in entities
-        if indexed_surface_occurs(index, [entity.name, *entity.aliases])
-        or (
-            entity.is_document_context and indexed_surface_occurs(index, entity.contextual_surfaces)
+        if indexed_surface_occurs(
+            index, [entity.name, *entity.aliases, *entity.contextual_surfaces]
         )
     ]
 

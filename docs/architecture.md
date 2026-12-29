@@ -99,7 +99,9 @@ and self-loop policy. Open ontologies allow grounded relation labels beyond the
 declared vocabulary; closed ontologies reject them. An entity type may be a
 document-context type (found once per document), a `document_subject` (what a
 document is or describes, which may be a relation's implicit source), or an
-`identifier` (names that are codes or numbers); a relation type may carry
+`identifier` (names that are codes or numbers), or a `statement` (a finding, a
+requirement, a decision, whose name is the whole statement and which a pass of
+its own extracts); a relation type may carry
 `quantities`, the values it states. Entity and relation types may carry
 `guidance` and `counter_examples`, which extraction and verification read. A
 profile may name `relation_rewrites`, which keep a statement whose relation's

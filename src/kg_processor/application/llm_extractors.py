@@ -37,6 +37,7 @@ from kg_processor.application.extraction_contracts import (
     relation_grounding_request,
     relation_relabel_request,
     relation_verification_request,
+    statement_check_request,
 )
 from kg_processor.application.extraction_grounding import (
     MAX_PIECED_QUOTE_CHARACTERS,
@@ -50,6 +51,7 @@ from kg_processor.application.extraction_grounding import (
     name_words_in_quote,
     ocr_tolerant_surface_occurs,
     ocr_tolerant_surface_spans,
+    row_columns_unknown,
     row_names,
     sentence_spans,
     surface_occurs,
@@ -62,8 +64,9 @@ from kg_processor.application.rejected_records import (
 from kg_processor.application.rejected_records import (
     candidate_detail as _candidate_detail,
 )
-from kg_processor.application.rejected_records import rejected_record_key
+from kg_processor.application.rejected_records import mention_record, rejected_record_key
 from kg_processor.application.relation_grounding import relation_evidence_supported
+from kg_processor.application.window_errors import is_systemic_provider_error
 from kg_processor.domain.extraction import (
     EntityExtractionOutcome,
     EntityMention,
@@ -95,6 +98,9 @@ _TRADEMARK_MARKS = frozenset({"TM", "SM"})
 _GROUNDING_BATCH_SIZE = 40
 _MAX_UNIT_CHARACTERS = 400
 _MARKUP_RE = re.compile(r"<[^>]+>")
+# Few enough that the model reads each statement's own figures.
+_STATEMENTS_PER_CHECK = 8
+_FIGURE_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
 class LlmEntityExtractor:
@@ -150,6 +156,7 @@ class LlmEntityExtractor:
         timeout_seconds: int,
         max_entities: int,
         previous_entities: list[EntityMention] | None = None,
+        seed: int | None = None,
     ) -> EntityExtractionOutcome:
         """Return only ontology-valid candidates anchored to exact source text.
 
@@ -164,7 +171,7 @@ class LlmEntityExtractor:
             model=model,
             timeout_seconds=timeout_seconds,
             max_entities=max_entities,
-            seed=self.seed,
+            seed=self.seed if seed is None else seed,
             previous_entities=previous_entities,
         )
         return self._extract_from_request(
@@ -176,6 +183,58 @@ class LlmEntityExtractor:
             stage="entity_extraction",
             document_context=False,
         )
+
+    def _stated(
+        self,
+        window: ExtractionWindow,
+        entities: list[EntityMention],
+        statement_types: set[str],
+        *,
+        model: str,
+        timeout_seconds: int,
+        reasons: Counter[str],
+        rejections: _RejectionLog,
+    ) -> list[EntityMention]:
+        """Drop the statements the window does not state, or that say too little alone.
+
+        A statement's name may complete its passage, so string matching cannot
+        tell a figure read from the wrong column from one read right. A check
+        that fails keeps its statements: they are grounded, only unchecked.
+        """
+
+        statements = [item for item in entities if item.type in statement_types]
+        dropped: dict[str, str] = {}
+        for start in range(0, len(statements), _STATEMENTS_PER_CHECK):
+            batch = statements[start : start + _STATEMENTS_PER_CHECK]
+            try:
+                completion = self.llm.complete_structured(
+                    statement_check_request(
+                        window,
+                        batch,
+                        model=model,
+                        timeout_seconds=timeout_seconds,
+                        seed=self.seed,
+                    )
+                )
+            except Exception as exc:
+                if is_systemic_provider_error(exc):
+                    raise
+                reasons["statement_check_failed"] += len(batch)
+                continue
+            decisions = completion.payload.get("decisions")
+            verdicts = {
+                item.get("id"): item.get("verdict")
+                for item in (decisions if isinstance(decisions, list) else [])
+                if isinstance(item, dict)
+            }
+            for index, mention in enumerate(batch):
+                if verdicts.get(f"s{index}") in ("not_stated", "unclear"):
+                    dropped[mention.id] = f"statement_{verdicts[f's{index}']}"
+        for mention in statements:
+            if mention.id in dropped:
+                reasons[dropped[mention.id]] += 1
+                rejections.add(dropped[mention.id], mention_record(mention, dropped[mention.id]))
+        return [item for item in entities if item.id not in dropped]
 
     def profile_dataset(
         self,
@@ -281,6 +340,7 @@ class LlmEntityExtractor:
         # for the whole request and is not hashable, so it cannot be cached.
         definitions = _ontology_definition_keys(ontology)
         subject_types = {item.name for item in ontology.entity_types if item.document_subject}
+        statement_types = {item.name for item in ontology.entity_types if item.statement}
         # Once relations carry stated values, a value is never an entity of its
         # own - except under a type whose names are codes or numbers.
         identifier_types = (
@@ -372,6 +432,13 @@ class LlmEntityExtractor:
                     # for "the pH was measured") is kept when each of its words
                     # is in the verbatim quote; on a benchmark corpus 88% were true.
                     grounded = _rephrased_name_span(chunk.content, candidate.quote, name)
+                if candidate.type in statement_types and row_columns_unknown(
+                    chunk.content, candidate.quote
+                ):
+                    reasons["table_columns_unknown"] += 1
+                    continue
+                if grounded is None and candidate.type in statement_types:
+                    grounded = _statement_span(chunk.content, candidate.quote, name)
                 if grounded is None:
                     # Last, the text as OCR may have printed it: words run
                     # together or a letter misread.
@@ -425,6 +492,8 @@ class LlmEntityExtractor:
                                 [],
                             )
                             if document_context
+                            else _statement_surfaces(name, grounded.quote)
+                            if candidate.type in statement_types
                             else []
                         ),
                         start_offset=grounded.start_offset,
@@ -451,6 +520,16 @@ class LlmEntityExtractor:
             for item, reason in unfound:
                 reasons[reason] += 1
                 rejections.add(reason, _entity_record(item.candidate))
+        if statement_types and not document_context:
+            entities = self._stated(
+                window,
+                entities,
+                statement_types,
+                model=request.model,
+                timeout_seconds=request.timeout_seconds,
+                reasons=reasons,
+                rejections=rejections,
+            )
         return EntityExtractionOutcome(
             entities=entities,
             trace={
@@ -1447,6 +1526,32 @@ def _rephrased_name_span(content: str, quote: str, name: str) -> GroundedSpan | 
     return GroundedSpan(span.quote, span.start_offset, span.end_offset, repair="rephrased_name")
 
 
+def _statement_surfaces(name: str, quote: str) -> list[str]:
+    """The passage a statement stands in for, where its name words it more fully.
+
+    A relation finds its ends by surfaces in the text; without this one, a
+    statement whose name completes its sentence could be linked to nothing.
+    """
+
+    return [] if surface_occurs(quote, [name]) else [quote]
+
+
+def _statement_span(content: str, quote: str, name: str) -> GroundedSpan | None:
+    """The verbatim quote as a statement's evidence, when its name completes it.
+
+    A statement's name says in full what its sentence leaves to the context, so
+    it need not occur in the text; what it is about, the verifier judges. Every
+    figure in it must stand in the chunk, so none is invented or worked out.
+    """
+
+    span = find_quote(content, quote)
+    if span is None:
+        return None
+    if not set(_FIGURE_RE.findall(name)) <= set(_FIGURE_RE.findall(content)):
+        return None
+    return GroundedSpan(span.quote, span.start_offset, span.end_offset, repair="statement")
+
+
 def ontology_relation_description(ontology: OntologyProfile, name: str) -> str:
     """A relation type's definition, as the ontology states it."""
 
@@ -1611,7 +1716,7 @@ def _relation_grounding_surfaces(entity: EntityMention, proposed_surface: str) -
 
     identity_surfaces = [entity.name, *entity.aliases]
     surfaces = [proposed_surface, *identity_surfaces]
-    if entity.is_document_context:
+    if entity.is_document_context or entity.contextual_surfaces:
         contextual_keys = {_normalize(surface) for surface in entity.contextual_surfaces}
         proposed_is_approved = (
             any(identity_surface_match(proposed_surface, surface) for surface in identity_surfaces)

@@ -79,8 +79,10 @@ what the name denotes:
   document such as its title page.
 - placeholder: a pronoun, a pointer such as 'the product' or 'this study', or a
   stand-in such as 'N/A' or 'TBD'.
-- value: a number, date, measurement, or result, unless its type is for codes or
-  numbers.
+- value: a number, date, measurement, or result by itself, unless its type is for
+  codes or numbers. Under a type whose description admits findings, claims, or
+  other statements, a name that says what the value is of and what it shows is a
+  statement and specific; a bare label with its value is not.
 In type, give the configured entity type the thing is: the type it was given,
 except for wrong_type.
 The graph keeps every fact its sources state. Turn a record away only when the

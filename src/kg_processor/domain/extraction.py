@@ -79,6 +79,8 @@ class EntityMention(BaseModel):
     # The type extraction gave the mention when verification found it a thing
     # of another type and retyped it.
     proposed_type: str | None = None
+    # Words that denote the mention in this document only: a document-context
+    # type's configured phrases, or the passage a completed statement words.
     contextual_surfaces: list[str] = Field(default_factory=list)
     start_offset: int | None = Field(default=None, ge=0)
     end_offset: int | None = Field(default=None, ge=0)

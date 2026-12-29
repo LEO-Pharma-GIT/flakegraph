@@ -63,6 +63,15 @@ class FakeLlmProvider:
         input_payload = _structured_input(request.user)
         if request.task_name.startswith("entity_extraction"):
             payload = _fake_entity_payload(input_payload)
+        elif request.task_name.startswith("statement_extraction"):
+            payload = _fake_statement_payload(input_payload)
+        elif request.task_name == "statement_check":
+            payload = {
+                "decisions": [
+                    {"id": item["id"], "basis": "", "verdict": "stated"}
+                    for item in input_payload["statements"]
+                ]
+            }
         elif request.task_name.startswith("relation_extraction"):
             payload = _fake_relation_payload(input_payload)
         elif request.task_name.startswith("relation_verification"):
@@ -247,6 +256,28 @@ def _fake_entity_payload(input_payload: dict[str, Any]) -> dict[str, Any]:
                     "description": f"{name} is mentioned in the source text.",
                     "source_chunk_id": chunk_id,
                     "quote": name,
+                    "confidence": 1.0,
+                    "aliases": [],
+                }
+            )
+    return {"entities": entities}
+
+
+def _fake_statement_payload(input_payload: dict[str, Any]) -> dict[str, Any]:
+    """State each supplied chunk's first line, as a statement of the first type."""
+
+    entity_types = [str(value) for value in input_payload.get("entity_types", [])]
+    entities: list[dict[str, Any]] = []
+    for chunk in input_payload.get("chunks", []):
+        line = str(chunk.get("content", "")).strip().split("\n", 1)[0][:160].strip()
+        if entity_types and line:
+            entities.append(
+                {
+                    "name": line,
+                    "type": entity_types[0],
+                    "description": line,
+                    "source_chunk_id": str(chunk.get("id", "")),
+                    "quote": line,
                     "confidence": 1.0,
                     "aliases": [],
                 }

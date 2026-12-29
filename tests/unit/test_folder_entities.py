@@ -737,7 +737,7 @@ def test_a_profile_without_a_folder_entity_keeps_folder_wording_out_of_its_promp
     """
 
     ontology = load_ontology(Path("data/martial_arts/ontology.yaml"), [], None)
-    assert ontology.checksum == "9b28487e5dcac0f85d41dd0f6bd047cd0faca63266c2447a8643a7b82faeee09"
+    assert ontology.checksum == "283f853c799afdb6424d5a49a01253015fbbb60877c49f75398bb26dc53dd232"
     assert ontology.extraction_checksum == ontology.checksum
     text = "Kano Jigoro founded the Kodokan in Tokyo."
     source = chunk(text, chunk_id="chunk-1", file_id="file-1", token_count=7, content_hash="h")
@@ -805,7 +805,7 @@ def test_a_profile_without_a_folder_entity_keeps_folder_wording_out_of_its_promp
         "d316bf62bc12ace9e30e3428bab4f9d869a8738f6ca2be78515a57d2fe8cb1a0"
     )
     assert fingerprint(verification) == (
-        "de7be9a858d8274092cc0a2e8b919f263e0df60a5239c14c9f3456130591a9f9"
+        "444f108e4f53ad3818120a188f1fb207b7c4dd4ba95ac1bbc7053766842b9e84"
     )
 
 

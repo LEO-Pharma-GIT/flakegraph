@@ -566,12 +566,19 @@ class GraphSettings(_SettingsModel):
     gleaning_max_passes: int = Field(default=1, ge=0)
     gleaning_saturation_threshold: int = Field(default=10, gt=0)
     gleaning_min_uncovered_tokens: int = Field(default=40, gt=0)
+    # A window whose first entity call proposes nothing is asked again up to this
+    # many times; 0 turns the retry off. One served model answered 19% of calls
+    # over dense windows with an empty list, and the same calls in full when
+    # repeated.
+    entity_empty_retry_max_attempts: int = Field(default=2, ge=0)
     # A relation call that fills its record limit may have stopped early; ask
     # for the rest this many times before moving on.
     relation_continuation_max_passes: int = Field(default=2, ge=0)
     # A relation call over at least this many entities that returns nothing is
-    # retried once with another seed; 0 turns the retry off.
+    # asked again with another seed, up to the second number of times; 0 in
+    # either turns the retry off.
     relation_empty_retry_min_entities: int = Field(default=8, ge=0)
+    relation_empty_retry_max_attempts: int = Field(default=2, ge=0)
     # One extra call per window points at the lines that state relations
     # string grounding could not place; code still confirms both endpoints.
     llm_grounding_fallback: bool = False
