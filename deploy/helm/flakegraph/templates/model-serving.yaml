@@ -230,16 +230,21 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: {{ div .Values.modelServing.startupTimeoutSeconds 5 }}
+          # The engine's own answer. One reading many pictures at once gives it
+          # after 20 s or more, so the timeout leaves room for a busy engine; one
+          # that is down refuses the connection and fails at once.
           readinessProbe:
             httpGet:
               path: /health
               port: http
             periodSeconds: 10
-            timeoutSeconds: 5
+            timeoutSeconds: 30
             failureThreshold: 3
+          # The sidecar's own answer, never the engine's: this probe restarts the
+          # sidecar, which cannot help a slow engine and cuts every request in it.
           livenessProbe:
             httpGet:
-              path: /health
+              path: /live
               port: http
             periodSeconds: 30
             timeoutSeconds: 10

@@ -176,6 +176,25 @@ def test_streamed_completions_pass_through_chunk_by_chunk() -> None:
         assert b"".join(response.iter_bytes()) == b"".join(chunks)
 
 
+def test_the_sidecar_is_alive_whatever_the_engine_answers() -> None:
+    """Liveness restarts the sidecar, so a slow or absent engine must not decide it."""
+
+    asked: list[str] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        raise httpx.ReadTimeout("the engine is reading pictures", request=request)
+
+    app = create_app(
+        SidecarConfig(upstream_base_url="http://engine.invalid"),
+        keyring=KEYRING,
+        transport=httpx.MockTransport(refuse),
+    )
+    with TestClient(app) as client:
+        assert client.get("/live").status_code == 200
+    assert asked == []
+
+
 def test_a_cold_engine_reads_as_not_ready_rather_than_crashing() -> None:
     """A probe during weight loading must get a clean 502, not a stack trace."""
 
