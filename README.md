@@ -70,7 +70,7 @@ quality option; it supports Python 3.10-3.13, so install its CLI as an
 isolated tool and select the `fallback` or `mineru_internal` OCR provider:
 
 ```bash
-uv tool install --python 3.13 "mineru[pipeline]==3.4.4"
+uv tool install --python 3.13 --with "torch<2.16" "mineru[pipeline]==3.4.4"
 ```
 
 See [Configuration profiles](configs/README.md) for what each profile selects.

@@ -30,7 +30,7 @@ sends every page. Both need the MinerU CLI, installed as an isolated tool
 because it supports Python 3.10-3.13:
 
 ```bash
-uv tool install --python 3.13 "mineru[pipeline]==3.4.4"
+uv tool install --python 3.13 --with "torch<2.16" "mineru[pipeline]==3.4.4"
 ```
 
 A Snowflake destination creates its vector columns at `embedding.dimension`

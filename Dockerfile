@@ -122,7 +122,9 @@ RUN if [ "$KG_INSTALL_LIBREOFFICE" = "true" ]; then \
 
 # MinerU's pipeline backend imports six without declaring it in the published
 # extra. Keep it in the isolated tool environment so scanned-PDF OCR works
-# without leaking MinerU dependencies into the FlakeGraph environment.
+# without leaking MinerU dependencies into the FlakeGraph environment. torch is
+# pinned because 2.16 no longer opens the old checkpoint format one of the
+# pipeline's OCR models ships in, which fails every page that needs it.
 RUN if [ "$KG_INSTALL_MINERU" = "true" ]; then \
         apt-get update \
         && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -134,7 +136,7 @@ RUN if [ "$KG_INSTALL_MINERU" = "true" ]; then \
     && python -m pip install "uv==$UV_VERSION" \
     && if [ "$KG_INSTALL_MINERU" = "true" ]; then \
         uv python install 3.13 \
-        && uv tool install --python 3.13 --with "six==1.17.0" "mineru[pipeline]==3.4.4"; \
+        && uv tool install --python 3.13 --with "six==1.17.0" --with "torch==2.15.0" "mineru[pipeline]==3.4.4"; \
     fi \
     && set -- \
     && if [ "$KG_INSTALL_LOCAL_EMBEDDINGS" = "true" ]; then \

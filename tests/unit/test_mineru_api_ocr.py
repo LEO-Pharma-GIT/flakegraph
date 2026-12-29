@@ -509,6 +509,49 @@ def test_mineru_api_ocr_tries_upside_down_only_when_no_quarter_turn_reads(
     ]
 
 
+def test_mineru_api_ocr_keeps_the_document_when_a_turned_page_fails_to_parse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second try at one page must not cost the pages already read."""
+
+    input_path = tmp_path / "slides.pdf"
+    _two_blank_pages(input_path)
+    failed: dict[str, object] = {"status": "failed", "error": "a model did not load"}
+    client = StreamingClient(
+        payloads=[_content("Page one"), failed, failed, _content("Page two")],
+        status_codes=[200, 409, 200, 200],
+    )
+    monkeypatch.setattr(httpx, "Client", client.open)
+
+    document = MineruApiOcrProvider("https://mineru.example").parse(
+        input_file(input_path), OcrOptions()
+    )
+
+    assert [page.raw_text for page in document.pages] == ["Page one", "Page two"]
+    assert document.pages[1].blocks[0].metadata["rotation_degrees"] == 180
+
+
+@pytest.mark.parametrize("status_code", [401, 429, 503])
+def test_mineru_api_ocr_fails_when_the_service_is_unavailable_for_a_turned_page(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    """An outage is worth the task's retry; the page is not given up on."""
+
+    input_path = tmp_path / "slides.pdf"
+    _two_blank_pages(input_path)
+    client = StreamingClient(
+        payloads=[_content("Page one"), {"detail": "unavailable"}],
+        status_codes=[200, status_code],
+    )
+    monkeypatch.setattr(httpx, "Client", client.open)
+
+    with pytest.raises(httpx.HTTPStatusError, match=f"HTTP {status_code}"):
+        MineruApiOcrProvider("https://mineru.example").parse(input_file(input_path), OcrOptions())
+
+
 def test_mineru_api_ocr_still_rejects_a_document_that_reads_nothing_any_way_up(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

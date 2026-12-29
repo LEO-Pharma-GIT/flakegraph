@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,8 @@ from kg_processor.ports.ocr import NoTextReadError, OcrOptions
 # A parse response carries markdown, layout blocks and inline assets for one
 # document; anything past this is a broken or hostile upstream, not a document.
 _MAX_RESPONSE_BYTES = 100 * 1024 * 1024
+
+logger = logging.getLogger(__name__)
 
 
 class MineruApiOcrProvider:
@@ -121,6 +124,9 @@ class MineruApiOcrProvider:
         Each selected unread page is retried in both quarter turns; the parse
         with more text wins. A half turn is tried when neither quarter turn
         reads text. Readable pages and pages outside the window are not resent.
+
+        A turn the service answers with a failed parse reads nothing: the page
+        stays unread and the pages already read are kept.
         """
 
         start, end = resolve_page_window(options, provider="mineru_api")
@@ -145,7 +151,19 @@ class MineruApiOcrProvider:
                         break
                     turned = Path(tmp) / f"page-{page_number}-{degrees}.pdf"
                     write_rotated_page(file.path, page_number, degrees, turned)
-                    result = self._parse_result(turned, file.mime_type, form_data, options)
+                    try:
+                        result = self._parse_result(turned, file.mime_type, form_data, options)
+                    except (httpx.HTTPStatusError, RuntimeError) as error:
+                        if not _is_failed_parse(error):
+                            raise
+                        logger.warning(
+                            "%s page %s turned by %s degrees was not read: %s",
+                            file.path.name,
+                            page_number,
+                            degrees,
+                            error,
+                        )
+                        continue
                     read = [page for page in _pages_from_result(file, result) if text_length(page)]
                     if not read:
                         continue
@@ -201,6 +219,18 @@ def _select_result(payload: object) -> dict[str, Any]:
             if isinstance(value, dict):
                 return value
     return payload
+
+
+def _is_failed_parse(error: httpx.HTTPStatusError | RuntimeError) -> bool:
+    """Whether the service ran the parse and it failed, rather than being out of reach.
+
+    MinerU answers a parse that failed with 409. An unavailable or refusing
+    service (5xx, 401, 429) is worth the task's own retry, so it is not one.
+    """
+
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code == httpx.codes.CONFLICT
+    return True
 
 
 def _raise_if_failed(result: dict[str, Any], source_uri: str) -> None:

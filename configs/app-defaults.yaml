@@ -20,8 +20,8 @@ ocr:
   # Read the text layer documents already carry; nothing to install. Scanned
   # or image-only PDFs need a layout-aware engine: switch to `fallback`, which
   # keeps coherent embedded text and hands only sparse or malformed pages to
-  # MinerU, or to `mineru_internal` for every page. Both need the MinerU CLI
-  # (`uv tool install --python 3.13 "mineru[pipeline]"`); see configs/README.md.
+  # MinerU, or to `mineru_internal` for every page. Both need the MinerU CLI;
+  # configs/README.md has the install command.
   provider: builtin_text
   fallback_primary_provider: builtin_text
   fallback_secondary_provider: mineru_internal
