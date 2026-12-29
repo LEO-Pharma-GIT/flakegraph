@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from kg_processor.application.document_normalization import build_document_artifacts
+from kg_processor.application.document_normalization import (
+    build_document_artifacts,
+    ocr_trace_event,
+)
 from kg_processor.domain.documents import (
     InputFile,
     LayoutBlock,
@@ -109,3 +112,29 @@ def test_build_document_artifacts_maps_pages_blocks_assets_and_trace() -> None:
         "assets": 1,
         "blocks": 1,
     }
+
+
+def test_the_ocr_trace_says_how_a_documents_pictures_were_read() -> None:
+    """Pictures the model could not read are counted where a run is looked into."""
+
+    report = {"pictures": 3, "read": 1, "cached": 0, "failed": 1, "skipped": {"too_small": 1}}
+    document = ParsedDocument(
+        file_id="file_1",
+        checksum="checksum",
+        source_uri="file:///deck.pptx",
+        mime_type="application/octet-stream",
+        pages=[],
+        provider_metadata={"provider": "builtin_text", "figure_reading": report},
+    )
+    file = InputFile(
+        id="file_1",
+        path=Path("deck.pptx"),
+        source_uri="file:///deck.pptx",
+        checksum="checksum",
+        mime_type="application/octet-stream",
+        size_bytes=1,
+    )
+
+    event = ocr_trace_event(file, document, "ocr_cache_1", False)
+
+    assert event["figure_reading"] == report

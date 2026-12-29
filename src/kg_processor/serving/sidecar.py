@@ -56,6 +56,10 @@ from kg_processor.serving.sizing import (
 
 logger = logging.getLogger(__name__)
 
+_BAD_REQUEST_STATUS = 400
+# Refusals an engine words as a bad request although only its load is at fault.
+_NO_ROOM_ERROR_CODES = frozenset({"media_budget_exceeded"})
+
 # Read-only and carrying no inference. The kubelet probes the health routes and
 # the endpoint picker scores replicas on the metrics one, and both reach the pod
 # before any consumer holds a key.
@@ -734,15 +738,7 @@ def create_app(
                 accounting.abandon()
                 await accounting.release()
             raise
-        chunks = response.aiter_raw()
-        if accounting is not None:
-            chunks = accounting.stream(chunks, response.status_code)
-        return StreamingResponse(
-            chunks,
-            status_code=response.status_code,
-            headers=_relayed_headers(response.headers),
-            background=BackgroundTask(response.aclose),
-        )
+        return await _relayed(response, accounting)
 
     return app
 
@@ -766,6 +762,71 @@ def _preempted_response() -> JSONResponse:
         status_code=503,
         headers={"Retry-After": "0"},
     )
+
+
+async def _relayed(response: httpx.Response, accounting: _Accounting | None) -> Response:
+    """The engine's answer for the caller, streamed unless it is a refusal to look into."""
+
+    if response.status_code == _BAD_REQUEST_STATUS:
+        if accounting is None:
+            return await _refusal(response)
+        try:
+            refusal = await _refusal(response)
+        except BaseException:
+            accounting.abandon()
+            await accounting.release()
+            raise
+        return await accounting.close_async(refusal)
+    chunks = response.aiter_raw()
+    if accounting is not None:
+        chunks = accounting.stream(chunks, response.status_code)
+    return StreamingResponse(
+        chunks,
+        status_code=response.status_code,
+        headers=_relayed_headers(response.headers),
+        background=BackgroundTask(response.aclose),
+    )
+
+
+async def _refusal(response: httpx.Response) -> Response:
+    """Relay an engine's 400, or a 503 when the engine only lacked room just then.
+
+    Infernix refuses a picture as a bad request when the requests it is running
+    leave no memory to encode it. Nothing is wrong with the request: the same
+    one succeeds later or on another engine, so the caller is told to retry.
+    """
+
+    try:
+        body = await response.aread()
+    finally:
+        await response.aclose()
+    if _error_code(body) in _NO_ROOM_ERROR_CODES:
+        return Response(
+            body,
+            status_code=503,
+            headers={"Retry-After": "1"},
+            media_type="application/json",
+        )
+    # ``aread`` undid any content encoding, so the encoding and length the
+    # engine declared no longer describe the body.
+    headers = {
+        name: value
+        for name, value in _relayed_headers(response.headers).items()
+        if name.lower() not in {"content-encoding", "content-length"}
+    }
+    return Response(body, status_code=response.status_code, headers=headers)
+
+
+def _error_code(body: bytes) -> str | None:
+    """The ``error.code`` of an OpenAI-style error body, when it has one."""
+
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, str) else None
 
 
 async def _send(

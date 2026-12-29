@@ -283,8 +283,9 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
 
     Each picture's reading is appended to the end of its page, so the offsets
     of everything the parser wrote stay where they were; what a picture heading
-    a table stands for is written into its cell. A picture that cannot be loaded
-    or read is counted and left out; it never fails the document.
+    a table stands for is written into its cell. A picture that fails is tried
+    once more after the others, when a burst of load may have passed; one that
+    fails again is counted and left out. It never fails the document.
     """
 
     candidates, skipped = figure_candidates(document, policy)
@@ -327,9 +328,17 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
 
     # Calls run in parallel; the report is counted from their results here,
     # in one thread, rather than by the calls themselves.
-    outcomes = ordered_map(
-        candidates, read_one, parallelism=max(1, policy.parallelism), contain=contain
-    )
+    def read_all(assets: list[ParsedAsset]) -> list[tuple[FigureReading | None, str]]:
+        return ordered_map(
+            assets, read_one, parallelism=max(1, policy.parallelism), contain=contain
+        )
+
+    outcomes = read_all(candidates)
+    failed = [index for index, (_reading, outcome) in enumerate(outcomes) if outcome == "failed"]
+    if failed:
+        again = read_all([candidates[index] for index in failed])
+        for index, outcome_again in zip(failed, again, strict=True):
+            outcomes[index] = outcome_again
     for _reading, outcome in outcomes:
         if outcome == "cached":
             report.cached += 1
