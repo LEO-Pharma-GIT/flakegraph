@@ -805,7 +805,7 @@ def test_a_profile_without_a_folder_entity_keeps_folder_wording_out_of_its_promp
         "d316bf62bc12ace9e30e3428bab4f9d869a8738f6ca2be78515a57d2fe8cb1a0"
     )
     assert fingerprint(verification) == (
-        "444f108e4f53ad3818120a188f1fb207b7c4dd4ba95ac1bbc7053766842b9e84"
+        "269692db3586b4621fd9f5bfc519c612002c0f0db7ca8a48b69c960d6ca33e62"
     )
 
 

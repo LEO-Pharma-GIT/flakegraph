@@ -648,6 +648,14 @@ _MAX_GROUNDING_UNITS = 6
 # Observation fields that serve finalization, never a model: a request that
 # carried them would differ from the same request without them.
 _BOOKKEEPING: set[str] = {"rejected_record_key"}
+# What a verifier has no rule for.
+_UNJUDGED: set[str] = {
+    *_BOOKKEEPING,
+    "confidence",
+    "verification_required",
+    "start_offset",
+    "end_offset",
+}
 
 
 def relation_grounding_request(
@@ -908,8 +916,17 @@ def relation_verification_request(  # noqa: PLR0913 - one window's verification 
             ],
         },
         "window_id": window.id,
-        "entities": [item.model_dump(mode="json") for item in entities],
-        "relations": [item.model_dump(mode="json", exclude=_BOOKKEEPING) for item in relations],
+        # A field left out holds its default. The prompt's rules read only the
+        # other values: a claimed assertion, the llm_verified evidence method,
+        # the document's subject.
+        "entities": [
+            item.model_dump(mode="json", exclude=_UNJUDGED, exclude_defaults=True)
+            for item in entities
+        ],
+        "relations": [
+            item.model_dump(mode="json", exclude=_UNJUDGED, exclude_defaults=True)
+            for item in relations
+        ],
         "entities_to_verify": [
             {
                 "id": item.id,
