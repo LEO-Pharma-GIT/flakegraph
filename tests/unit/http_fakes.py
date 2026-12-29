@@ -79,11 +79,14 @@ class StreamingClient(_Client):
         content: bytes | None = None,
         response_headers: dict[str, str] | None = None,
         payloads: list[dict[str, object]] | None = None,
+        status_codes: list[int] | None = None,
     ) -> None:
         self.payload = payload or {}
         # ``payloads`` answers one request each, in order, for an adapter that
         # asks again; the last one repeats once the script runs out.
         self.payloads = list(payloads or [])
+        # ``status_codes`` scripts the statuses alike, before ``status_code``.
+        self.status_codes = list(status_codes or [])
         self.status_code = status_code
         self.content = content
         self.response_headers = response_headers or {}
@@ -116,7 +119,7 @@ class StreamingClient(_Client):
             payload = self.payloads.pop(0) if len(self.payloads) > 1 else self.payloads[0]
         body = json.dumps(payload).encode("utf-8") if self.content is None else self.content
         response = httpx.Response(
-            self.status_code,
+            self.status_codes.pop(0) if self.status_codes else self.status_code,
             content=body,
             headers=self.response_headers,
             request=httpx.Request(method, url, headers=headers),
