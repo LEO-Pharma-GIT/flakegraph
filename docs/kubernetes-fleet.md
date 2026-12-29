@@ -532,6 +532,12 @@ the same reason an unrecognised class resolves to the band served last.
 first and the endpoint picker scores replicas on the second, and neither runs
 inference. Adapter-management paths are refused outright.
 
+`/health` is the engine's answer and decides readiness. Liveness asks `/live`,
+which the sidecar answers itself: an engine reading many pictures at once can
+take 20 seconds to say it is healthy, and restarting the sidecar for that would
+cut every request in flight. A sidecar image older than this route must not be
+pinned (`modelServing.sidecar.imageTag`) with this chart: its probe would fail.
+
 Two Secrets carry the vocabulary, and they must agree:
 
 | Secret | Key | Holds |

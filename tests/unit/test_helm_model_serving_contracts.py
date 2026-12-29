@@ -456,6 +456,11 @@ def test_the_engine_is_reachable_only_through_the_enforcement_floor() -> None:
     # is not a servable replica.
     assert {"startupProbe", "readinessProbe", "livenessProbe"} <= set(sidecar)
     assert not {"startupProbe", "readinessProbe", "livenessProbe"} & set(engine)
+    # Readiness is the engine's answer and waits for a busy one; liveness is the
+    # sidecar's own, because a restart would cut the requests it is relaying.
+    assert sidecar["readinessProbe"]["httpGet"]["path"] == "/health"
+    assert sidecar["readinessProbe"]["timeoutSeconds"] >= 30
+    assert sidecar["livenessProbe"]["httpGet"]["path"] == "/live"
 
     policy = _one(rendered, "NetworkPolicy", _VLLM)
     router = {"app.kubernetes.io/component": "inference-router"}
