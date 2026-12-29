@@ -47,6 +47,7 @@ from kg_processor.ports.llm import (
     StructuredCompletionProvider,
     StructuredCompletionRequest,
 )
+from kg_processor.ports.ocr import UnreadablePictureError
 
 logger = logging.getLogger(__name__)
 
@@ -66,10 +67,21 @@ FIGURE_KINDS: tuple[FigureKind, ...] = (
     "other",
 )
 CHART_TYPES = ("bar", "line", "pie", "doughnut", "area", "scatter", "bubble", "radar", "other")
-# Formats a vision model's image processor decodes. Vector metafiles (EMF,
-# WMF), SVG and TIFF are rasterised by nothing here, so they are skipped.
+# Formats that can be sent: those Pillow decodes, and the Windows metafiles the
+# parser draws when the worker has LibreOffice. SVG is drawn by nothing here.
 READABLE_MEDIA_TYPES = frozenset(
-    {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"}
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/bmp",
+        "image/tiff",
+        "image/x-emf",
+        "image/emf",
+        "image/x-wmf",
+        "image/wmf",
+    }
 )
 _SENT_MEDIA_TYPE = "image/png"
 _JPEG_MEDIA_TYPE = "image/jpeg"
@@ -317,6 +329,8 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
     def contain(
         _index: int, asset: ParsedAsset, exc: Exception
     ) -> tuple[FigureReading | None, str]:
+        if isinstance(exc, UnreadablePictureError):
+            return None, "unreadable"
         logger.warning(
             "could not read picture %s of %s (%s: %s)",
             asset.id,
@@ -344,6 +358,8 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
             report.cached += 1
         elif outcome == "read":
             report.read += 1
+        elif outcome == "unreadable":
+            report.skipped["unreadable_format"] += 1
         else:
             report.failed += 1
     readings = [reading for reading, _outcome in outcomes]

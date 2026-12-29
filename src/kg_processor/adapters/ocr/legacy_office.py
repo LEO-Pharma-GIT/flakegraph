@@ -109,12 +109,27 @@ def _convert(source: Path, folder: Path) -> Path:
         )
     if source.stat().st_size > MAX_LEGACY_SOURCE_BYTES:
         raise ValueError(f"Legacy deck exceeds the {MAX_LEGACY_SOURCE_BYTES} byte source limit")
+    deck = folder / "deck.ppt"
+    shutil.copyfile(source, deck)
+    converted = run_soffice(command, deck, target="pptx", timeout=CONVERSION_TIMEOUT_SECONDS)
+    deck.unlink(missing_ok=True)
+    return converted
+
+
+def run_soffice(command: str, source: Path, *, target: str, timeout: int) -> Path:
+    """Convert ``source`` with LibreOffice and return the new file beside it, in ``out``.
+
+    ``target`` is what ``--convert-to`` takes: an extension, with an export
+    filter and its options after a colon when they matter. The source's folder
+    is the conversion's own: its LibreOffice profile and home live there too.
+    Raises ``ValueError`` when the file does not convert.
+    """
+
+    folder = source.parent
     profile = folder / "profile"
     output = folder / "out"
     profile.mkdir()
     output.mkdir()
-    deck = folder / "deck.ppt"
-    shutil.copyfile(source, deck)
     environment = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(folder),
@@ -132,28 +147,28 @@ def _convert(source: Path, folder: Path) -> Path:
                 "--nolockcheck",
                 f"-env:UserInstallation={profile.as_uri()}",
                 "--convert-to",
-                "pptx",
+                target,
                 "--outdir",
                 str(output),
-                str(deck),
+                str(source),
             ],
             capture_output=True,
-            timeout=CONVERSION_TIMEOUT_SECONDS,
+            timeout=timeout,
             env=environment,
             cwd=folder,
             check=False,
         )
     except subprocess.TimeoutExpired as error:
         raise ValueError(
-            f"LibreOffice did not convert the deck within {CONVERSION_TIMEOUT_SECONDS} s"
+            f"LibreOffice did not convert the {source.stem} within {timeout} s"
         ) from error
     except OSError as error:
         raise LegacyOfficeUnavailableError(f"LibreOffice could not be started: {error}") from error
-    converted = output / "deck.pptx"
+    converted = output / f"{source.stem}.{target.partition(':')[0]}"
     if completed.returncode != 0 or not converted.is_file():
         detail = (completed.stderr or completed.stdout or b"").decode("utf-8", "replace").strip()
         raise ValueError(
-            f"LibreOffice could not convert the deck (exit {completed.returncode}): {detail[-300:]}"
+            f"LibreOffice could not convert the {source.stem} "
+            f"(exit {completed.returncode}): {detail[-300:]}"
         )
-    deck.unlink(missing_ok=True)
     return converted

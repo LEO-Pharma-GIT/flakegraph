@@ -48,8 +48,10 @@ FROM python:3.14.9-slim-trixie@sha256:b347e2dcbc7f0b6f9fb7182e9da6a187fb10ae715e
 ARG KG_INSTALL_MINERU=true
 ARG KG_INSTALL_TESSERACT=false
 # Legacy binary PowerPoint decks (.ppt) are read through a LibreOffice
-# conversion to .pptx. Off by default: LibreOffice adds about 190 MB, and
-# a worker without it fails a .ppt with a reason that says so.
+# conversion to .pptx, and it draws the Windows metafiles (EMF, WMF) that
+# `ocr.read_figures` reads. Off by default: LibreOffice adds about 190 MB, and
+# a worker without it fails a .ppt with a reason that says so and leaves
+# metafiles unread.
 ARG KG_INSTALL_LIBREOFFICE=false
 ARG KG_INSTALL_LOCAL_EMBEDDINGS=true
 ARG KG_INSTALL_GLINER=false

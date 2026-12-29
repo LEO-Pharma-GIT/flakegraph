@@ -22,6 +22,7 @@ from kg_processor.ports.llm import (
     StructuredCompletionRequest,
     StructuredCompletionResult,
 )
+from kg_processor.ports.ocr import UnreadablePictureError
 
 
 def _png(width: int, height: int) -> bytes:
@@ -117,7 +118,7 @@ def test_small_vector_repeated_and_duplicate_pictures_are_not_read() -> None:
         [
             _asset("chart", 1, "a"),
             _asset("icon", 1, "b", width_px=32, height_px=32),
-            _asset("vector", 2, "c", content_type="image/x-emf"),
+            _asset("vector", 2, "c", content_type="image/svg+xml"),
             _asset("logo1", 1, "d"),
             _asset("logo2", 2, "d"),
             _asset("logo3", 3, "d"),
@@ -263,6 +264,27 @@ def test_a_decoration_adds_no_text_and_a_failure_does_not_fail_the_document() ->
     assert report.failed == 1 and report.read == 0
     assert len(failing.requests) == 2
     assert updated.pages[0].markdown == "# Slide 1\nBody"
+
+
+def test_a_format_the_worker_cannot_convert_is_skipped_and_not_tried_again() -> None:
+    loads: list[str] = []
+
+    def load(asset: ParsedAsset) -> bytes:
+        loads.append(asset.id)
+        if asset.id == "drawing":
+            raise UnreadablePictureError("needs LibreOffice")
+        return _png(400, 400)
+
+    _updated, report = read_figures(
+        _document([_asset("chart", 1, "a"), _asset("drawing", 2, "b", content_type="image/x-emf")]),
+        llm=_Reader(),
+        policy=_policy(),
+        load_image=load,
+    )
+
+    assert (report.read, report.failed) == (1, 0)
+    assert report.skipped == {"unreadable_format": 1}
+    assert sorted(loads) == ["chart", "drawing"]
 
 
 def test_a_picture_that_fails_once_is_read_on_the_second_try() -> None:
