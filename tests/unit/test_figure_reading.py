@@ -261,7 +261,34 @@ def test_a_decoration_adds_no_text_and_a_failure_does_not_fail_the_document() ->
         load_image=lambda _asset: _png(400, 400),
     )
     assert report.failed == 1 and report.read == 0
+    assert len(failing.requests) == 2
     assert updated.pages[0].markdown == "# Slide 1\nBody"
+
+
+def test_a_picture_that_fails_once_is_read_on_the_second_try() -> None:
+    class Busy(_Reader):
+        """Refuses its first call, as an engine under load does."""
+
+        def complete_structured(
+            self, request: StructuredCompletionRequest
+        ) -> StructuredCompletionResult:
+            if not self.requests:
+                self.requests.append(request)
+                raise RuntimeError("no room")
+            return super().complete_structured(request)
+
+    reader = Busy()
+    updated, report = read_figures(
+        _document([_asset("one", 1, "a"), _asset("two", 2, "b")]),
+        llm=reader,
+        policy=_policy(),
+        load_image=lambda _asset: _png(400, 400),
+    )
+
+    assert (report.read, report.failed) == (2, 0)
+    assert len(reader.requests) == 3
+    assert "Sales by region" in updated.pages[0].markdown
+    assert "Sales by region" in updated.pages[1].markdown
 
 
 def test_a_cached_reading_is_used_without_calling_the_model() -> None:

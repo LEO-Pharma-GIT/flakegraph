@@ -65,6 +65,7 @@ def ocr_trace_event(
 ) -> dict[str, Any]:
     """Build a compact OCR trace event for reports and debugging."""
 
+    figure_reading = parsed.provider_metadata.get("figure_reading")
     return {
         "stage": "ocr",
         "file_id": file.id,
@@ -74,6 +75,8 @@ def ocr_trace_event(
         "pages": len(parsed.pages),
         "assets": len(parsed.assets),
         "blocks": sum(len(page.blocks) for page in parsed.pages),
+        # How many pictures were read, skipped and why, or could not be read.
+        **({"figure_reading": figure_reading} if figure_reading is not None else {}),
     }
 
 

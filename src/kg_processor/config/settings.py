@@ -317,7 +317,7 @@ class OcrSettings(_SettingsModel):
     # A repeated picture this large (in pixels) is content rather than
     # template - a form or a mock-up shown again - and is read once.
     figure_repeat_min_pixels: int = Field(default=1_000_000, gt=0)
-    figure_max_per_document: int = Field(default=200, ge=0)
+    figure_max_per_document: int = Field(default=500, ge=0)
     # Pictures are scaled down to this longest side before they are sent: a
     # model's image tokens grow with the pixels, its reading barely does.
     figure_max_side_px: int = Field(default=1536, ge=256)

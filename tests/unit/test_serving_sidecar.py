@@ -423,6 +423,46 @@ def test_an_engine_that_times_out_leaves_nothing_in_flight() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("code", "status", "retry_after"),
+    [("media_budget_exceeded", 503, "1"), ("invalid_value", 400, None)],
+)
+def test_a_refusal_for_lack_of_room_is_one_to_retry(
+    code: str, status: int, retry_after: str | None
+) -> None:
+    """An engine too busy for a picture says 400; only the load is at fault."""
+
+    body = {"error": {"code": code, "message": "refused"}}
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/metrics":
+            return stub(b"", "text/plain")
+        return httpx.Response(400, json=body)
+
+    app = create_app(
+        SidecarConfig(upstream_base_url="http://engine.invalid"),
+        keyring=KEYRING,
+        transport=httpx.MockTransport(refuse),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sk-pipeline"},
+            json={"model": "m", "messages": []},
+        )
+        exposition = client.get("/metrics").text
+
+    assert response.status_code == status
+    assert response.headers.get("retry-after") == retry_after
+    assert response.json() == body
+    assert samples(exposition, "flakegraph_sidecar_requests_total") == {
+        (("consumer_class", "batch"), ("route", "chat_completions"), ("status", str(status))): 1
+    }
+    assert samples(exposition, "flakegraph_sidecar_requests_in_flight") == {
+        (("consumer_class", "batch"),): 0
+    }
+
+
 class _SlowUpstream:
     """An engine whose replies end only when the test says so."""
 
