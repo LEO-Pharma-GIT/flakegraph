@@ -214,7 +214,7 @@ def _candidate_surfaces(entity: EntityMention) -> list[str]:
     surfaces = [
         entity.name,
         *entity.aliases,
-        *(entity.contextual_surfaces if entity.is_document_context else []),
+        *entity.contextual_surfaces,
     ]
     tokens = re.findall(r"[\w]+", entity.name, flags=re.UNICODE)
     if len(tokens) >= _MIN_SHORTENABLE_NAME_TOKENS:

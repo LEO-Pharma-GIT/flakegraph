@@ -492,6 +492,8 @@ class LlmEntityExtractor:
                                 [],
                             )
                             if document_context
+                            else _statement_surfaces(name, grounded.quote)
+                            if candidate.type in statement_types
                             else []
                         ),
                         start_offset=grounded.start_offset,
@@ -1524,6 +1526,16 @@ def _rephrased_name_span(content: str, quote: str, name: str) -> GroundedSpan | 
     return GroundedSpan(span.quote, span.start_offset, span.end_offset, repair="rephrased_name")
 
 
+def _statement_surfaces(name: str, quote: str) -> list[str]:
+    """The passage a statement stands in for, where its name words it more fully.
+
+    A relation finds its ends by surfaces in the text; without this one, a
+    statement whose name completes its sentence could be linked to nothing.
+    """
+
+    return [] if surface_occurs(quote, [name]) else [quote]
+
+
 def _statement_span(content: str, quote: str, name: str) -> GroundedSpan | None:
     """The verbatim quote as a statement's evidence, when its name completes it.
 
@@ -1704,7 +1716,7 @@ def _relation_grounding_surfaces(entity: EntityMention, proposed_surface: str) -
 
     identity_surfaces = [entity.name, *entity.aliases]
     surfaces = [proposed_surface, *identity_surfaces]
-    if entity.is_document_context:
+    if entity.is_document_context or entity.contextual_surfaces:
         contextual_keys = {_normalize(surface) for surface in entity.contextual_surfaces}
         proposed_is_approved = (
             any(identity_surface_match(proposed_surface, surface) for surface in identity_surfaces)

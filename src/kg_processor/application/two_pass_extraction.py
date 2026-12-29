@@ -1764,7 +1764,7 @@ def _relation_audit_window(
 def _entities_grounded_in_window(
     entities: list[EntityMention], window: ExtractionWindow
 ) -> list[EntityMention]:
-    """Return inventory entries whose names or aliases occur in an audit window.
+    """Return inventory entries whose names, aliases or passages occur in an audit window.
 
     Selecting by source provenance alone loses endpoints that were first extracted
     from an overlapping chunk but are also stated in the audited text. Exact surface
@@ -1781,7 +1781,12 @@ def _entities_grounded_in_window(
         entity
         for entity in entities
         if entity.is_document_context
-        or any(indexed_surface_occurs(index, [entity.name, *entity.aliases]) for index in exact)
+        or any(
+            indexed_surface_occurs(
+                index, [entity.name, *entity.aliases, *entity.contextual_surfaces]
+            )
+            for index in exact
+        )
         or any(
             indexed_ocr_tolerant_surface_occurs(index, [entity.name, *entity.aliases])
             for index in tolerant
@@ -1927,15 +1932,14 @@ def _relation_completion_inventory(
 
 
 def _entities_grounded_in_text(entities: list[EntityMention], text: str) -> list[EntityMention]:
-    """Return mentions grounded by identity or document-context surfaces in text."""
+    """Return mentions grounded by identity or contextual surfaces in text."""
 
     index = build_surface_text_index(text)
     return [
         entity
         for entity in entities
-        if indexed_surface_occurs(index, [entity.name, *entity.aliases])
-        or (
-            entity.is_document_context and indexed_surface_occurs(index, entity.contextual_surfaces)
+        if indexed_surface_occurs(
+            index, [entity.name, *entity.aliases, *entity.contextual_surfaces]
         )
     ]
 

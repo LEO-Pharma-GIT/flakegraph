@@ -14,6 +14,7 @@ from kg_processor.application.content_kinds import LOCATION_PAGE_NUMBER, locatio
 from kg_processor.application.extraction_contracts import (
     document_context_extraction_request,
     entity_extraction_request,
+    entity_task_name,
     relation_extraction_request,
     relation_verification_request,
 )
@@ -1709,6 +1710,20 @@ class _RecordingLlm(FakeLlmProvider):
         )
 
 
+class _RelationAnswerLlm(FakeLlmProvider):
+    """Answer the relation call with one record."""
+
+    def __init__(self, record: dict[str, object]) -> None:
+        super().__init__()
+        self.record = record
+
+    def complete_structured(
+        self, request: StructuredCompletionRequest
+    ) -> StructuredCompletionResult:
+        del request
+        return StructuredCompletionResult(payload={"relations": [self.record]})
+
+
 def _statement_ontology() -> OntologyProfile:
     return OntologyProfile(
         name="test",
@@ -1754,6 +1769,66 @@ def test_statement_types_are_extracted_in_a_pass_of_their_own() -> None:
         for request in asked
     }
     assert offered == {"entity_extraction": ["MACHINE"], "statement_extraction": ["OBSERVATION"]}
+
+
+def test_a_completed_statement_is_linked_through_the_passage_it_words() -> None:
+    """Its name is not in the text, so the relation finds it by its passage."""
+
+    content = "The Aldra press was tested. It ran 12% faster on the Borin feeder."
+    passage = "It ran 12% faster on the Borin feeder."
+    name = "The Aldra press ran 12% faster on the Borin feeder."
+    types = [
+        EntityTypeDefinition(name="MACHINE", description="A machine."),
+        EntityTypeDefinition(name="OBSERVATION", description="A result.", statement=True),
+    ]
+    ontology = _statement_ontology().model_copy(
+        update={
+            "entity_types": types,
+            "relation_types": [
+                RelationTypeDefinition(
+                    name="CONCERNS",
+                    description="A result is about a machine.",
+                    source_types=["OBSERVATION"],
+                    target_types=["MACHINE"],
+                )
+            ],
+        }
+    )
+    window = _window(content, "chunk-1")
+    entities = [
+        mention
+        for part, record in [
+            (ontology.named_things(), _entity("Borin feeder", "MACHINE")),
+            (ontology.statements(), {**_entity(name, "OBSERVATION"), "quote": passage}),
+        ]
+        for mention in LlmEntityExtractor(_RecordingLlm({entity_task_name(part): [record]}))
+        .extract(window, part, model="fake", timeout_seconds=30, max_entities=5)
+        .entities
+    ]
+    feeder, statement = entities
+    assert _relation_inventory_for_window(entities, window) == entities  # noqa: SLF001
+
+    outcome = LlmRelationExtractor(
+        _RelationAnswerLlm(
+            {
+                "source_entity_id": statement.id,
+                "target_entity_id": feeder.id,
+                "source_surface": name,
+                "target_surface": "Borin feeder",
+                "relation_type": "CONCERNS",
+                "description": "The result is about the feeder.",
+                "source_chunk_id": "chunk-1",
+                "quote": passage,
+                "confidence": 1.0,
+            }
+        )
+    ).extract(window, entities, ontology, model="fake", timeout_seconds=30, max_relations=5)
+
+    (relation,) = outcome.relations
+    assert (relation.source_surface, relation.target_surface) == (
+        passage.rstrip("."),
+        "Borin feeder",
+    )
 
 
 @pytest.mark.parametrize(

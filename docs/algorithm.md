@@ -267,6 +267,9 @@ what its passage leaves to the context, so the name need not occur in the text.
 Its quote must, and so must every figure in the name, somewhere in the same
 chunk; otherwise the record is rejected.
 
+For relations, a statement whose name completes its passage is found in the text
+by that passage, so it can be linked to the things the passage names.
+
 Two more rules guard what a statement claims. A row of a table printed with
 spaces alone loses its empty cells, so a row with fewer values than the fullest
 row around it does not say which columns its values stand in: a statement that
