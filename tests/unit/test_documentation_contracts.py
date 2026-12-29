@@ -30,7 +30,7 @@ def test_readme_keeps_quick_start_paths_current_and_direct() -> None:
     ]
     positions = [readme.index(step) for step in quick_start]
     assert positions == sorted(positions)
-    assert 'uv tool install --python 3.13 "mineru[pipeline]==3.4.4"' in readme
+    assert 'uv tool install --python 3.13 --with "torch<2.16" "mineru[pipeline]==3.4.4"' in readme
     assert "https://docs.vllm.ai/en/latest/getting_started/installation.html" in readme
     assert "## Serving Your Own Model" in readme
     assert "## Deploy On Kubernetes" in readme
