@@ -231,6 +231,14 @@ class OcrProvider(Protocol):
         ...
 
 
+class UnreadablePictureError(Exception):
+    """A picture in a format this worker cannot turn into one a model reads.
+
+    Not a ``ValueError``: a provider asked for a picture tries its other parser
+    on one of those, and trying again cannot help here.
+    """
+
+
 @runtime_checkable
 class PictureSource(Protocol):
     """An OCR provider that can return the bytes of a picture it reported.
@@ -241,5 +249,10 @@ class PictureSource(Protocol):
     """
 
     def read_picture(self, file: InputFile, asset: ParsedAsset) -> bytes:
-        """Return the picture's bytes, or raise ValueError for one it cannot locate."""
+        """Return the picture's bytes, in a format an image model decodes.
+
+        Raises ``ValueError`` for a picture it cannot locate or convert, and
+        ``UnreadablePictureError`` for a format this worker cannot convert.
+        """
+
         ...

@@ -59,6 +59,7 @@ from kg_processor.adapters.ocr.table_structure import (
     build_rows,
     table_from_rows,
 )
+from kg_processor.adapters.ocr.vector_pictures import VECTOR_SUFFIXES, drawn_picture
 from kg_processor.application.data_tables import SheetGrid, read_data_tables
 from kg_processor.domain.data_tables import DataTable
 from kg_processor.domain.documents import (
@@ -200,11 +201,14 @@ class BuiltinTextOcrProvider:
 
         Raises ``ValueError`` for an asset another parser produced or one
         that cannot be found in the file, and keeps the parser's size limits.
+        A Windows metafile comes back drawn, as PNG.
         """
 
         if asset.metadata.get("parser") != _ASSET_PARSER:
             raise ValueError(f"asset {asset.id} was not reported by builtin_text")
-        return read_image_bytes(file.path, asset)
+        payload = read_image_bytes(file.path, asset)
+        content_type = str(asset.metadata.get("content_type") or "").lower()
+        return drawn_picture(payload, content_type) if content_type in VECTOR_SUFFIXES else payload
 
     def _parse_pdf(
         self, path: Path, file: InputFile, parts: _DocumentParts

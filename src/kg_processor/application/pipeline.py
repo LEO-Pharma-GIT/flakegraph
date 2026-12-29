@@ -75,6 +75,7 @@ from kg_processor.application.failed_documents import (
 )
 from kg_processor.application.figure_reading import (
     FIGURE_READING_TASK,
+    READABLE_MEDIA_TYPES,
     FigurePolicy,
     read_figures,
 )
@@ -1784,6 +1785,7 @@ class KgProcessorPipeline:
         ocr = self.settings.ocr
         return {
             **self._figure_policy().fingerprint(),
+            "formats": sorted(READABLE_MEDIA_TYPES),
             "min_side_px": ocr.figure_min_side_px,
             "min_bytes": ocr.figure_min_bytes,
             "max_bytes": ocr.figure_max_bytes,
