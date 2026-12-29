@@ -469,6 +469,15 @@ vLLM abort the sequences and free their KV blocks, and answers each caller
 `503` with `Retry-After: 0`. The caller retries at once and routing sends the
 retry to another engine, so a person always starts on an engine with nothing
 beside them. `flakegraph_sidecar_preempted_total` counts the cancellations.
+
+An engine can also refuse a request for lack of memory, a picture it has no
+room to encode for instance. Infernix words that as a bad request
+(`400 media_budget_exceeded`); the sidecar answers `503` with `Retry-After: 1`
+instead, so the caller retries. A batch caller hears after five seconds rather
+than at once: an engine that refuses immediately has nothing in flight, looks
+like the idlest one to the picker, and would be sent the retry and most new
+work too. `flakegraph_sidecar_no_room_total` counts the refusals, and
+`FlakeGraphEngineOutOfRoom` fires when an engine keeps making them.
 The requests held in the sidecar are released together when the reply has
 fully left. Past `holdSeconds` one held
 request is let through every `trickleSeconds`, so a long agentic session
@@ -1241,6 +1250,17 @@ completes. On unified-memory nodes the scheduler cannot see what an engine or
 a parser already holds: name the nodes with room in `embeddingServing.affinity`,
 and keep replicas on separate devices with `topologySpreadConstraints`, since
 two on one device share its compute.
+
+On those nodes the GPU can take only memory that is completely free: file cache
+counts as used, though the kernel would give it up for a process. Pulling a
+release's images is enough to fill what was left. `vm.watermark_scale_factor`
+sets how much the kernel keeps free, in ten-thousandths of the memory: it starts
+reclaiming at one step free and stops at two, so 400 on a 120 GiB node means about
+5 and 10 GiB. Choose a target every node can reach beside its engine. One it
+cannot reach makes the kernel stop reclaiming altogether, which
+`node_unreclaimable: 1` in `/proc/zoneinfo` shows. Set
+`monitoring.rules.thresholds.nodeFreeMemoryGiB` there, so that
+`FlakeGraphNodeFreeMemoryLow` reports a node that runs short.
 
 The default three-minute LLM request timeout prevents one stalled call from
 indefinitely serializing a stage; raise `llm.timeout_seconds` only for a measured

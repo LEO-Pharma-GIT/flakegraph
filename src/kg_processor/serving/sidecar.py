@@ -57,8 +57,13 @@ from kg_processor.serving.sizing import (
 logger = logging.getLogger(__name__)
 
 _BAD_REQUEST_STATUS = 400
+_NO_ROOM_STATUS = 503
 # Refusals an engine words as a bad request although only its load is at fault.
 _NO_ROOM_ERROR_CODES = frozenset({"media_budget_exceeded"})
+# How long a batch request refused for lack of room is kept before its caller
+# hears. An engine that refuses at once has nothing in flight, so the picker
+# takes it for the idlest one and sends it the retry and everybody else's work.
+_NO_ROOM_HOLD_SECONDS = 5.0
 
 # Read-only and carrying no inference. The kubelet probes the health routes and
 # the endpoint picker scores replicas on the metrics one, and both reach the pod
@@ -294,6 +299,12 @@ class SidecarMetrics:
         self.preempted = Counter(
             "flakegraph_sidecar_preempted_total",
             "Held-class requests cancelled on the engine because a person's request arrived.",
+            ["consumer_class"],
+            registry=self.registry,
+        )
+        self.no_room = Counter(
+            "flakegraph_sidecar_no_room_total",
+            "Requests the engine refused because it had no memory for them just then.",
             ["consumer_class"],
             registry=self.registry,
         )
@@ -576,6 +587,13 @@ class _Accounting:
 
         self._record(500)
 
+    async def refused_for_room(self) -> None:
+        """Count a refusal for lack of room, and keep a batch one back for a moment."""
+
+        self._metrics.no_room.labels(self.consumer_class).inc()
+        if self.preemptible:
+            await asyncio.sleep(_NO_ROOM_HOLD_SECONDS)
+
     async def stream(self, chunks: AsyncIterator[bytes], status_code: int) -> AsyncIterator[bytes]:
         """Relay a body and record the request once the relay stops, however it stops."""
 
@@ -772,6 +790,8 @@ async def _relayed(response: httpx.Response, accounting: _Accounting | None) -> 
             return await _refusal(response)
         try:
             refusal = await _refusal(response)
+            if refusal.status_code == _NO_ROOM_STATUS:
+                await accounting.refused_for_room()
         except BaseException:
             accounting.abandon()
             await accounting.release()
@@ -803,7 +823,7 @@ async def _refusal(response: httpx.Response) -> Response:
     if _error_code(body) in _NO_ROOM_ERROR_CODES:
         return Response(
             body,
-            status_code=503,
+            status_code=_NO_ROOM_STATUS,
             headers={"Retry-After": "1"},
             media_type="application/json",
         )
