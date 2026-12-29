@@ -208,7 +208,9 @@ def document_context_extraction_request(
         "document_id": window.document_id,
         "window_id": window.id,
         "document_context_types": [
-            item.model_dump(mode="json") for item in ontology.entity_types if item.document_context
+            item.model_dump(mode="json", exclude=_ENGINE_ONLY)
+            for item in ontology.entity_types
+            if item.document_context
         ],
         "front_matter_chunks": [_chunk_payload(chunk) for chunk in window.chunks],
     }
@@ -394,6 +396,25 @@ class ResolutionDecisionCandidateBatch(BaseModel):
     decisions: list[ResolutionDecisionCandidate]
 
 
+# Marks which pass extracts a type. It tells a model nothing the type's own
+# description does not, so no prompt carries it.
+_ENGINE_ONLY = {"statement"}
+# A type may hold statements, whose name is the whole statement. Cut short, one
+# says something the source does not: "a rise of 1" for "a rise of 17.5%".
+_MAX_NAME_CHARACTERS = 320
+
+
+def entity_task_name(ontology: OntologyProfile) -> str:
+    """The task, and so the prompt, that extracts entities of the given types.
+
+    A profile of statement types only is the statement pass's own.
+    """
+
+    if ontology.entity_types and all(item.statement for item in ontology.entity_types):
+        return "statement_extraction"
+    return "entity_extraction"
+
+
 def entity_extraction_request(
     window: ExtractionWindow,
     ontology: OntologyProfile,
@@ -414,7 +435,9 @@ def entity_extraction_request(
     # Ontology first, window last: identical across every window of a run, so
     # the engine's prefix cache covers it instead of re-reading it each time.
     payload: dict[str, Any] = {
-        "entity_type_definitions": [item.model_dump(mode="json") for item in ontology.entity_types],
+        "entity_type_definitions": [
+            item.model_dump(mode="json", exclude=_ENGINE_ONLY) for item in ontology.entity_types
+        ],
         "entity_types": ontology.entity_type_names(),
     }
     # Codes the ontology names are aliases of what they identify; only an
@@ -439,12 +462,12 @@ def entity_extraction_request(
         "type": "string",
         "enum": [chunk.id for chunk in window.chunks],
     }
-    item_schema["properties"]["name"]["maxLength"] = 160
+    item_schema["properties"]["name"]["maxLength"] = _MAX_NAME_CHARACTERS
     item_schema["properties"]["description"]["maxLength"] = 500
     item_schema["properties"]["quote"]["maxLength"] = 1200
     schema["properties"]["entities"]["maxItems"] = max_entities
     return _request(
-        task_name="entity_extraction",
+        task_name=entity_task_name(ontology),
         model=model,
         payload=payload,
         schema=schema,
@@ -515,8 +538,8 @@ def relation_extraction_request(
     item_schema = _array_item_schema(schema, "relations")
     item_schema["properties"]["source_entity_id"] = {"type": "string", "enum": entity_ids}
     item_schema["properties"]["target_entity_id"] = {"type": "string", "enum": entity_ids}
-    item_schema["properties"]["source_surface"]["maxLength"] = 160
-    item_schema["properties"]["target_surface"]["maxLength"] = 160
+    item_schema["properties"]["source_surface"]["maxLength"] = _MAX_NAME_CHARACTERS
+    item_schema["properties"]["target_surface"]["maxLength"] = _MAX_NAME_CHARACTERS
     if ontology.mode == "closed":
         item_schema["properties"]["relation_type"] = {
             "type": "string",
@@ -542,7 +565,7 @@ def relation_extraction_request(
             "type": "string",
             "enum": [chunk.id for chunk in window.chunks],
         }
-        endpoint_schema["properties"]["name"]["maxLength"] = 160
+        endpoint_schema["properties"]["name"]["maxLength"] = _MAX_NAME_CHARACTERS
         endpoint_schema["properties"]["quote"]["maxLength"] = 600
         schema["properties"]["new_entities"]["maxItems"] = MAX_NEW_ENDPOINTS
         schema.setdefault("required", [])
@@ -745,6 +768,62 @@ def entity_grounding_request(
     )
 
 
+def statement_check_request(
+    window: ExtractionWindow,
+    statements: list[EntityMention],
+    *,
+    model: str,
+    timeout_seconds: int,
+    seed: int,
+) -> StructuredCompletionRequest:
+    """Ask whether the window states each statement, naming its figures' places first.
+
+    ``basis`` comes before the verdict so the model reads a figure's row and
+    column before it judges; nothing else uses it.
+    """
+
+    ids = [f"s{index}" for index in range(len(statements))]
+    payload = {
+        "chunks": [{"id": chunk.id, "content": chunk.content} for chunk in window.chunks],
+        "statements": [
+            {"id": id_, "statement": item.name, "quote": item.quote}
+            for id_, item in zip(ids, statements, strict=True)
+        ],
+    }
+    decision = {
+        "id": {"type": "string", "enum": ids},
+        "basis": {"type": "string", "maxLength": 400},
+        "verdict": {"type": "string", "enum": ["stated", "not_stated", "unclear"]},
+    }
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "minItems": len(ids),
+                "maxItems": len(ids),
+                "items": {
+                    "type": "object",
+                    "properties": decision,
+                    "required": list(decision),
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["decisions"],
+        "additionalProperties": False,
+    }
+    return _request(
+        task_name="statement_check",
+        model=model,
+        payload=payload,
+        schema=schema,
+        timeout_seconds=timeout_seconds,
+        max_tokens=min(8192, 512 + 256 * len(ids)),
+        seed=seed,
+    )
+
+
 def relation_relabel_request(
     items: list[dict[str, Any]],
     *,
@@ -819,7 +898,9 @@ def relation_verification_request(  # noqa: PLR0913 - one window's verification 
             item.model_dump(mode="json", exclude={"evidence_cues", "structural"})
             for item in ontology.relation_types
         ],
-        "entity_type_definitions": [item.model_dump(mode="json") for item in ontology.entity_types],
+        "entity_type_definitions": [
+            item.model_dump(mode="json", exclude=_ENGINE_ONLY) for item in ontology.entity_types
+        ],
         "document": {
             "opening": document_opening,
             "subjects": [

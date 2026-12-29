@@ -17,16 +17,19 @@ from kg_processor.application.extraction_contracts import (
     relation_extraction_request,
     relation_verification_request,
 )
+from kg_processor.application.extraction_grounding import row_columns_unknown
 from kg_processor.application.extraction_windows import window_skip_reason
 from kg_processor.application.llm_extractors import LlmEntityExtractor, LlmRelationExtractor
 from kg_processor.application.ontology import load_ontology
 from kg_processor.application.two_pass_extraction import (
     _WINDOW_FAILURE_DETAIL_LIMIT,
     _all_windows_failed_message,
+    _primary_entities,
     _primary_relations,
     _relation_completion_inventory,
     _relation_inventory_for_window,
     _run_window_stage,
+    extract_entity_observations,
     extract_graph_observations,
     extract_graph_two_pass,
     is_reference_only_window,
@@ -34,12 +37,17 @@ from kg_processor.application.two_pass_extraction import (
 from kg_processor.application.window_errors import is_systemic_provider_error
 from kg_processor.config.settings import GraphSettings
 from kg_processor.domain.extraction import (
+    EntityExtractionOutcome,
     EntityMention,
     ExtractionWindow,
     RelationExtractionOutcome,
     RelationObservation,
 )
-from kg_processor.domain.ontology import OntologyProfile, RelationTypeDefinition
+from kg_processor.domain.ontology import (
+    EntityTypeDefinition,
+    OntologyProfile,
+    RelationTypeDefinition,
+)
 from kg_processor.ports.embeddings import EmbedOptions
 from kg_processor.ports.llm import StructuredCompletionRequest, StructuredCompletionResult
 
@@ -1566,10 +1574,20 @@ def _mentions(count: int) -> list[EntityMention]:
     ]
 
 
-def test_an_empty_answer_over_a_large_inventory_is_retried_once_with_another_seed() -> None:
-    """One cheap retry separates a sampling accident from a window that states nothing."""
+@pytest.mark.parametrize(
+    ("answers", "found"),
+    [
+        ([(0, 0), (3, 3)], 3),
+        ([(0, 0), (0, 0), (3, 3)], 3),
+        ([(0, 0), (0, 0), (0, 0)], 0),  # Then the window states nothing.
+    ],
+)
+def test_an_empty_answer_over_a_large_inventory_is_retried_with_another_seed(
+    answers: list[tuple[int, int]], found: int
+) -> None:
+    """Cheap retries separate a sampling accident from a window that states nothing."""
 
-    extractor = _ScriptedRelationExtractor([(0, 0), (3, 3)])
+    extractor = _ScriptedRelationExtractor(answers)
     trace: list[dict[str, object]] = []
     settings = GraphSettings(
         relation_empty_retry_min_entities=8, relation_continuation_max_passes=0
@@ -1588,9 +1606,12 @@ def test_an_empty_answer_over_a_large_inventory_is_retried_once_with_another_see
         held=[],
     )
 
-    assert len(relations) == 3
-    assert extractor.calls[1]["seed"] == settings.deterministic_seed + 1
-    assert trace[-1]["empty_retry"] is True
+    assert len(relations) == found
+    retries = range(1, len(answers))
+    assert [call["seed"] for call in extractor.calls[1:]] == [
+        settings.deterministic_seed + retry for retry in retries
+    ]
+    assert [event.get("empty_retry") for event in trace] == [None, *retries]
     small = _ScriptedRelationExtractor([(0, 0)])
     _primary_relations(  # noqa: SLF001
         small,
@@ -1605,6 +1626,217 @@ def test_an_empty_answer_over_a_large_inventory_is_retried_once_with_another_see
         held=[],
     )
     assert len(small.calls) == 1
+
+
+class _ScriptedEntityExtractor:
+    """Answer entity calls from a script of how many mentions each returns."""
+
+    def __init__(self, answers: list[int]) -> None:
+        self.answers = answers
+        self.seeds: list[int | None] = []
+
+    def extract(self, window, ontology, *, seed=None, **kwargs):  # type: ignore[no-untyped-def]
+        count = self.answers[len(self.seeds)]
+        self.seeds.append(seed)
+        return EntityExtractionOutcome(
+            entities=_mentions(count),
+            trace={"stage": "entity_extraction", "input_records": count},
+        )
+
+
+@pytest.mark.parametrize(
+    ("answers", "found", "retries"),
+    [
+        ([5], 5, 0),  # An answer is taken as it is.
+        ([0, 0, 4], 4, 2),
+        ([0, 0, 0], 0, 2),  # A window that names nothing ends after the allowed retries.
+    ],
+)
+def test_a_window_the_model_answers_with_nothing_is_asked_again(
+    answers: list[int], found: int, retries: int
+) -> None:
+    """An empty answer loses the window's entities and every relation between them."""
+
+    extractor = _ScriptedEntityExtractor(answers)
+    settings = GraphSettings(entity_empty_retry_max_attempts=2)
+    trace: list[dict[str, object]] = []
+
+    outcome = _primary_entities(  # noqa: SLF001
+        extractor,
+        _window("text"),
+        load_ontology(None, [], None).profile,
+        settings,
+        model="fake",
+        timeout_seconds=30,
+        trace=trace,
+    )
+
+    assert len(outcome.entities) == found
+    # Each retry has its own seed, so a reply cache cannot return the empty answer again.
+    seed = settings.deterministic_seed
+    assert extractor.seeds == [None, seed + 1, seed + 2][: retries + 1]
+    assert [event.get("empty_retry") for event in trace] == [None, 1, 2][: retries + 1]
+
+
+class _RecordingLlm(FakeLlmProvider):
+    """Answer each extraction task with its own records and keep the requests."""
+
+    def __init__(
+        self, answers: dict[str, list[dict[str, object]]], verdicts: list[str] | None = None
+    ) -> None:
+        super().__init__()
+        self.answers = answers
+        self.verdicts = verdicts
+        self.requests: list[StructuredCompletionRequest] = []
+
+    def complete_structured(
+        self, request: StructuredCompletionRequest
+    ) -> StructuredCompletionResult:
+        self.requests.append(request)
+        if request.task_name != "statement_check":
+            return StructuredCompletionResult(payload={"entities": self.answers[request.task_name]})
+        if self.verdicts is None:
+            return super().complete_structured(request)
+        if not self.verdicts:
+            raise ValueError("no answer")
+        return StructuredCompletionResult(
+            payload={
+                "decisions": [
+                    {"id": f"s{index}", "basis": "", "verdict": verdict}
+                    for index, verdict in enumerate(self.verdicts)
+                ]
+            }
+        )
+
+
+def _statement_ontology() -> OntologyProfile:
+    return OntologyProfile(
+        name="test",
+        description="",
+        entity_types=[
+            EntityTypeDefinition(name="MACHINE", description="A machine."),
+            EntityTypeDefinition(name="OBSERVATION", description="A result.", statement=True),
+        ],
+    )
+
+
+def test_statement_types_are_extracted_in_a_pass_of_their_own() -> None:
+    """Each pass is offered only its own types, and the graph gets both."""
+
+    text = "The Aldra press was tested. It ran 12% faster than before."
+    statement = "The Aldra press ran 12% faster than before."
+    llm = _RecordingLlm(
+        {
+            "entity_extraction": [_entity("Aldra press", "MACHINE")],
+            "statement_extraction": [
+                {**_entity(statement, "OBSERVATION"), "quote": "It ran 12% faster than before."}
+            ],
+        }
+    )
+
+    result = extract_entity_observations(
+        [chunk(text, chunk_id="chunk-1")],
+        llm,
+        GraphSettings(gleaning_max_passes=0),
+        _statement_ontology(),
+        "fake",
+        30,
+    )
+
+    assert [(item.name, item.type) for item in result.entities] == [
+        ("Aldra press", "MACHINE"),
+        (statement, "OBSERVATION"),
+    ]
+    asked = [request for request in llm.requests if request.task_name != "statement_check"]
+    assert all('"statement"' not in request.user for request in asked)
+    offered = {
+        request.task_name: json.loads(request.user.split("INPUT_JSON:", 1)[1])["entity_types"]
+        for request in asked
+    }
+    assert offered == {"entity_extraction": ["MACHINE"], "statement_extraction": ["OBSERVATION"]}
+
+
+@pytest.mark.parametrize(
+    ("name", "kept"),
+    [
+        ("The Aldra press ran 12% faster than before.", True),
+        ("The Aldra press ran 21% faster than before.", False),  # No such figure in the text.
+    ],
+)
+def test_a_statement_may_complete_its_sentence_but_not_bring_a_figure(
+    name: str, kept: bool
+) -> None:
+    """A statement's name says what 'it' is; its quote and its figures are the source's."""
+
+    content = "The Aldra press was tested. It ran 12% faster than before."
+    llm = _RecordingLlm(
+        {
+            "statement_extraction": [
+                {**_entity(name, "OBSERVATION"), "quote": "It ran 12% faster than before."}
+            ]
+        }
+    )
+
+    outcome = LlmEntityExtractor(llm).extract(
+        _window(content, "chunk-1"),
+        _statement_ontology().statements(),
+        model="fake",
+        timeout_seconds=30,
+        max_entities=5,
+    )
+
+    assert [item.name for item in outcome.entities] == ([name] if kept else [])
+    assert all(item.quote == "It ran 12% faster than before." for item in outcome.entities)
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "kept", "reasons"),
+    [
+        (["stated", "stated"], 2, []),
+        (["not_stated", "unclear"], 0, ["statement_not_stated", "statement_unclear"]),
+        ([], 2, []),  # The check fails: its statements are grounded, only unchecked.
+    ],
+)
+def test_statements_the_text_does_not_state_are_dropped_and_listed(
+    verdicts: list[str], kept: int, reasons: list[str]
+) -> None:
+    """One look at the text again catches a figure given to the wrong thing."""
+
+    content = "The Aldra press ran 12% faster. The Borin press ran 4% faster."
+    names = ["The Aldra press ran 12% faster.", "The Borin press ran 4% faster."]
+    llm = _RecordingLlm(
+        {"statement_extraction": [_entity(name, "OBSERVATION") for name in names]}, verdicts
+    )
+
+    outcome = LlmEntityExtractor(llm).extract(
+        _window(content, "chunk-1"),
+        _statement_ontology().statements(),
+        model="fake",
+        timeout_seconds=30,
+        max_entities=5,
+    )
+
+    assert len(outcome.entities) == kept
+    assert [item["reason"] for item in outcome.trace["rejected_records"]] == reasons
+
+
+@pytest.mark.parametrize(
+    ("row", "unknown"),
+    [
+        ("Aldra 4 512 0.1 91.2", False),  # Fills every column.
+        ("16 0.3 90.4", True),  # Which of the four columns are empty?
+        ("(A)\n16 0.3 90.4", True),  # The quote opens with the row group's label.
+        ("| Borin | 16 | | 0.3 | 90.4 |", False),  # The cells are marked.
+        ("Yield rose to 90.4 in 16 of the runs that used 0.3 grams", False),  # A sentence.
+        ("Corun 88.0", False),  # Too few values to be taken for a table's row.
+    ],
+)
+def test_a_row_shorter_than_its_table_leaves_its_columns_unknown(row: str, unknown: bool) -> None:
+    """Spaces alone do not show an empty cell once they are collapsed."""
+
+    content = f"Press speed load rate yield\nDelan 8 256 0.2 89.9\n{row}\nEstra 2 128 0.1 87.5"
+
+    assert row_columns_unknown(content, row) is unknown
 
 
 def test_a_call_that_fills_its_limit_is_continued_until_it_does_not() -> None:

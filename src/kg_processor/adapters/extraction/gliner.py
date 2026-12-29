@@ -53,6 +53,7 @@ class GlinerEntityExtractor:
         timeout_seconds: int,
         max_entities: int,
         previous_entities: list[EntityMention] | None = None,
+        seed: int | None = None,
     ) -> EntityExtractionOutcome:
         """Return grounded entity mentions mapped onto ontology entity labels.
 
@@ -62,7 +63,7 @@ class GlinerEntityExtractor:
         string matching.
         """
 
-        del model, timeout_seconds  # Local GLiNER owns its model and runs in-process.
+        del model, timeout_seconds, seed  # Local GLiNER owns its model and has no sampling.
         gliner = self._load_model()
         labels = ontology.entity_type_names()
         previous_keys = {

@@ -737,6 +737,32 @@ def test_revalidation_refuses_extractors_it_cannot_replay() -> None:
         revalidate_observations([chunk(CONTENT, chunk_id="c1")], _empty(), other)
 
 
+@pytest.mark.parametrize("named_things", [True, False])
+def test_a_statement_is_replayed_and_stands_though_its_name_is_not_in_the_text(
+    named_things: bool,
+) -> None:
+    """A stored statement keeps its completed name, and no extraction call is made for it."""
+
+    text = "Acme Labs tested the press. It ran 12% faster."
+    name = "The press ran 12% faster in the Acme Labs test."
+    statement = _mention("m-1", name, "Result").model_copy(update={"quote": "It ran 12% faster."})
+    types = [EntityTypeDefinition(name="Result", description="A result.", statement=True)]
+    if named_things:
+        types.append(EntityTypeDefinition(name="Organization", description="An organisation."))
+    ontology = _ontology().model_copy(
+        update={"entity_types": types, "relation_types": [], "relation_rewrites": []}
+    )
+    llm = _AnsweringLlm({"entities": []})
+
+    result = revalidate_observations(
+        [chunk(text, chunk_id="c1")],
+        ExtractionObservations(entities=[statement], chunk_count=1, window_count=1),
+        _request(llm, _ScriptedVerifier(set()), ontology),
+    )
+
+    assert [(item.name, item.quote) for item in result.entities] == [(name, "It ran 12% faster.")]
+
+
 def test_rejected_candidates_keep_what_the_model_proposed_for_later_revalidation() -> None:
     """A rejected record carries its description, confidence, aliases and full quote."""
 

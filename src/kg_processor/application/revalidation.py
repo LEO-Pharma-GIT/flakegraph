@@ -49,6 +49,7 @@ from kg_processor.application.content_kinds import (
     dataset_profiles,
     window_filter,
 )
+from kg_processor.application.extraction_contracts import entity_task_name
 from kg_processor.application.extraction_grounding import find_quote
 from kg_processor.application.extraction_windows import (
     build_document_context_windows,
@@ -801,7 +802,7 @@ def _revalidate_window_entities(
     extractor, _relations = request.extractors(
         ReplayedResponse(
             request.llm,
-            "entity_extraction",
+            entity_task_name(request.ontology),
             {"entities": [item.candidate() for item in entry.entities]},
         )
     )

@@ -35,6 +35,11 @@ class EntityTypeDefinition(BaseModel):
     # Where values have a home on relations (see RelationTypeDefinition), only
     # such types may have a name that is just a number or a value.
     identifier: bool = False
+    # An entity of this type is something the source states - a finding, a
+    # requirement, a decision - and its name is the whole statement. Such types
+    # are extracted in a pass of their own: a model asked for names and
+    # statements at once lists the names and leaves most statements out.
+    statement: bool = False
     contextual_surfaces: list[str] = Field(default_factory=list)
     # How to tell a named thing of this type from its neighbours, and things
     # that look like it but are not; extraction and verification read both.
@@ -497,6 +502,20 @@ class OntologyProfile(BaseModel):
         """Whether any relation type gives stated values a home as quantities."""
 
         return any(definition.quantities for definition in self.relation_types)
+
+    def named_things(self) -> OntologyProfile:
+        """The profile with only the entity types whose members are named things."""
+
+        return self._with_entity_types(statement=False)
+
+    def statements(self) -> OntologyProfile:
+        """The profile with only the entity types whose members are statements."""
+
+        return self._with_entity_types(statement=True)
+
+    def _with_entity_types(self, *, statement: bool) -> OntologyProfile:
+        kept = [item for item in self.entity_types if item.statement is statement]
+        return self.model_copy(update={"entity_types": kept})
 
     def entity_type_names(self) -> list[str]:
         """Return canonical entity labels in their original configured prompt and schema order."""

@@ -33,6 +33,13 @@ _LAYOUT_MARKUP_RE = re.compile(r"<[^<>\n]{1,200}>|\|")
 # ("~5 mg"), and semicolons divide its clauses more often than cells.
 _ROW_DIVIDERS = ("~", "|", "\t")
 _MIN_ROW_DIVIDERS = 2
+# What marks a table's cells in the text, and what one cell of values looks like:
+# a number with its sign, unit, or footnote mark, or a dash for no value.
+_CELL_MARK_RE = re.compile(r"[|~\t]|</?t[dhr]\b", re.IGNORECASE)
+_CELL_VALUE_RE = re.compile(r"[-+<>=≤≥(]*\d[\d.,]*[%*)KMx×]*|[-–—]")
+_MIN_ROW_VALUES = 3
+# How many lines each way a row's table is looked for.
+_ROWS_AROUND = 12
 # A name's words of one or two letters are left out when a row is read for
 # it; a number never is.
 _MAX_SKIPPED_ROW_WORD = 2
@@ -100,6 +107,39 @@ class GroundedSpan:
     end_offset: int
     repair: str | None = None
     ocr_tolerant: bool = False
+
+
+def row_columns_unknown(content: str, quote: str) -> bool:
+    """Whether a quoted table row leaves open which columns its values stand in.
+
+    A table printed with spaces alone loses its empty cells when the spaces are
+    collapsed: "16 0.3 90.4" no longer says which three of ten columns it fills.
+    That shows as a row of values shorter than the fullest one around it. A row
+    whose cells are marked, or that fills every column, is read as usual.
+    """
+
+    span = find_quote(content, quote)
+    if span is None:
+        return False
+    lines = content.split("\n")
+    first = content.count("\n", 0, span.start_offset)
+    last = content.count("\n", 0, span.end_offset)
+    for index in range(first, last + 1):
+        values = _row_values(lines[index])
+        if values < _MIN_ROW_VALUES or _CELL_MARK_RE.search(lines[index]):
+            continue
+        around = lines[max(0, index - _ROWS_AROUND) : index + _ROWS_AROUND + 1]
+        if values < max(_row_values(line) for line in around):
+            return True
+    return False
+
+
+def _row_values(line: str) -> int:
+    """How many values a line of mostly values holds; 0 for a line of text."""
+
+    words = line.split()
+    values = sum(_CELL_VALUE_RE.fullmatch(word) is not None for word in words)
+    return values if values * 2 >= len(words) else 0
 
 
 @dataclass(frozen=True)

@@ -248,9 +248,34 @@ the relation type rules the model broke most, with an example of each, so an
 ontology's author can see which rules cost statements.
 
 A relation call that returns its full record limit is continued with what it
-has already found, and an empty answer over a large inventory is retried once
-with another seed (`relation_continuation_max_passes`,
-`relation_empty_retry_min_entities`).
+has already found, and an empty answer over a large inventory is retried, up to
+twice, with another seed (`relation_continuation_max_passes`,
+`relation_empty_retry_min_entities`, `relation_empty_retry_max_attempts`).
+
+An entity call that proposes nothing is asked again, up to twice
+(`entity_empty_retry_max_attempts`). A served model can answer a window full of
+entities with an empty list, and answer the same request in full the next time;
+without the second call the window's entities, and every relation between them,
+are lost without an error.
+
+An entity type marked `statement: true` holds what a source states - a finding,
+a requirement, a decision - rather than a named thing. Such types are extracted
+in a pass of their own, with its own instructions and gleaning: a model asked for
+names and statements at once lists the names and leaves out most of what the text
+states. A statement's name is a full sentence, up to 320 characters, that says
+what its passage leaves to the context, so the name need not occur in the text.
+Its quote must, and so must every figure in the name, somewhere in the same
+chunk; otherwise the record is rejected.
+
+Two more rules guard what a statement claims. A row of a table printed with
+spaces alone loses its empty cells, so a row with fewer values than the fullest
+row around it does not say which columns its values stand in: a statement that
+quotes one is rejected (`table_columns_unknown`). Rows with marked cells - HTML
+or cell bars - are read as usual. Then one call per eight statements asks whether
+the window states each of them, naming the row and column of every figure first;
+those it does not state (`statement_not_stated`) and those a reader could not
+place without the document (`statement_unclear`) are rejected. If that call fails,
+its statements are kept.
 
 ## Verification
 

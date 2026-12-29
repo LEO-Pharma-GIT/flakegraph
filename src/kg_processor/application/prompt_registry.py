@@ -18,15 +18,17 @@ from typing import Any
 
 from kg_processor.ports.llm import CommunitySummaryRequest, DescriptionMergeRequest
 
-TWO_PASS_PROMPT_REVISION = "two-pass-extraction-v42"
+TWO_PASS_PROMPT_REVISION = "two-pass-extraction-v45"
 EXTRACTION_SYSTEM_PROMPTS = (
     "document_context_extraction",
     "entity_extraction",
+    "statement_extraction",
     "relation_extraction",
     "relation_verification",
     "relation_grounding",
     "relation_relabel",
     "entity_grounding",
+    "statement_check",
     "dataset_profile",
     "folder_entity",
     "entity_resolution",
@@ -50,11 +52,13 @@ SHARED_PAYLOAD_KEYS = frozenset(
 PROMPT_REVISIONS = {
     "document_context_extraction": TWO_PASS_PROMPT_REVISION,
     "entity_extraction": TWO_PASS_PROMPT_REVISION,
+    "statement_extraction": TWO_PASS_PROMPT_REVISION,
     "relation_extraction": TWO_PASS_PROMPT_REVISION,
     "relation_verification": TWO_PASS_PROMPT_REVISION,
     "relation_grounding": TWO_PASS_PROMPT_REVISION,
     "relation_relabel": TWO_PASS_PROMPT_REVISION,
     "entity_grounding": TWO_PASS_PROMPT_REVISION,
+    "statement_check": TWO_PASS_PROMPT_REVISION,
     "dataset_profile": TWO_PASS_PROMPT_REVISION,
     "data_table_model": "data-table-model-v1",
     "folder_entity": TWO_PASS_PROMPT_REVISION,

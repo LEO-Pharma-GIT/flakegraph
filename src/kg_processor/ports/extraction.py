@@ -32,10 +32,12 @@ class EntityExtractor(Protocol):
         timeout_seconds: int,
         max_entities: int,
         previous_entities: list[EntityMention] | None = None,
+        seed: int | None = None,
     ) -> EntityExtractionOutcome:
         """Return exact mentions from one document-scoped extraction window.
 
         Previous mentions are supplied only for targeted gleaning and deduplication.
+        A seed, when given, replaces the extractor's own for this one call.
         """
         ...
 
