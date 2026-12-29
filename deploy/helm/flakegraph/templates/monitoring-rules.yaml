@@ -81,6 +81,35 @@ spec:
               and the engine preempts. Either the sequence limit is too high for
               the contexts being served, or the fleet needs another replica.
             runbook: {{ $runbook }}
+        - alert: FlakeGraphEngineOutOfRoom
+          expr: sum by (engine, node) (increase(flakegraph_sidecar_no_room_total{ {{- $ns -}} }[10m])) > {{ $t.engineRefusalsPer10m }}
+          labels:
+            severity: warning
+          annotations:
+            summary: Engine {{ `{{ $labels.engine }}` }} is refusing requests for lack of memory
+            description: >-
+              {{ `{{ $labels.engine }}` }} on {{ `{{ $labels.node }}` }} refused
+              {{ `{{ $value | humanize }}` }} request(s) in the last ten minutes
+              because it had no memory for them. They are retried, but the engine
+              is short of memory and its queue is slowed. Check the node's free
+              memory and what else runs there.
+            runbook: {{ $runbook }}
+        {{- if gt ($t.nodeFreeMemoryGiB | float64) 0.0 }}
+        - alert: FlakeGraphNodeFreeMemoryLow
+          expr: node_memory_MemFree_bytes / 2^30 < {{ $t.nodeFreeMemoryGiB }}
+          for: {{ $t.nodeFreeMemoryFor }}
+          labels:
+            severity: warning
+          annotations:
+            summary: Node {{ `{{ $labels.instance }}` }} has almost no free memory
+            description: >-
+              {{ `{{ $labels.instance }}` }} has had less than {{ $t.nodeFreeMemoryGiB }} GiB
+              completely free for {{ $t.nodeFreeMemoryFor }}, {{ `{{ $value | humanize }}` }}
+              now. A GPU that shares the system's memory can use only that: file
+              cache counts as used. If the kernel has stopped reclaiming cache,
+              node_unreclaimable in /proc/zoneinfo is 1.
+            runbook: {{ $runbook }}
+        {{- end }}
         - alert: FlakeGraphTimeToFirstTokenSlow
           expr: >-
             histogram_quantile(0.95,

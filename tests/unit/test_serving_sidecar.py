@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,6 +15,7 @@ from prometheus_client.parser import text_string_to_metric_families
 from serving import KEYRING, RecordingUpstream, samples, stub
 
 import kg_processor
+from kg_processor.serving import sidecar
 from kg_processor.serving.priority import ConsumerKeyring, load_keyring
 from kg_processor.serving.sidecar import STAMPED_PATHS, SidecarConfig, create_app
 from kg_processor.serving.sizing import DeviceBudget, ModelGeometry
@@ -428,9 +430,15 @@ def test_an_engine_that_times_out_leaves_nothing_in_flight() -> None:
     [("media_budget_exceeded", 503, "1"), ("invalid_value", 400, None)],
 )
 def test_a_refusal_for_lack_of_room_is_one_to_retry(
-    code: str, status: int, retry_after: str | None
+    monkeypatch: pytest.MonkeyPatch, code: str, status: int, retry_after: str | None
 ) -> None:
-    """An engine too busy for a picture says 400; only the load is at fault."""
+    """An engine too busy for a picture says 400; only the load is at fault.
+
+    A batch caller hears only after a moment, so that the refusing engine does
+    not look idle to the picker. A person hears at once.
+    """
+
+    monkeypatch.setattr(sidecar, "_NO_ROOM_HOLD_SECONDS", 0.2)
 
     body = {"error": {"code": code, "message": "refused"}}
 
@@ -445,13 +453,29 @@ def test_a_refusal_for_lack_of_room_is_one_to_retry(
         transport=httpx.MockTransport(refuse),
     )
     with TestClient(app) as client:
+        started = time.perf_counter()
         response = client.post(
             "/v1/chat/completions",
             headers={"Authorization": "Bearer sk-pipeline"},
             json={"model": "m", "messages": []},
         )
+        assert status != 503 or time.perf_counter() - started >= 0.2
         exposition = client.get("/metrics").text
+        # A person held back would keep this test for a minute.
+        monkeypatch.setattr(sidecar, "_NO_ROOM_HOLD_SECONDS", 60.0)
+        started = time.perf_counter()
+        person = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sk-chat"},
+            json={"model": "m", "messages": []},
+        )
 
+        assert time.perf_counter() - started < 30
+
+    assert person.status_code == status
+    assert samples(exposition, "flakegraph_sidecar_no_room_total") == (
+        {(("consumer_class", "batch"),): 1} if status == 503 else {}
+    )
     assert response.status_code == status
     assert response.headers.get("retry-after") == retry_after
     assert response.json() == body

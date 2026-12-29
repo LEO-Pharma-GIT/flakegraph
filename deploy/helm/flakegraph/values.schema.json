@@ -2016,6 +2016,18 @@
                   "type": "string",
                   "pattern": "^[0-9]+(ms|s|m|h|d|w|y)$"
                 },
+                "engineRefusalsPer10m": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "nodeFreeMemoryGiB": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "nodeFreeMemoryFor": {
+                  "type": "string",
+                  "pattern": "^[0-9]+(ms|s|m|h|d|w|y)$"
+                },
                 "ttftP95Seconds": {
                   "type": "number",
                   "exclusiveMinimum": 0

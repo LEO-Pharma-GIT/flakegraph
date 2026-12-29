@@ -1161,6 +1161,17 @@ monitoring:
       # under steady load is the engine working as intended.
       kvCacheUsage: 0.9
       kvCacheUsageFor: 15m
+      # Requests one engine refused for lack of memory in ten minutes, a picture
+      # it had no room to encode for instance. They are retried, so a few are
+      # harmless; an engine that keeps refusing is out of memory and is also
+      # holding up the requests queued behind each one.
+      engineRefusalsPer10m: 20
+      # GiB of completely free memory below which a node is reported. For
+      # machines whose GPU shares the system's memory and can only take what is
+      # free: file cache there counts as used. 0 turns the alert off, which is
+      # right for a GPU with memory of its own, where a full cache is normal.
+      nodeFreeMemoryGiB: 0
+      nodeFreeMemoryFor: 15m
       # p95 seconds to first token. Ten is where an interactive caller stops
       # waiting for a chat reply, and where the sidecar's queue-jump has failed
       # to keep interactive work ahead of batch.

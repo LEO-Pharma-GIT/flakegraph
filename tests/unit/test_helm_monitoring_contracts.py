@@ -364,6 +364,7 @@ def test_alerts_cover_each_plane_and_take_every_threshold_from_values(tmp_path: 
     expected = {
         "FlakeGraphEnginePreempted",
         "FlakeGraphEngineDown",
+        "FlakeGraphEngineOutOfRoom",
         "FlakeGraphKvCacheSaturated",
         "FlakeGraphTimeToFirstTokenSlow",
         "FlakeGraphGatewayDown",
@@ -407,6 +408,14 @@ def test_alerts_cover_each_plane_and_take_every_threshold_from_values(tmp_path: 
     assert alerts["FlakeGraphOcrShimDown"]["expr"].startswith(f'up{{job="{_FULLNAME}-ocr"')
     assert "{{ $labels.engine }}" in alerts["FlakeGraphEnginePreempted"]["annotations"]["summary"]
     assert "{{ $value" in alerts["FlakeGraphKvCacheSaturated"]["annotations"]["description"]
+
+    # Low free memory says something only where the GPU shares the system's
+    # memory; elsewhere a cache that fills it is how Linux works.
+    assert "FlakeGraphNodeFreeMemoryLow" not in alerts
+    unified = _render((*_ENABLED_SETTINGS, "monitoring.rules.thresholds.nodeFreeMemoryGiB=3"))
+    assert "node_memory_MemFree_bytes / 2^30 < 3" in json.dumps(
+        _one(unified, "PrometheusRule", _FULLNAME)
+    )
 
     thresholds = values["monitoring"]["rules"]["thresholds"]
     # Every declared threshold moves some rule: set each to a value nothing
