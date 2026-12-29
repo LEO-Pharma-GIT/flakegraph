@@ -15,6 +15,7 @@ from kg_processor.adapters.llm.openai_common import (
     optional_string,
     send_with_http_retry,
 )
+from kg_processor.adapters.llm.short_ids import with_short_ids
 from kg_processor.application.prompt_registry import (
     community_report_prompt,
     entity_description_merge_prompt,
@@ -98,6 +99,7 @@ class OpenAICompatibleLlmProvider:
             supports_images=True,
         )
 
+    @with_short_ids
     def complete_structured(
         self,
         request: StructuredCompletionRequest,

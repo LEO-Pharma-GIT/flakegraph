@@ -15,6 +15,7 @@ from kg_processor.adapters.llm.openai_common import (
     complete_structured_with_retry,
     optional_string,
 )
+from kg_processor.adapters.llm.short_ids import with_short_ids
 from kg_processor.adapters.snowflake import ConnectorFactory, SnowflakeConnectionConfig
 from kg_processor.adapters.snowflake_cortex_rest import (
     COMPLETE_PATH,
@@ -138,6 +139,7 @@ class SnowflakeCortexLlmProvider:
             max_output_tokens=_COMPLETE_MAX_OUTPUT_TOKENS,
         )
 
+    @with_short_ids
     def complete_structured(
         self,
         request: StructuredCompletionRequest,
