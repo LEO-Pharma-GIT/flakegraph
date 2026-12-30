@@ -12,6 +12,7 @@ Rules:
 - Give a value only when its number is printed on the page. Never estimate one from a height, a position or a line without printed numbers.
 - A column, line or group of values without a heading or legend stays unnamed: say that its meaning is not given, or leave it out; never guess what it measures.
 - When a point or segment has no printed number, leave it out and do not move the other values to fill its place; tell segments apart by their colour in the legend.
+- When the page marks its values as an example, a template, a placeholder or a draft, say so in every sentence that gives one of them.
 - Say what a percentage is a share of in the page's own words; when the page does not say, do not add it.
 - Name a place, product or company from a flag or logo only when you recognise it for certain. Never spell out an abbreviation the page does not explain.
 - Do not describe looks: no positions, shapes, logos in corners, page numbers, footers or colours without meaning.
