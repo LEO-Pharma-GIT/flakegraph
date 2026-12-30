@@ -817,8 +817,8 @@ stand in one line of the page is left out. One that restates a chart or table
 the parser read from the file is left out when the table names its values too,
 and gets the file's values under the reading's name when the chart leaves them
 unnamed and the reading miscounts them. A line that dates what the parser dated
-from a calendar's columns is left out, and a country the document never
-mentions is not taken from a flag. What is kept is appended to the page as one
+from a calendar's columns is left out, and a country that a document in
+English never mentions is not taken from a flag. What is kept is appended to the page as one
 `page_reading` block marked `source: vision`, one sentence per line under "As
 the page shows it (read from its picture):", and no chunk boundary cuts a
 sentence. What the page is about, when neither its text nor the file's name

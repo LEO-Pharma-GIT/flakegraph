@@ -13,15 +13,15 @@ is kept:
   none;
 - a line that dates what the parser has dated from a calendar's columns is left
   out;
-- a country the document never mentions, most often a flag taken for another
-  one, is not taken from a picture.
+- a country that a document in English never mentions, most often a flag taken
+  for another one, is not taken from a picture.
 """
 
 from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -56,6 +56,13 @@ _MOST_MISTAKEN_PLACES = 2
 # What is left of a line once a place is taken out must still say something.
 _SHORTEST_LINE = 30
 
+# Words English runs on and its neighbours do not share, and the share of a
+# text's words they make up at least where it is in English, even on slides.
+_ENGLISH_WORDS = frozenset(
+    ("the", "and", "with", "are", "from", "this", "that", "which", "their", "has")
+)
+_ENGLISH_SHARE = 0.025
+
 _WORD_RE = re.compile(r"[^\W_]+(?:[.,]\d+)*")
 _COMMON = (
     "the and are for with that this from has have was were its their not per into which under "
@@ -84,7 +91,6 @@ _LOOKS = (
     "light grey gray red orange yellow"
 )
 _CHART_WORDS = frozenset(_LOOKS.split())
-_EVIDENCE_RE = re.compile(r"\s*[(\[][^()\[\]]*[)\]]\s*$")
 
 LeftOut = Literal["already_said", "restates_table", "dated_by_parser", "place_not_in_document"]
 
@@ -163,9 +169,9 @@ def _said_already(line: str, said: list[set[str]]) -> bool:
 
 
 def _new_subject(subject: str, known: set[str]) -> str | None:
-    """What a page is about, without what shows it, when it names something not known."""
+    """What a page is about, when it names something not known."""
 
-    name = _EVIDENCE_RE.sub("", " ".join(subject.split())).strip(" .")
+    name = " ".join(subject.split()).strip(" .")
     if "not shown" in name.lower() or all(word in known for word in _words(name)):
         return None
     return name
@@ -175,17 +181,27 @@ def _new_subject(subject: str, known: set[str]) -> str | None:
 
 
 def _places_not_in(reading: str, document_text: str) -> list[str]:
-    """The names of countries a reading gives that its document never mentions."""
+    """The names of countries a reading gives that its document never mentions.
+
+    Readings are in English, and countries are known by their English and their
+    own names. A document in a third language may well mention one that is not
+    found in it ("Allemagne"), so there no place is called mistaken.
+    """
 
     mistaken = {
         code: names
         for code, names in countries_named(reading).items()
         if not mentions_country(document_text, code)
     }
-    if len(mistaken) > _MOST_MISTAKEN_PLACES:
+    if len(mistaken) > _MOST_MISTAKEN_PLACES or (mistaken and not _in_english(document_text)):
         return []
     # The longest first, so that no part of a name is left standing.
     return sorted((name for names in mistaken.values() for name in names), key=len, reverse=True)
+
+
+def _in_english(text: str) -> bool:
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    return sum(word in _ENGLISH_WORDS for word in words) >= max(1, _ENGLISH_SHARE * len(words))
 
 
 def _without_places(line: str, places: list[str]) -> str | None:
@@ -257,6 +273,8 @@ class _Table:
     says: str
     columns: list[_Values]
     rows: list[_Values]
+    # Names of its rows and columns that hold a number: "Plot 2".
+    numbered: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -302,7 +320,8 @@ def _page_tables(page: ParsedPage) -> list[_Table]:
             rows = [_Values(row[0], head[1:], row[1:]) for row in body]
         if any(sum(value is not None for value in column.numbers) > 1 for column in columns):
             says = " ".join([data.caption or "", *head]).lower()
-            tables.append(_Table(chart is not None, says, columns, rows))
+            numbered = _numbered([*head, *(row[0] for row in body)])
+            tables.append(_Table(chart is not None, says, columns, rows, numbered))
     return tables
 
 
@@ -375,8 +394,7 @@ def _with_file_values(line: str, tables: list[_Table]) -> str | None:
     names values the chart leaves unnamed, and miscounts them, gets the chart's.
     """
 
-    # Blanked rather than removed, so that places in both texts agree.
-    bare = _NOT_VALUES_RE.sub(lambda found: " " * len(found.group()), line)
+    bare = _without_label_numbers(line, tables)
     found = [_number(match.group()) for match in _NUMBER_RE.finditer(bare)]
     said = [value for value in found if value is not None]
     if len(said) < _FEWEST_VALUES:
@@ -411,6 +429,35 @@ def _with_file_values(line: str, tables: list[_Table]) -> str | None:
     return _with_column_values(line, subject, said, best, table, values)
 
 
+def _without_label_numbers(line: str, tables: list[_Table]) -> str:
+    """A line with the numbers blanked that count, date or rank, or belong to a label.
+
+    A "Plot 2" that heads a row says which value is meant and is not one.
+    Blanked rather than removed, so that places in both texts agree.
+    """
+
+    bare = _NOT_VALUES_RE.sub(lambda found: " " * len(found.group()), line)
+    for label in sorted({label for table in tables for label in table.numbered}, key=len)[::-1]:
+        bare = re.sub(
+            rf"(?<!\w){re.escape(label)}(?!\w)",
+            lambda found: " " * len(found.group()),
+            bare,
+            flags=re.IGNORECASE,
+        )
+    return bare
+
+
+def _numbered(labels: Iterable[str]) -> frozenset[str]:
+    """The labels, or levels of them, that hold a number among their words."""
+
+    levels = {level.strip() for label in labels for level in label.split(" / ")}
+    return frozenset(
+        level
+        for level in levels
+        if re.search(r"\d", level) and re.search(r"[^\W\d_]{2}", level) and "%" not in level
+    )
+
+
 def _with_column_values(  # noqa: PLR0913 - a line, and the column it runs along.
     line: str, subject: str, said: list[float], match: _Match, table: _Table, column: _Values
 ) -> str | None:
@@ -424,7 +471,7 @@ def _with_column_values(  # noqa: PLR0913 - a line, and the column it runs along
         first -= 1
     while last < len(column.labels) - 1 and column.labels[last + 1].strip():
         last += 1
-    labels = [label.strip() for label in column.labels[first : last + 1]]
+    labels = [" ".join(label.split()) for label in column.labels[first : last + 1]]
     numbers = column.numbers[first : last + 1]
     exact = len(said) == len(numbers) and all(
         _same(number, value) for number, value in zip(numbers, said, strict=True)

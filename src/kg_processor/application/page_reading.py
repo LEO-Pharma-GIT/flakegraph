@@ -104,6 +104,9 @@ class PageReading(BaseModel):
     """What the model read on one page."""
 
     subject: str = ""
+    # What on the page, or before it, shows the subject: asked for so that the
+    # model looks for it rather than guesses, and kept with the reading only.
+    shown_by: str = ""
     lines: list[str] = Field(default_factory=list)
 
 
@@ -363,12 +366,13 @@ def page_reading_schema() -> dict[str, Any]:
         "type": "object",
         "properties": {
             "subject": {"type": "string", "maxLength": _MAX_SUBJECT_CHARACTERS},
+            "shown_by": {"type": "string", "maxLength": _MAX_SUBJECT_CHARACTERS},
             "lines": {
                 "type": "array",
                 "maxItems": _MAX_LINES,
                 "items": {"type": "string", "maxLength": _MAX_LINE_CHARACTERS},
             },
         },
-        "required": ["subject", "lines"],
+        "required": ["subject", "shown_by", "lines"],
         "additionalProperties": False,
     }

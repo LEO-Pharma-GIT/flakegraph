@@ -83,6 +83,21 @@ def test_a_miscounted_line_of_an_unnamed_series_gets_the_charts_values() -> None
     assert kept.corrected == 1
 
 
+def test_a_number_in_a_charts_own_labels_is_not_taken_for_a_value() -> None:
+    chart = ChartData(
+        chart_type="column",
+        categories=["plot 1", "plot\n2", "plot 3", "plot 4"],
+        series=[ChartSeries(name="Yield", values=[0, 32, 61, 49])],
+        source="native",
+    )
+    line = "Pear trees show 32 on plot 1, 61 on plot 2 and 49 on plot 3."
+
+    # The empty first plot was passed over, and each value moved one plot up.
+    assert _keep(_page(chart=chart), line).lines == [
+        "Pear trees - plot 1: 0; plot 2: 32; plot 3: 61; plot 4: 49."
+    ]
+
+
 def test_a_line_read_right_keeps_its_words_and_says_which_series_it_is() -> None:
     line = "Plum orchards yielded 40 in spring, 44 in summer, 47 in autumn and 52 in winter."
 
@@ -125,20 +140,27 @@ def test_values_in_no_table_or_only_in_a_picture_are_kept_as_read() -> None:
 
 
 def test_a_place_the_document_never_names_is_not_taken_from_a_picture() -> None:
-    page = _page("Ferry plans")
+    page = _page("The ferry plans for the islands, with the dates that are known")
     lines = (
         "The new ferry opens to foot passengers in May in Norway.",
         "Norway has the longest crossing of all.",
     )
 
-    kept = _keep(page, *lines, subject="Norway (flag)")
+    kept = _keep(page, *lines, subject="Norway")
     assert kept.lines == ["The new ferry opens to foot passengers in May."]
     assert kept.left_out == {"place_not_in_document": 1}
     assert kept.subject is None
 
-    named = _keep(page, *lines, subject="Norway (flag)", document="ferries_NO_final")
+    named = _keep(page, *lines, subject="Norway", document="ferries_NO_final")
     assert named.lines == list(lines)
     assert named.subject == "Norway"
+
+
+def test_a_place_is_not_doubted_in_a_document_in_another_language() -> None:
+    page = _page("Les vergers et les jardins de la région, en Allemagne et ailleurs")
+    line = "The orchards in Germany open to visitors in the spring."
+
+    assert _keep(page, line, subject="Germany").lines == [line]
 
 
 def test_a_page_of_flags_keeps_its_places() -> None:
@@ -161,8 +183,8 @@ def test_what_the_parser_dated_from_a_calendar_is_not_dated_again() -> None:
 def test_a_subject_is_kept_only_when_nothing_else_says_it() -> None:
     page = _page("Yield by season", sections=["Island orchards"])
 
-    assert _keep(page, subject="Mainland growers (logo)").subject == "Mainland growers"
-    for known in ("Yield by season (title)", "Orchards 2031", "Island orchards", "not shown", ""):
+    assert _keep(page, subject="Mainland growers").subject == "Mainland growers"
+    for known in ("Yield by season", "Orchards 2031", "Island orchards", "not shown", ""):
         assert _keep(page, subject=known).subject is None
 
 

@@ -36,7 +36,8 @@ from kg_processor.ports.ocr import (
 )
 
 _READING = {
-    "subject": "North orchards (flag)",
+    "subject": "North orchards",
+    "shown_by": "flag",
     "lines": ["- The pear bar runs from March to May.", "2) Plums are ticked as ripe.", "ok"],
 }
 
@@ -136,7 +137,7 @@ def test_every_passage_of_a_page_says_what_it_is_about_and_none_cuts_a_sentence(
     lines = [f"Orchard {at} is picked by a crew of {at + 40} people." for at in range(30)]
     updated, _report = read_pages(
         _document(1),
-        llm=_Reader({"subject": "North orchards (flag)", "lines": lines}),
+        llm=_Reader({"subject": "North orchards", "shown_by": "flag", "lines": lines}),
         policy=_policy(),
         rendered=_Pages(1),
     )
@@ -177,7 +178,7 @@ def test_the_page_goes_along_as_picture_places_charts_and_earlier_headings() -> 
 
 
 def test_a_reading_cut_off_or_running_in_circles_is_asked_for_again() -> None:
-    circles = {"subject": "", "lines": ["the pear and the plum and "] * 60}
+    circles = {"subject": "", "shown_by": "", "lines": ["the pear and the plum and "] * 60}
     reader = _Reader(TruncatedChatResponseError("cut off"), circles, _READING)
     updated, report = read_pages(_document(1), llm=reader, policy=_policy(), rendered=_Pages(1))
     assert [request.temperature for request in reader.requests] == [0.0, 0.3, 0.6]
