@@ -142,7 +142,11 @@ class ChartData(BaseModel):
         return TableData(caption=self.title, header_rows=1, rows=rows, source=self._table_source())
 
     def _scatter_table(self) -> TableData:
-        """A scatter chart as one row per plotted point."""
+        """A scatter chart as one row per plotted point.
+
+        Series that share one x column each fill only their own rows of it, so
+        a point without a y is another series' row: the chart does not draw it.
+        """
 
         x_label = self.category_axis_title or "X"
         y_label = self.value_axis_title or "Y"
@@ -160,6 +164,8 @@ class ChartData(BaseModel):
             name = series.name or f"Series {index + 1}"
             xs = series.x_values or []
             for point, value in enumerate(series.values):
+                if value is None:
+                    continue
                 x_value = xs[point] if point < len(xs) else None
                 rows.append(
                     [
