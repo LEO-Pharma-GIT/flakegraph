@@ -201,7 +201,7 @@ class BuiltinTextOcrProvider:
 
         Raises ``ValueError`` for an asset another parser produced or one
         that cannot be found in the file, and keeps the parser's size limits.
-        A Windows metafile comes back drawn, as PNG.
+        A Windows metafile or an SVG comes back drawn, as PNG.
         """
 
         if asset.metadata.get("parser") != _ASSET_PARSER:
@@ -1974,8 +1974,7 @@ def _drawing_picture(
     blip = next((child for child in node.iter() if _local_name(child.tag) == "blip"), None)
     if blip is None:
         return None
-    relationship_id = _attribute_by_local_name(blip, "embed")
-    target = package.target(member, relationship_id, "image")
+    target = package.target(member, _picture_relationship(blip), "image")
     if target is None:
         return None
     properties = next((child for child in node.iter() if _local_name(child.tag) == "cNvPr"), None)
@@ -1986,6 +1985,18 @@ def _drawing_picture(
         width, height = transform.size(*extent)
         extra["extent_emu"] = {"cx": round(width), "cy": round(height)}
     return package.picture(page_number, target, alt_text=_alt_text(properties), extra=extra)
+
+
+def _picture_relationship(blip: Element) -> str | None:
+    """Which part holds a picture: its image, or its SVG when it has no other.
+
+    Office names an SVG in an extension of the blip, beside a PNG of the same
+    drawing for readers that cannot draw it; some files hold the SVG alone.
+    """
+
+    drawings = (child for child in blip.iter() if _local_name(child.tag) == "svgBlip")
+    parts = (_attribute_by_local_name(part, "embed") for part in (blip, *drawings))
+    return next((part for part in parts if part), None)
 
 
 def _alt_text(properties: Element | None) -> str:
@@ -2428,7 +2439,7 @@ def _docx_drawing_segments(paragraph: Element, context: _DocxContext) -> list[_S
             size = _xy(extent, "cx", "cy")
             for blip in (child for child in data.iter() if _local_name(child.tag) == "blip"):
                 target = context.package.target(
-                    context.member, _attribute_by_local_name(blip, "embed"), "image"
+                    context.member, _picture_relationship(blip), "image"
                 )
                 segment = context.package.picture(
                     context.page_number,
