@@ -10,8 +10,8 @@
     "chunk_token_overlap": 0
   },
   "expected": {
-    "run_id": "run_fc2eedfe3baf4c27d4a50b985ef041b0",
-    "ordered_chunk_hash": "ce47bf096a90e0c655132566bcf577c1d905fafe18bb98b25f18cf5f54cb66e3",
+    "run_id": "run_463056a678078eac591e4fd69609b7de",
+    "ordered_chunk_hash": "7493cfd2aeacf7945c4f62be8e5519c8f20747b5b3fdb56f140c35a74616fcf5",
     "counts": {
       "chunks_created": 2,
       "blocks_created": 1,
