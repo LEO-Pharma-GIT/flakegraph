@@ -65,6 +65,9 @@ class ParsedPage(BaseModel):
     raw_text: str
     blocks: list[LayoutBlock] = Field(default_factory=list)
     detected_language: str | None = None
+    # The parts of the document the page stands in, outermost first, where the
+    # page itself does not say so: the divider slides above it, for one.
+    sections: list[str] = Field(default_factory=list)
 
 
 class ParsedAsset(BaseModel):

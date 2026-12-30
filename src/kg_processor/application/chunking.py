@@ -102,7 +102,11 @@ def chunk_document(
                     end_offset=end,
                     token_count=token_count,
                     content_hash=content_hash,
-                    section_path=[*section_stack, *_continued_tables(regions, start)],
+                    section_path=[
+                        *_page_sections(page.sections, section_stack),
+                        *section_stack,
+                        *_continued_tables(regions, start),
+                    ],
                     block_ids=block_ids,
                     asset_ids=(
                         [*document_asset_ids, *page_asset_ids]
@@ -116,8 +120,19 @@ def chunk_document(
     return chunks
 
 
+def _page_sections(sections: list[str], headings: list[str]) -> list[str]:
+    """The parts a page stands in, without one its own first heading repeats."""
+
+    if sections and headings and sections[-1].casefold() == headings[0].casefold():
+        return sections[:-1]
+    return sections
+
+
 def compute_ordered_chunk_hash(chunks: list[Chunk]) -> str:
-    """Hash chunk identity, order, and content for extraction cache invalidation.
+    """Hash chunk identity, order, sections and content for extraction cache invalidation.
+
+    The sections are part of what the extraction model is shown, and can change
+    while the text does not.
 
     A cached extraction result records the chunk ids its entities were grounded
     in. Keying only on content therefore returns entities that cite ids the
@@ -128,7 +143,12 @@ def compute_ordered_chunk_hash(chunks: list[Chunk]) -> str:
     """
 
     payload = [
-        {"chunk_id": chunk.id, "chunk_index": chunk.chunk_index, "content": chunk.content}
+        {
+            "chunk_id": chunk.id,
+            "chunk_index": chunk.chunk_index,
+            "section_path": chunk.section_path,
+            "content": chunk.content,
+        }
         for chunk in chunks
     ]
     return sha256_hex(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
