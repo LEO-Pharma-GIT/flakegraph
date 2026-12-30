@@ -997,8 +997,8 @@ The workers prepare and extract only the added documents. The kept ones are
 read from the base run's stage outputs where they already are - nothing is
 copied - and the finalizer rebuilds the graph from both, so entity resolution
 and communities see every document together. A source file whose bytes the
-graph already holds, under any name, is skipped; one whose identity it holds
-with other bytes replaces the older version. A revision that would add nothing
+graph already holds, under any name, is skipped; one that changed since, at the
+same address, replaces the older version. A revision that would add nothing
 and drop nothing is refused. Once it succeeds the graph's head moves to the new
 version and the earlier version stays readable by its run id. `--no-add-documents`
 revises without a source, for a run that only removes.
