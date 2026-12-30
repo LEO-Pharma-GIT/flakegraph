@@ -106,13 +106,15 @@ _PROVIDER_OCR_CACHE_FIELDS = {
 #     and points coloured apart say their colour and legend group.
 #   builtin_text 11: a picture kept only as SVG is a picture; scatter points a
 #     chart does not draw are left out.
+#   builtin_text 12: bars and marks over a slide's calendar table say when they
+#     stand.
 #   MinerU 2: HTML table blocks rendered as markdown tables with structure.
 #   fallback 1: an Office document the primary read any text from keeps that
 #     reading, however sparse its slides; only one without text goes to the
 #     secondary.
 OCR_PARSER_REVISIONS: dict[str, int] = {
     "fallback": 1,
-    "builtin_text": 11,
+    "builtin_text": 12,
     "mineru_internal": 2,
     "mineru_api": 2,
 }

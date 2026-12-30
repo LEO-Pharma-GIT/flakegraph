@@ -53,6 +53,7 @@ from kg_processor.adapters.ocr.office_images import (
     pdf_page_images,
 )
 from kg_processor.adapters.ocr.page_builder import BLOCK_BREAK, LINE_BREAK, PageBuilder
+from kg_processor.adapters.ocr.slide_calendars import CalendarShape, calendar_lines
 from kg_processor.adapters.ocr.table_structure import (
     GridCell,
     HtmlTableCollector,
@@ -1126,6 +1127,9 @@ _MASTER_PLACEHOLDER_KINDS = {
 _SAME_ROW_EMU = 137_160
 # How much of a label laid over a table must stand within one cell to be its text.
 _MIN_LABEL_IN_CELL = 2 / 3
+_CALENDAR_HEADING = "On this calendar, by the column each stands in:"
+_BAR_ARROWS = {"homePlate", "chevron", "rightArrow", "leftRightArrow", "notchedRightArrow"}
+_FILLS = {"solidFill", "gradFill", "blipFill", "pattFill", "grpFill"}
 # Two edges bound one row; two labelled columns make a header band.
 _MIN_EDGES = 2
 # A slide with more shapes than this is read without looking for which stands
@@ -1212,6 +1216,10 @@ class _Item:
     # An arrow shape's direction, and a group's own items: either may stand
     # in a table's cell.
     arrow: str = ""
+    # Whether the shape is drawn - filled, or outlined without text - rather
+    # than words alone: on a calendar it is then a mark or a bar.
+    drawn: bool = False
+    geometry: str = ""
     parts: list[_Item] = field(default_factory=list)
 
 
@@ -1620,6 +1628,7 @@ def _labels_into_tables(items: list[_Item], context: _SlideContext, held: set[in
     if not tables:
         return items
     free = [item for item in items if id(item) not in held]
+    dates = [_calendar_dates(table, free) for table in tables]
     for table in tables:
         _header_band(table, free)
     kept: list[_Item] = []
@@ -1641,7 +1650,41 @@ def _labels_into_tables(items: list[_Item], context: _SlideContext, held: set[in
             continue
         for part in (item, *item.parts):
             _mark_cell(tables, part, context)
+    for table, lines in zip(tables, dates, strict=True):
+        if lines:
+            text = "\n".join([_CALENDAR_HEADING, *(f"- {line}" for line in lines)])
+            table.segments.append(_Segment("lines", text))
     return kept
+
+
+def _calendar_dates(table: _Item, items: list[_Item]) -> list[str]:
+    """When what is drawn over a table of months, quarters or years happens."""
+
+    columns, rows = table.edges or ([], [])
+    data = table.segments[0].table
+    if data is None:
+        return []
+    shapes = [
+        CalendarShape(
+            item.box,
+            "\n".join(segment.text for segment in item.segments if segment.kind == "lines"),
+            item.drawn,
+            any(segment.kind == "figure" for segment in item.segments),
+            arrow=item.geometry in _BAR_ARROWS,
+            callout="callout" in item.geometry.lower(),
+        )
+        for item in _single_shapes(items)
+        if item.box is not None and item.edges is None
+    ]
+    return calendar_lines(columns, rows, data.rows, shapes)
+
+
+def _single_shapes(items: list[_Item]) -> list[_Item]:
+    """The shapes of a slide, a group's own in its place."""
+
+    return [
+        shape for item in items for shape in (_single_shapes(item.parts) if item.parts else [item])
+    ]
 
 
 def _header_band(table: _Item, items: list[_Item]) -> None:
@@ -1838,17 +1881,59 @@ def _text_shape_item(node: Element, transform: _Transform, context: _SlideContex
     top, left = _position(node, transform, context)
     # A shape without text may still be the panel that others stand on, or an
     # arrow that marks a value in a table.
-    if lines:
-        return _Item(top, left, [_Segment("lines", "\n".join(lines))])
-    return _Item(top, left, [], arrow=_arrow(node))
+    segments = [_Segment("lines", "\n".join(lines))] if lines else []
+    return _Item(
+        top,
+        left,
+        segments,
+        arrow="" if lines else _arrow(node),
+        drawn=_is_drawn(node, lines),
+        geometry=_geometry(node),
+    )
+
+
+def _is_drawn(node: Element, lines: list[str]) -> bool:
+    """Whether a shape shows more than its words: a fill, or an outline without words."""
+
+    properties = _child_by_local_name(node, "spPr")
+    style = _child_by_local_name(node, "style")
+
+    def shown(holder: Element | None, fills: set[str], reference: str) -> bool:
+        kinds = {_local_name(child.tag) for child in holder} if holder is not None else set()
+        if kinds & (fills | {"noFill"}):
+            return not kinds & {"noFill"}
+        themed = _child_by_local_name(style, reference) if style is not None else None
+        return themed is not None and _int_attribute(themed, "idx", 0) > 0
+
+    line = _child_by_local_name(properties, "ln") if properties is not None else None
+    outlined = shown(line, _FILLS, "lnRef")
+    arrow = _geometry(node) in _BAR_ARROWS
+    if shown(properties, _FILLS, "fillRef"):
+        # Words on the slide's own white without an outline only cover what is behind them.
+        return outlined or arrow or not lines or not _is_white(properties)
+    return outlined and (arrow or not lines)
+
+
+def _is_white(properties: Element | None) -> bool:
+    fill = _child_by_local_name(properties, "solidFill") if properties is not None else None
+    colour = next(iter(fill), None) if fill is not None else None
+    value = (colour.get("val") or "").lower() if colour is not None else ""
+    # A grey this pale is a highlight behind words, not a colour of its own.
+    return value in {"bg1", "lt1"} or re.fullmatch(r"(?:[ef][0-9a-f]){3}", value) is not None
+
+
+def _geometry(node: Element) -> str:
+    """The name of a shape's preset outline, such as "rect" or "homePlate"."""
+
+    properties = _child_by_local_name(node, "spPr")
+    geometry = _child_by_local_name(properties, "prstGeom") if properties is not None else None
+    return (geometry.get("prst") or "") if geometry is not None else ""
 
 
 def _arrow(node: Element) -> str:
     """The direction an up or down arrow shape points, as a character."""
 
-    properties = _child_by_local_name(node, "spPr")
-    geometry = _child_by_local_name(properties, "prstGeom") if properties is not None else None
-    shape = geometry.get("prst") if geometry is not None else None
+    shape = _geometry(node)
     if shape not in {"upArrow", "downArrow"}:
         return ""
     xfrm = _shape_xfrm(node)
