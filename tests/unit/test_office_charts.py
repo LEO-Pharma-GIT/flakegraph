@@ -200,6 +200,32 @@ def test_a_scatter_shows_its_x_values_in_their_own_format() -> None:
     assert "| Product Alpha (n=40) | 25% | 2 |" in rendered
 
 
+def test_a_scatter_leaves_out_the_rows_of_other_series_on_a_shared_x_column() -> None:
+    def y_cache(points: dict[int, int]) -> str:
+        cells = "".join(f'<c:pt idx="{at}"><c:v>{y}</c:v></c:pt>' for at, y in points.items())
+        return f'<c:numRef><c:numCache><c:ptCount val="4"/>{cells}</c:numCache></c:numRef>'
+
+    shared = num_cache(0.12, 0.34, 0.56, 0.78, fmt="0%")
+    plot = (
+        "<c:scatterChart>"
+        f"<c:ser><c:tx><c:v>Alpha</c:v></c:tx><c:xVal>{shared}</c:xVal>"
+        f"<c:yVal>{y_cache({0: 2, 1: 1})}</c:yVal></c:ser>"
+        f"<c:ser><c:tx><c:v>Beta</c:v></c:tx><c:xVal>{shared}</c:xVal>"
+        f"<c:yVal>{y_cache({2: 2, 3: 1})}</c:yVal></c:ser>"
+        "</c:scatterChart>"
+    )
+
+    rendered = render_chart(read_chart(chart_space(plot)))
+    rows = [line for line in rendered.splitlines() if "%" in line]
+
+    assert rows == [
+        "| Alpha | 12% | 2 |",
+        "| Alpha | 34% | 1 |",
+        "| Beta | 56% | 2 |",
+        "| Beta | 78% | 1 |",
+    ]
+
+
 def test_a_scatter_names_its_points_with_the_labels_it_takes_from_cells() -> None:
     labels = "".join(
         f'<c:pt idx="{index}"><c:v>{text}</c:v></c:pt>'
