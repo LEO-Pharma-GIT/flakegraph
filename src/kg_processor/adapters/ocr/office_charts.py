@@ -79,9 +79,9 @@ class PlotArea:
     without one, Office places it where it sees fit and nothing here says
     where. ``categories_across`` is set for a chart of bars with one series:
     True when its categories run left to right (columns), False when they
-    run top to bottom (horizontal bars). ``reversed`` says the axis runs from
-    its last category: horizontal bars list their first category at the
-    bottom unless reversed, columns at the left.
+    run top to bottom (horizontal bars). ``reversed`` says that columns run
+    from the last category; ``read_chart`` lists horizontal bars from the top
+    whichever way their axis runs.
     """
 
     left: float
@@ -102,10 +102,7 @@ class PlotArea:
         if length <= 0 or not start <= at < start + length:
             return None
         band = int((at - start) / length * count)
-        # Down the page the first band is the top one; bars list their first
-        # category at the bottom unless the axis is reversed.
-        first_at_start = self.reversed != self.categories_across
-        return band if first_at_start else count - 1 - band
+        return count - 1 - band if self.categories_across and self.reversed else band
 
 
 class ChartReadError(ValueError):
@@ -147,7 +144,8 @@ def read_chart(payload: bytes) -> ChartData:
         if kind is None:
             continue
         if plot_name in {"barChart", "bar3DChart"}:
-            kind = "column" if _value(_child(plot, "barDir")) == "col" else "bar"
+            # Bars stand unless the chart says that they lie.
+            kind = "bar" if _value(_child(plot, "barDir")) == "bar" else "column"
         if kind not in kinds:
             kinds.append(kind)
         for node in _children(plot, "ser"):
@@ -163,6 +161,9 @@ def read_chart(payload: bytes) -> ChartData:
     if not series:
         raise EmptyChartError("chart plots no series")
     _name_point_colours(point_colours, series_colours)
+
+    if kinds == ["bar"] and not _reversed_categories(plot_area):
+        categories = _list_from_the_top(categories, series)
 
     category_title, value_title = _axis_titles(plot_area)
     title = _chart_title(chart)
@@ -208,13 +209,36 @@ def read_plot_area(payload: bytes) -> PlotArea | None:
         and _local_name(plots[0].tag) == "barChart"
         and len(_children(plots[0], "ser")) == 1
     ):
-        across = _value(_child(plots[0], "barDir")) == "col"
+        across = _value(_child(plots[0], "barDir")) != "bar"
+    return PlotArea(left, top, width, height, across, _reversed_categories(plot_area))
+
+
+def _reversed_categories(plot_area: Element) -> bool:
+    """Whether a chart's category axis runs from its last category."""
+
     axis = next((axis for axis in plot_area if _local_name(axis.tag) in _CATEGORY_AXES), None)
     scaling = _child(axis, "scaling") if axis is not None else None
-    reversed_axis = (
-        _value(_child(scaling, "orientation")) == "maxMin" if scaling is not None else False
-    )
-    return PlotArea(left, top, width, height, across, reversed_axis)
+    return scaling is not None and _value(_child(scaling, "orientation")) == "maxMin"
+
+
+def _list_from_the_top(categories: list[str], series: list[ChartSeries]) -> list[str]:
+    """Horizontal bars in the order they are seen, from the top.
+
+    Office draws the first category at the bottom unless the axis is reversed.
+    What a slide sets beside the bars - a mean, a sample size, a note - is read
+    from the top, so rows listed from the bottom would give each bar the
+    numbers of another.
+    """
+
+    count = max([len(categories), *(len(entry.values) for entry in series)])
+    for entry in series:
+        entry.values = [*entry.values, *[None] * (count - len(entry.values))][::-1]
+    if not categories:
+        # Bars without names are numbered where they are shown, from the top.
+        return []
+    # Past the last name, a category is numbered by its place in the file.
+    named = [*categories, *(str(at + 1) for at in range(len(categories), count))]
+    return named[::-1]
 
 
 def _read_series(node: Element, *, xy: bool, epoch: date) -> tuple[ChartSeries, list[str] | None]:

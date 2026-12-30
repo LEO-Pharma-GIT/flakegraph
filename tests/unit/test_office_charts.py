@@ -430,13 +430,46 @@ def test_a_manual_layout_places_each_category_of_a_bar_chart() -> None:
     columns = read_plot_area(bar_chart_space("col", "minMax", plot_layout()))
 
     assert bars == PlotArea(0.1, 0.2, 0.8, 0.6, categories_across=False, reversed=False)
-    # Horizontal bars list their first category at the bottom unless reversed.
-    assert [bars.category_at(0.5, y, 3) for y in (0.25, 0.45, 0.75)] == [2, 1, 0]
+    # Horizontal bars are listed from the top, whichever way their axis runs.
+    assert [bars.category_at(0.5, y, 3) for y in (0.25, 0.45, 0.75)] == [0, 1, 2]
     assert reversed_bars is not None
     assert [reversed_bars.category_at(0.5, y, 3) for y in (0.25, 0.45, 0.75)] == [0, 1, 2]
     assert columns is not None
     assert [columns.category_at(x, 0.5, 3) for x in (0.15, 0.5, 0.85)] == [0, 1, 2]
     assert bars.category_at(0.5, 0.1, 3) is None
+
+
+def test_horizontal_bars_are_listed_from_the_top_as_they_are_drawn() -> None:
+    drawn_upwards = read_chart(bar_chart_space("bar", "minMax", ""))
+    drawn_downwards = read_chart(bar_chart_space("bar", "maxMin", ""))
+    columns = read_chart(bar_chart_space("col", "minMax", ""))
+
+    assert drawn_upwards.categories == ["C", "B", "A"]
+    assert drawn_upwards.series[0].values == [3, 2, 1]
+    assert drawn_downwards.categories == ["A", "B", "C"]
+    assert drawn_downwards.series[0].values == [1, 2, 3]
+    assert columns.categories == ["A", "B", "C"]
+
+
+def test_a_series_shorter_than_its_categories_keeps_each_value_with_its_bar() -> None:
+    plot = (
+        '<c:barChart><c:barDir val="bar"/>'
+        + series("Share", str_cache("A", "B", "C"), num_cache(1, 2))
+        + "</c:barChart>"
+    )
+
+    chart = read_chart(chart_space(plot))
+
+    assert chart.categories == ["C", "B", "A"]
+    assert chart.series[0].values == [None, 2, 1]
+
+
+def test_bars_without_names_are_numbered_from_the_top() -> None:
+    plot = (
+        '<c:barChart><c:barDir val="bar"/>' + series("Share", "", num_cache(7, 9)) + "</c:barChart>"
+    )
+
+    assert read_chart(chart_space(plot)).as_table().rows[1:] == [["1", "9"], ["2", "7"]]
 
 
 def test_a_plot_laid_out_automatically_or_relative_to_it_has_no_place() -> None:
