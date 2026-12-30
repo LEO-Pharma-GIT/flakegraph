@@ -92,6 +92,13 @@ export const ASK_STREAM_TIMEOUT_MS = 90 * 60_000;
 // a status repeats at this interval, so no client or proxy between the console
 // and its caller takes a long answer for a dead connection.
 export const ASK_HEARTBEAT_MS = 15_000;
+/**
+ * How long a question waits for its graph before the reply opens. A graph that
+ * cannot be read is refused with a status of its own within this time; one
+ * still being read after it, the first time since a restart, is waited for
+ * inside the stream, because callers give up on a reply that has not begun.
+ */
+export const ASK_OPEN_AFTER_MS = 10_000;
 
 // The shortest search term kept, unless it holds a digit: one letter on its
 // own is an initial, a list marker or what an apostrophe leaves behind
