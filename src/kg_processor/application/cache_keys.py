@@ -108,13 +108,14 @@ _PROVIDER_OCR_CACHE_FIELDS = {
 #     chart does not draw are left out.
 #   builtin_text 12: bars and marks over a slide's calendar table say when they
 #     stand.
+#   builtin_text 13: a chart of horizontal bars lists them from the top, as drawn.
 #   MinerU 2: HTML table blocks rendered as markdown tables with structure.
 #   fallback 1: an Office document the primary read any text from keeps that
 #     reading, however sparse its slides; only one without text goes to the
 #     secondary.
 OCR_PARSER_REVISIONS: dict[str, int] = {
     "fallback": 1,
-    "builtin_text": 12,
+    "builtin_text": 13,
     "mineru_internal": 2,
     "mineru_api": 2,
 }
