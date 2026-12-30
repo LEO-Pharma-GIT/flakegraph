@@ -46,6 +46,31 @@ function awkwardReading(prompt: string) {
       }),
     );
   }
+  if (prompt.includes("Foreign report")) {
+    // A reading of something else altogether: its numbers happen to be the document's, its words are not.
+    return reply(
+      JSON.stringify({
+        facts: [fact("The caller was asked to ring back on 12/12/2025.", "12/12/2025 - caller asked to ring back")],
+        answer: "The caller was asked to ring back on 12/12/2025.",
+        premise_issues: [],
+        relevant: true,
+      }),
+    );
+  }
+  if (prompt.includes("Mixed report")) {
+    // One quote with a typo mended and a line joined, one that is not the document's.
+    return reply(
+      JSON.stringify({
+        facts: [
+          fact("Uptake rose in the north.", "Uptake rose in the north, survey 2025"),
+          fact("The caller was asked to ring back.", "caller asked to ring back"),
+        ],
+        answer: "Uptake rose in the north.",
+        premise_issues: [],
+        relevant: true,
+      }),
+    );
+  }
   if (prompt.includes("Topic report")) {
     // Silent by its verdict, with only a description of what the document is about.
     return reply(JSON.stringify({ facts: [], answer: "The report is about soil.", premise_issues: [], relevant: false }));
@@ -145,7 +170,7 @@ vi.mock("./model", async (importOriginal) => {
 });
 
 process.env.FLAKEGRAPH_ASK_READ_SLOTS = "3";
-const { PER_DOCUMENT_ATTEMPTS, documentContext, fairShares, mergeFindings, passagesShown, readEachDocument, renderFindings, renderStudies, sectionSources, studyFindings, studyFindingsFromOutput, withoutGaps } =
+const { PER_DOCUMENT_ATTEMPTS, documentContext, fairShares, mergeFindings, passagesShown, quoteStated, readEachDocument, renderFindings, renderStudies, sectionSources, studyFindings, studyFindingsFromOutput, withoutGaps } =
   await import("./per-document");
 
 const source = (id: string, name: string, text: string, group: string | null = null) => ({
@@ -266,6 +291,12 @@ describe("readEachDocument under load", () => {
 });
 
 describe("withoutGaps", () => {
+  it("leaves no opening words behind when the rest of the sentence only reports a gap", () => {
+    expect(withoutGaps("Uptake rose. However, the document does not state a price.")).toBe("Uptake rose.");
+    expect(withoutGaps("For the north, the document does not report uptake.")).toBe("");
+    expect(withoutGaps("Yield rose 12%, but the document does not state a price.")).toBe("Yield rose 12%.");
+  });
+
   it("drops sentences that report what the document leaves out and keeps what it states", () => {
     expect(
       withoutGaps("The document does not state last year's yields. It reports that the north field was the wettest. It does not mention pricing."),
@@ -448,6 +479,31 @@ describe("the reader's numbers", () => {
   });
 });
 
+describe("the reader's quotes", () => {
+  it("sets a reading aside, after trying it again, when nothing it quotes is the document's", async () => {
+    const before = prompts.length;
+    const [finding] = await readEachDocument("What did uptake do?", [source("doc_f", "Foreign report", "Uptake rose in the north on 12 December 2025.")]);
+    expect(finding).toMatchObject({ relevant: false, answer: "", facts: [], failure: "the reading quotes nothing the document says" });
+    expect(prompts.length - before).toBe(PER_DOCUMENT_ATTEMPTS);
+  });
+
+  it("drops only the fact whose quote is not the document's", async () => {
+    const [finding] = await readEachDocument("What did uptake do?", [source("doc_x", "Mixed report", "Survey 2025\nUptake rose in the\nnorth.")]);
+    expect(finding?.answer).toBe("Uptake rose in the north.");
+    expect(finding?.facts.map((item) => item.statement)).toEqual(["Uptake rose in the north."]);
+    expect(finding?.unverified).toBe(1);
+  });
+
+  it("compares a quote by its words, in any script", () => {
+    const words = new Set(["yield", "rose", "in", "the", "north", "增", "产", "率"]);
+    expect(quoteStated("Yield ROSE in the south", words)).toBe(true);
+    expect(quoteStated("caller asked to ring back", words)).toBe(false);
+    expect(quoteStated("增产率", words)).toBe(true);
+    expect(quoteStated("北方降雨", words)).toBe(false);
+    expect(quoteStated("n/a", words)).toBe(true);
+  });
+});
+
 describe("renderFindings with aspects, kinds and counts", () => {
   it("lists the question's parts, marks each fact's part and kind, and counts the documents in code", () => {
     const text = renderFindings(
@@ -497,7 +553,7 @@ describe("what a reading keeps", () => {
   });
 
   it("cuts a reading over its bounds to them rather than failing it", async () => {
-    const finding = await read("Long report");
+    const finding = await read("Long report", "Uptake rose in the north. More detail follows here. Every region reported a rise in uptake over the period.");
     expect(finding.failure).toBeUndefined();
     expect(finding.relevant).toBe(true);
     expect(finding.answer.length).toBeLessThanOrEqual(900);

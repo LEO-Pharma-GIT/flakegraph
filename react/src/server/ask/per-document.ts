@@ -373,6 +373,20 @@ export function verifyNumbers(answer: string, known: ReadonlySet<string>): { tex
   return { text: kept.join(" ").trim(), dropped: sentences.length - kept.length };
 }
 
+/** The words of a text as compared: letters and digits in lower case; writing without spaces counts by the character. */
+function wordsIn(text: string): string[] {
+  return text.normalize("NFKC").toLowerCase().match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]|[\p{L}\p{N}]+/gu) ?? [];
+}
+
+/** The share of a quote's words the document must hold: a quote may join two lines or mend a typo, not say something else. */
+const QUOTE_MIN_SHARE = 0.5;
+
+/** Whether a quote's words are the document's; a quote of fewer than three words says too little to tell. */
+export function quoteStated(quote: string, known: ReadonlySet<string>): boolean {
+  const words = wordsIn(quote);
+  return words.length < 3 || words.filter((word) => known.has(word)).length >= words.length * QUOTE_MIN_SHARE;
+}
+
 /** A document's reading cut to half its passages and context, for a second try after a failed one. */
 export function smallerSource(source: PerDocumentSource): PerDocumentSource {
   const limit = source.contextLimit ?? PER_DOCUMENT_CONTEXT_CHAR_LIMIT;
@@ -398,6 +412,7 @@ export function withoutGaps(answer: string): string {
     .map(withoutLeadingGap)
     .filter((sentence) => sentence && !isGap(sentence))
     .map(withoutTrailingGap)
+    .filter(Boolean)
     .join(" ")
     .trim();
 }
@@ -410,12 +425,20 @@ function withoutLeadingGap(sentence: string): string {
   return withoutLeadingGap(rest.charAt(0).toUpperCase() + rest.slice(1));
 }
 
+/** A few words that only open a sentence: "However", "For the north". */
+const OPENING_ONLY =
+  /^(?:however|therefore|thus|also|additionally|for|in|on|at|as|by|from|with|within|regarding|concerning|beyond|apart|while|although|though|since|given)\b/i;
+const OPENING_MAX_WORDS = 6;
+
 /** A sentence without a closing clause that only says what the document leaves out. */
 function withoutTrailingGap(sentence: string): string {
   const match = TRAILING_GAP.exec(sentence);
   if (!match || match.index === 0) return sentence;
   const tail = sentence.slice(match.index + match[0].length);
-  return isGap(tail) ? `${sentence.slice(0, match.index).replace(/[.!?]$/, "")}.` : sentence;
+  if (!isGap(tail)) return sentence;
+  const head = sentence.slice(0, match.index).replace(/[.!?]$/, "");
+  // "However, it does not state X" and "For the north, it does not state X" leave an opening that says nothing alone.
+  return OPENING_ONLY.test(head) && !/\d/.test(head) && wordsIn(head).length <= OPENING_MAX_WORDS ? "" : `${head}.`;
 }
 
 /** Render one document's card and passages within the context bound. */
@@ -755,11 +778,21 @@ async function readOne(
   // the sentence or fact holding it is dropped. So is a fact that only says
   // what the document leaves out.
   const known = numbersIn(context);
+  const knownWords = new Set(wordsIn(context));
+  // Facts whose quotes are not the document's words are not from it. When
+  // every quoted fact is such, neither is the answer: the reading is of
+  // something else, and is tried again like any that failed.
+  const quoted = output.facts.filter((fact) => fact.quote.trim().length > 0);
+  if (quoted.length > 0 && quoted.every((fact) => !quoteStated(fact.quote, knownWords))) {
+    return { ...base, relevant: false, answer: "", facts: [], failure: "the reading quotes nothing the document says" };
+  }
   const answer = verifyNumbers(withoutGaps(output.answer), known);
   const stated = output.facts
     .map((fact) => ({ ...fact, statement: withoutGaps(fact.statement) }))
     .filter((fact) => fact.statement.length > 0);
-  const facts = stated.filter((fact) => [...numbersIn(fact.statement)].every((number) => known.has(number)));
+  const facts = stated.filter(
+    (fact) => quoteStated(fact.quote, knownWords) && [...numbersIn(fact.statement)].every((number) => known.has(number)),
+  );
   // The reader's verdict decides whether the document bears on the question:
   // facts listed under a "silent" verdict are what the document says near the
   // question, not on it - of 151 such readings on a market-research benchmark,
