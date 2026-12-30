@@ -68,6 +68,9 @@ _MIN_LINE_CHARACTERS = 9
 _TEMPERATURES = (0.0, 0.3, 0.6)
 _REPEATING_CHARACTERS = 400
 _REPEATING_SHARE = 0.12
+# A whole sentence still in the quotation marks of the reply's list. One that opens and
+# closes with a quoted word of its own has marks inside and no comma after them.
+_QUOTED_ITEM_RE = re.compile(r'^\s*"(?:([^"]*)"|(.*)",)\s*$')
 _NO_STATEMENT_RE = re.compile(
     r"[\W_]*(?:subject|shown_by|lines)\W*:|not shown\W*$"
     r"|(?:the|this) (?:page|slide)(?:'s)?(?: title| heading)? is (?:about|titled|headed)\b",
@@ -271,7 +274,10 @@ def _clean_lines(lines: list[str]) -> list[str]:
     is about, which the subject does, are no statements of the page.
     """
 
-    cleaned = (" ".join(_LIST_MARK_RE.sub("", line).split()) for line in lines)
+    cleaned = (
+        " ".join(_LIST_MARK_RE.sub("", _QUOTED_ITEM_RE.sub(r"\1\2", line)).split())
+        for line in lines
+    )
     return [
         line
         for line in cleaned

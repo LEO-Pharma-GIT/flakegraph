@@ -160,6 +160,8 @@ def test_pieces_of_the_reply_and_lines_about_the_page_itself_are_not_kept() -> N
         '"subject": "North orchards",',
         "The page is about the harvest of the northern orchards.",
         "Not shown.",
+        '"The plum row carries the note "ripe in June".",',
+        '"North slope" is the older name of what is now "Hill side"',
         "The pear bar runs along the row of the northern slope.",
     ]
     updated, _report = read_pages(
@@ -169,7 +171,11 @@ def test_pieces_of_the_reply_and_lines_about_the_page_itself_are_not_kept() -> N
         rendered=_Pages(1),
     )
 
-    assert updated.pages[0].blocks[-1].text == f"{PAGE_READING_HEADING}\n{lines[-1]}"
+    assert updated.pages[0].blocks[-1].text.split("\n") == [
+        PAGE_READING_HEADING,
+        'The plum row carries the note "ripe in June".',
+        *lines[-2:],
+    ]
 
 
 def test_the_page_goes_along_as_picture_places_charts_and_earlier_headings() -> None:
