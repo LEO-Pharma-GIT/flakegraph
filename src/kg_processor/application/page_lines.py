@@ -11,8 +11,11 @@ is kept:
 - a line that restates one of the page's charts or tables gives way to the
   file's own values, under the name the reading gives them where the file has
   none;
-- a line that dates what the parser has dated from a calendar's columns is left
+- a line that dates what the parser has dated from a calendar's columns, or that
+  gives a date only the place of a marker under a time axis could give, is left
   out;
+- the long form a reading gives an abbreviation is taken out unless the document
+  gives it;
 - a country that a document in English never mentions, most often a flag taken
   for another one, is not taken from a picture.
 """
@@ -92,7 +95,9 @@ _LOOKS = (
 )
 _CHART_WORDS = frozenset(_LOOKS.split())
 
-LeftOut = Literal["already_said", "restates_table", "dated_by_parser", "place_not_in_document"]
+LeftOut = Literal[
+    "already_said", "restates_table", "dated_by_parser", "dated_by_eye", "place_not_in_document"
+]
 
 
 @dataclass
@@ -121,9 +126,15 @@ def keep_what_adds(
     entries = _calendar_entries(text)
     tables = _page_tables(page)
     said = [set(_words(line)) for line in text.splitlines() if line.strip()]
-    for line in dict.fromkeys(lines):
+    printed = _periods(text) if _has_time_axis(text) else None
+    written = _spaced(document_text)
+    for read in dict.fromkeys(lines):
+        line = _without_guessed_forms(read, written)
         if _dates_an_entry(line, entries):
             kept.left_out["dated_by_parser"] += 1
+            continue
+        if printed is not None and _dates_by_eye(line, printed):
+            kept.left_out["dated_by_eye"] += 1
             continue
         placed = _without_places(line, mistaken)
         if placed is None:
@@ -248,6 +259,133 @@ def _dates_an_entry(line: str, entries: list[set[str]]) -> bool:
         return False
     words = set(_words(line))
     return any(len(entry & words) >= _ENTRY_SHARE * len(entry) for entry in entries)
+
+
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_MONTH = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+    r"|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"
+)
+_PART = r"(?:[qh][1-4]|[1-4][qh])"
+_YEAR = r"(?:(?:19|20)\d\d|['\u2019]?\d\d)"
+_LONG_YEAR = r"(?:19|20)\d\d"
+_PERIOD_RE = re.compile(
+    rf"(?<![^\W_])(?P<part>{_MONTH}|{_PART})"
+    rf"(?:[ ,/-]*(?:\d{{1,2}}(?:st|nd|rd|th)?,? +)?(?:of )?(?P<year>{_YEAR}))?(?![^\W_])"
+    rf"|(?<![^\W_])(?P<first_year>{_LONG_YEAR})[ /-]+(?P<then>{_MONTH}|{_PART})(?![^\W_])",
+    re.I,
+)
+_NUMERIC_DATE_RE = re.compile(
+    rf"(?<!\d)(?:\d{{1,2}}[./-])?(?P<month>\d{{1,2}})[./ -](?P<year>{_LONG_YEAR})(?!\d)"
+    rf"|(?<!\d)(?P<first_year>{_LONG_YEAR})[./-](?P<then>\d{{1,2}})(?!\d)"
+)
+_AXIS_LABEL_RE = re.compile(rf"(?:{_MONTH}|{_PART}|{_LONG_YEAR})(?:[ '\u2019/-]*\d{{2,4}})?", re.I)
+# So many months, quarters or years standing alone head a time axis.
+_FEWEST_AXIS_LABELS = 4
+# A line with this many values reads a series over time, whose dates are its labels.
+_SERIES_VALUES = 3
+
+_Period = tuple[str, str]
+
+
+def _period(part: str, year: str | None) -> _Period:
+    """A month, quarter or half and its year, written one way."""
+
+    name = part.lower().strip(".")
+    known = name[:3] if name[:3] in _MONTHS else "".join(sorted(name, reverse=True))
+    return known, (year or "").strip("'\u2019")[-2:]
+
+
+def _periods(text: str) -> set[_Period]:
+    """The months, quarters and halves a text prints, each with its year where it has one."""
+
+    found = set()
+    for line in re.split(r"[\n|]", text):
+        for match in _PERIOD_RE.finditer(line):
+            if match["part"]:
+                found.add(_period(match["part"], match["year"]))
+            else:
+                found.add(_period(match["then"], match["first_year"]))
+        for match in _NUMERIC_DATE_RE.finditer(line):
+            month = int(match["month"] or match["then"])
+            if 1 <= month <= len(_MONTHS):
+                found.add((_MONTHS[month - 1], (match["year"] or match["first_year"])[-2:]))
+    return found
+
+
+def _has_time_axis(text: str) -> bool:
+    """Whether months, quarters or years stand alone on the page, as they head a time axis."""
+
+    labels: list[str] = []
+    for cell in re.split(r"[\n|]", text):
+        rest = _AXIS_LABEL_RE.sub(" ", cell)
+        if cell.strip() and not rest.strip(" ,/-"):
+            labels.extend(match.group().lower() for match in _AXIS_LABEL_RE.finditer(cell))
+    return len(labels) >= _FEWEST_AXIS_LABELS
+
+
+def _dates_by_eye(line: str, printed: set[_Period]) -> bool:
+    """Whether a line gives a date the page prints nowhere, so read off a marker's place."""
+
+    read = {
+        _period(match["part"] or match["then"], match["year"] or match["first_year"])
+        for match in _PERIOD_RE.finditer(line)
+        # "may" is a verb more often than a month without its year.
+        if not (match["part"] and match["part"] == "may" and not match["year"])
+    }
+    if not read or all(period[1] and period in printed for period in read):
+        return False
+    values = _NUMBER_RE.findall(_PERIOD_RE.sub(" ", _NOT_VALUES_RE.sub(" ", line)))
+    return len(values) < _SERIES_VALUES
+
+
+# --- abbreviations ------------------------------------------------------------
+
+_SHORT = r"[A-Z][A-Z0-9&/-]{1,7}"
+_SHORT_THEN_LONG_RE = re.compile(rf"(?<![^\W_])(?P<short>{_SHORT})s? \((?P<long>[^()\d]{{5,80}})\)")
+_LONG_THEN_SHORT_RE = re.compile(
+    rf"(?P<before>(?:[^\W\d_][\w'\u2019-]* ){{1,7}}[^\W\d_][\w'\u2019-]*) \((?P<short>{_SHORT})s?\)"
+)
+# The share of an abbreviation's letters that must open a word of its long form.
+_SPELLED_SHARE = 0.6
+
+
+def _spaced(text: str) -> str:
+    """A text as its words alone, so that a phrase is found however it is written."""
+
+    return f" {' '.join(re.findall(r'[^\W_]+', text.lower()))} "
+
+
+def _without_guessed_forms(line: str, document: str) -> str:
+    """A line without the long forms that its document never gives an abbreviation.
+
+    A model spells one out from what it knows, and the guess reads as the page's.
+    """
+
+    def short_first(found: re.Match[str]) -> str:
+        guessed = _spells(found["long"], found["short"]) and _spaced(found["long"]) not in document
+        return found["short"] if guessed else found.group()
+
+    def long_first(found: re.Match[str]) -> str:
+        words = found["before"].split(" ")
+        # The nearest words that spell it: those before them only lead up to it.
+        for first in range(len(words) - 2, max(0, len(words) - len(found["short"]) - 2) - 1, -1):
+            form = " ".join(words[first:])
+            if _spells(form, found["short"]):
+                if _spaced(form) in document:
+                    return found.group()
+                return " ".join([*words[:first], found["short"]])
+        return found.group()
+
+    return _LONG_THEN_SHORT_RE.sub(long_first, _SHORT_THEN_LONG_RE.sub(short_first, line))
+
+
+def _spells(form: str, short: str) -> bool:
+    initials = [word[0] for word in re.findall(r"[^\W_]+", form.lower())]
+    letters = re.findall(r"[a-z0-9]", short.lower())
+    if len(initials) < 2 or not letters or initials[0] != letters[0]:  # noqa: PLR2004
+        return False
+    return sum(letter in initials for letter in letters) >= _SPELLED_SHARE * len(letters)
 
 
 # --- charts and tables --------------------------------------------------------

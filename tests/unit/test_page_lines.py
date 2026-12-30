@@ -180,6 +180,44 @@ def test_what_the_parser_dated_from_a_calendar_is_not_dated_again() -> None:
     assert kept.left_out == {"dated_by_parser": 1}
 
 
+def test_a_date_told_only_by_a_markers_place_is_not_kept() -> None:
+    page = _page(
+        "Ferry trials\n| 2031 | 2031 | 2032 | 2032 |\n| H1 | H2 | H1 | H2 |\n"
+        "Harbour survey, reported 14 March 2032\nSlope test"
+    )
+
+    kept = _keep(
+        page,
+        "The slope test runs from H2 2031 to H1 2032 on the northern slope.",
+        "The report on the harbour survey is due in Mar 2032 for all three ferries.",
+        "The slope test stands in the row of the northern slope.",
+        "Passengers rose from 410 in H1 2031 to 520 in H2 2031 and 610 in H1 2032.",
+    )
+
+    assert kept.left_out["dated_by_eye"] == 1
+    assert len(kept.lines) == 3
+    # Without a row of dates there is no place to read one from: the year is in the heading.
+    plain = _page("Plan for 2032\nHarvest starts in June")
+    assert _keep(plain, "The harvest of the plan starts in June 2032 on every slope.").lines
+
+
+def test_a_long_form_the_document_never_gives_is_taken_out() -> None:
+    page = _page("QRS up 12%\nWater board (WB) approval pending")
+
+    kept = _keep(
+        page,
+        "The growers rate the quick response scheme (QRS) higher than in spring.",
+        "The QRS (Quiet River Survey) reached every orchard on the slope.",
+        "The plan waits for the water board (WB) and its spring meeting.",
+    )
+
+    assert kept.lines == [
+        "The growers rate the QRS higher than in spring.",
+        "The QRS reached every orchard on the slope.",
+        "The plan waits for the water board (WB) and its spring meeting.",
+    ]
+
+
 def test_a_subject_is_kept_only_when_nothing_else_says_it() -> None:
     page = _page("Yield by season", sections=["Island orchards"])
 

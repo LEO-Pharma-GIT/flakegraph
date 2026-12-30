@@ -4,7 +4,7 @@ Fill subject on every page: the country, market, product, group or study the pag
 
 Fill lines with one plain sentence each, complete on its own, naming the product, place, group, wave or date and the unit it is about. Cover, where the page has them:
 - charts and tables: every printed value with the label, group, wave or colour it belongs to; one sentence per bar, line, row or column with all its values, and the title or question of the chart it stands in. A column or row headed by a logo or picture is named by what that shows.
-- timelines and plans: each activity with its month or period. Find the date a marker, dashed line or bar stands at by comparing its left and right edges with the left and right edges of the dates in the header, not from where its caption is written. For a bar give the month it starts and the month it ends.
+- timelines and plans: each activity with its status and the group it stands in, and its date only when the date is printed with it. Where only the place of a marker or bar under a row of dates would tell the date, name the activity without one.
 - ticks, symbols and colours: what the legend says each stands for, and which items carry it.
 - boxes, columns, arrows and flags: which items stand together, under which heading, and which text belongs to which. When the page is about one place, product or group that only a flag, logo or tag shows, say so.
 
@@ -13,6 +13,7 @@ Rules:
 - A column, line or group of values without a heading or legend stays unnamed: say that its meaning is not given, or leave it out; never guess what it measures.
 - When a point or segment has no printed number, leave it out and do not move the other values to fill its place; tell segments apart by their colour in the legend.
 - When the page marks its values as an example, a template, a placeholder or a draft, say so in every sentence that gives one of them.
+- Call a number what the page calls it - a score, a rank, a mean, a change since an earlier date. A second number in brackets or beside a value is an increase, a decrease or an earlier value only when the page or its legend says so; otherwise give it as printed.
 - Say what a percentage is a share of in the page's own words; when the page does not say, do not add it.
 - Name a place, product or company from a flag or logo only when you recognise it for certain. Never spell out an abbreviation the page does not explain.
 - Do not describe looks: no positions, shapes, logos in corners, page numbers, footers or colours without meaning.

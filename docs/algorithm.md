@@ -797,9 +797,12 @@ why, and so does its `ocr` event in the run's trace. A picture that cannot be re
 
 With `ocr.read_pages`, on by default, each page of a slide deck or PDF is then also read as
 a picture, for what its text does not say: which column a value stands under,
-which date a marker on a timeline stands at, which group a colour is, which
-country a flag says the page is about. LibreOffice turns a deck into a PDF,
-hidden slides included and films left out, and PDFium draws each page
+which group a colour is, which row of a plan an activity stands in, which
+country a flag says the page is about. A date is kept only where the page
+prints it: one told by nothing but a marker's place under a row of months is
+read wrong too often. The long form of an abbreviation, too, is kept only where
+the document gives it. LibreOffice turns a deck into a PDF, hidden slides
+included and films left out, and PDFium draws each page
 `ocr.page_max_side_px` long on its longest side when its turn comes. The page
 goes to the graph's model (or `ocr.page_model`), which must read images, with
 its text and where each line of it stands, the data of its charts, the part of

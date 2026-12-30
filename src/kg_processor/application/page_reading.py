@@ -68,6 +68,11 @@ _MIN_LINE_CHARACTERS = 9
 _TEMPERATURES = (0.0, 0.3, 0.6)
 _REPEATING_CHARACTERS = 400
 _REPEATING_SHARE = 0.12
+_NO_STATEMENT_RE = re.compile(
+    r"[\W_]*(?:subject|shown_by|lines)\W*:|not shown\W*$"
+    r"|(?:the|this) (?:page|slide)(?:'s)?(?: title| heading)? is (?:about|titled|headed)\b",
+    re.I,
+)
 _LIST_MARK_RE = re.compile(r"^\s*(?:[-*•#]+|\d+[.)])\s+")
 
 Outcome = Literal["read", "cached", "failed", "unusable", "rejected"]
@@ -260,10 +265,18 @@ def _repeats_itself(reading: PageReading) -> bool:
 
 
 def _clean_lines(lines: list[str]) -> list[str]:
-    """Each sentence on one line of its own, without a list's marks."""
+    """Each sentence on one line of its own, without a list's marks.
+
+    A piece of the reply's own format, and a line that only says what the page
+    is about, which the subject does, are no statements of the page.
+    """
 
     cleaned = (" ".join(_LIST_MARK_RE.sub("", line).split()) for line in lines)
-    return [line for line in cleaned if len(line) >= _MIN_LINE_CHARACTERS]
+    return [
+        line
+        for line in cleaned
+        if len(line) >= _MIN_LINE_CHARACTERS and not _NO_STATEMENT_RE.match(line)
+    ]
 
 
 def _with_reading(page: ParsedPage, kept: KeptReading, file_id: str) -> ParsedPage:
