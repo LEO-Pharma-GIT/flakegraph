@@ -104,13 +104,15 @@ _PROVIDER_OCR_CACHE_FIELDS = {
 #     columns drop; labels above and on a chart of bars name its unnamed
 #     series and mark its values; scatter x values keep their number format
 #     and points coloured apart say their colour and legend group.
+#   builtin_text 11: a picture kept only as SVG is a picture; scatter points a
+#     chart does not draw are left out.
 #   MinerU 2: HTML table blocks rendered as markdown tables with structure.
 #   fallback 1: an Office document the primary read any text from keeps that
 #     reading, however sparse its slides; only one without text goes to the
 #     secondary.
 OCR_PARSER_REVISIONS: dict[str, int] = {
     "fallback": 1,
-    "builtin_text": 10,
+    "builtin_text": 11,
     "mineru_internal": 2,
     "mineru_api": 2,
 }

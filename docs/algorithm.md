@@ -772,9 +772,9 @@ quote can cite.
 With `ocr.read_figures` on, the pictures a document holds are read after
 parsing by the graph's model (or `ocr.figure_model`), which must read images:
 what a chart in a picture plots, the text of a screenshot, what a diagram
-shows. Pictures are chosen first. One in a format nothing here turns into one an image model decodes (SVG, and
+shows. Pictures are chosen first. One in a format nothing here turns into one an image model decodes (SVG and
 the Windows metafiles EMF and WMF on a worker without LibreOffice, which draws
-them), one smaller than `ocr.figure_min_side_px` or
+them), an SVG that refers to anything outside itself, one smaller than `ocr.figure_min_side_px` or
 `ocr.figure_min_bytes`, one larger than `ocr.figure_max_bytes`, one on
 `ocr.figure_repeat_limit` or more pages of the document (its template: a logo,
 a footer band) unless it is at least `ocr.figure_repeat_min_pixels` large, and a repeat of bytes already chosen are skipped, and at most

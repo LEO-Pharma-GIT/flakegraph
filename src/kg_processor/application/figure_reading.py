@@ -67,8 +67,8 @@ FIGURE_KINDS: tuple[FigureKind, ...] = (
     "other",
 )
 CHART_TYPES = ("bar", "line", "pie", "doughnut", "area", "scatter", "bubble", "radar", "other")
-# Formats that can be sent: those Pillow decodes, and the Windows metafiles the
-# parser draws when the worker has LibreOffice. SVG is drawn by nothing here.
+# Formats that can be sent: those Pillow decodes, and the Windows metafiles and
+# SVG drawings the parser draws when the worker has LibreOffice.
 READABLE_MEDIA_TYPES = frozenset(
     {
         "image/png",
@@ -81,6 +81,7 @@ READABLE_MEDIA_TYPES = frozenset(
         "image/emf",
         "image/x-wmf",
         "image/wmf",
+        "image/svg+xml",
     }
 )
 _SENT_MEDIA_TYPE = "image/png"

@@ -1,4 +1,4 @@
-"""Windows metafiles in Office files are drawn as PNG before a model reads them."""
+"""Vector pictures in Office files are drawn as PNG before a model reads them."""
 
 from __future__ import annotations
 
@@ -124,3 +124,95 @@ def test_a_real_metafile_is_drawn_by_libreoffice() -> None:
         assert drawn.width > drawn.height
         centre = drawn.convert("L").getpixel((drawn.width // 2, drawn.height // 2))
     assert centre == 0
+
+
+SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="20"'
+    b' height="10"><defs><path id="p" d="M0 0h9v9z"/></defs><use xlink:href="#p"/>'
+    b'<rect width="9" height="9" fill="url(#g)"/><image href="data:image/png;base64,AA=="/></svg>'
+)
+
+
+def test_a_picture_kept_only_as_svg_is_read_and_drawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alone = (
+        "<a:blip><a:extLst><a:ext uri='{96DAC541-7B7A-43D3-8B79-37D633B846F1}'>"
+        "<asvg:svgBlip xmlns:asvg='http://schemas.microsoft.com/office/drawing/2016/SVG/main'"
+        " r:embed='rIdImg'/></a:ext></a:extLst></a:blip>"
+    )
+    path = tmp_path / "deck.pptx"
+    write_pptx(
+        path,
+        [
+            (
+                picture().replace('<a:blip r:embed="rIdImg"/>', alone),
+                [("rIdImg", "image", "../media/image1.svg")],
+            )
+        ],
+        parts={"ppt/media/image1.svg": SVG},
+    )
+    file = InputFile(
+        id="file_deck",
+        path=path,
+        source_uri=path.as_uri(),
+        checksum="deck",
+        mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        size_bytes=path.stat().st_size,
+    )
+    (asset,) = BuiltinTextOcrProvider().parse(file, OcrOptions()).assets
+    assert asset.metadata["content_type"] == "image/svg+xml"
+
+    monkeypatch.setenv(SOFFICE_ENV, str(fake_soffice(tmp_path)))
+    assert BuiltinTextOcrProvider().read_picture(file, asset).startswith(b"\x89PNG")
+    assert (tmp_path / "soffice.log").read_text().strip().endswith("picture.svg")
+
+
+@pytest.mark.parametrize(
+    "outside",
+    [
+        SVG.replace(b"#p", b"file:///etc/hosts"),
+        SVG.replace(b"#p", b" http://example.test/a.svg"),
+        SVG.replace(b"url(#g)", b"url( 'https://example.test/g')"),
+        SVG.replace(b"image/png;base64", b"image/svg+xml;base64"),
+        SVG.replace(b"<defs>", b"<style>@import 'a.css';</style><defs>"),
+        b'<!DOCTYPE svg [<!ENTITY a SYSTEM "file:///etc/hosts">]>' + SVG,
+        SVG.decode().encode("utf-16"),
+        b"\x1f\x8b" + SVG,
+    ],
+)
+def test_an_svg_that_refers_outside_itself_is_never_drawn(
+    outside: bytes, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(SOFFICE_ENV, str(fake_soffice(tmp_path)))
+    with pytest.raises(UnreadablePictureError, match="outside itself"):
+        drawn_picture(outside, "image/svg+xml")
+    assert not (tmp_path / "soffice.log").exists()
+
+
+@pytest.mark.parametrize(
+    ("view_box", "size"),
+    [
+        (b"0 0 40 10", ("2000", "500")),
+        (b"-5,-5,10,20", ("1000", "2000")),
+        (b"0 0 0 0", ("2000", "2000")),
+    ],
+)
+def test_an_svg_is_drawn_in_its_own_proportions(
+    view_box: bytes, size: tuple[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(SOFFICE_ENV, str(fake_soffice(tmp_path)))
+    drawn_picture(SVG.replace(b"<svg ", b'<svg viewBox="' + view_box + b'" '), "image/svg+xml")
+    call = (tmp_path / "soffice.log").read_text()
+    assert f'"PixelWidth":{{"type":"long","value":"{size[0]}"}}' in call
+    assert f'"PixelHeight":{{"type":"long","value":"{size[1]}"}}' in call
+
+
+def test_a_drawing_that_shows_nothing_on_white_is_not_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = fake_soffice(tmp_path)
+    Image.new("RGB", (60, 80), "white").save(tmp_path / "page.png")
+    monkeypatch.setenv(SOFFICE_ENV, str(script))
+    with pytest.raises(UnreadablePictureError, match="nothing shows"):
+        drawn_picture(SVG, "image/svg+xml")

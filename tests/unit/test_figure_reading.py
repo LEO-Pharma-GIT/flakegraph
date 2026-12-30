@@ -113,12 +113,12 @@ class _Reader:
         return StructuredCompletionResult(payload=reply)
 
 
-def test_small_vector_repeated_and_duplicate_pictures_are_not_read() -> None:
+def test_small_undecodable_repeated_and_duplicate_pictures_are_not_read() -> None:
     document = _document(
         [
             _asset("chart", 1, "a"),
             _asset("icon", 1, "b", width_px=32, height_px=32),
-            _asset("vector", 2, "c", content_type="image/svg+xml"),
+            _asset("photo", 2, "c", content_type="image/vnd.ms-photo"),
             _asset("logo1", 1, "d"),
             _asset("logo2", 2, "d"),
             _asset("logo3", 3, "d"),
