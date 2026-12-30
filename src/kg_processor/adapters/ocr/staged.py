@@ -15,10 +15,18 @@ import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 
 from kg_processor.domain.documents import InputFile, ParsedAsset, ParsedDocument
-from kg_processor.ports.ocr import OcrOptions, OcrProvider, PictureSource
+from kg_processor.ports.ocr import (
+    OcrOptions,
+    OcrProvider,
+    PagesNotRenderedError,
+    PageSource,
+    PictureSource,
+    RenderedPages,
+)
 
 # A document is parsed and then its pictures are read, while other workers'
 # documents may be in between; the copies of this many recent files are kept.
@@ -53,6 +61,15 @@ class StagedFileOcr:
         if not isinstance(self.provider, PictureSource):
             raise ValueError(f"{type(self.provider).__name__} cannot return pictures")
         return self.provider.read_picture(self._local(file), asset)
+
+    def rendered_pages(
+        self, file: InputFile, max_side_px: int
+    ) -> AbstractContextManager[RenderedPages]:
+        """Draw the pages of the same local copy."""
+
+        if not isinstance(self.provider, PageSource):
+            raise PagesNotRenderedError("parser_cannot_draw_pages")
+        return self.provider.rendered_pages(self._local(file), max_side_px)
 
     def close(self) -> None:
         """Remove every local copy and release the wrapped parser."""
