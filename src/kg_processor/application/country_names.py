@@ -12,6 +12,8 @@ name where it differs.
 
 from __future__ import annotations
 
+import re
+
 # (two-letter code, three-letter code, English name, other spellings...)
 _COUNTRIES: tuple[tuple[str, ...], ...] = (
     ("AR", "ARG", "Argentina"),
@@ -78,6 +80,69 @@ _COUNTRIES: tuple[tuple[str, ...], ...] = (
     ("ZA", "ZAF", "South Africa"),
 )
 
+# What a country's people and things are called, which names it as well.
+_ADJECTIVES = {
+    "AE": "Emirati",
+    "AR": "Argentinian",
+    "AT": "Austrian",
+    "AU": "Australian",
+    "BE": "Belgian",
+    "BG": "Bulgarian",
+    "BR": "Brazilian",
+    "CA": "Canadian",
+    "CH": "Swiss",
+    "CL": "Chilean",
+    "CN": "Chinese",
+    "CO": "Colombian",
+    "CY": "Cypriot",
+    "CZ": "Czech",
+    "DE": "German",
+    "DK": "Danish",
+    "EE": "Estonian",
+    "EG": "Egyptian",
+    "ES": "Spanish",
+    "FI": "Finnish",
+    "FR": "French",
+    "GB": "British",
+    "GR": "Greek",
+    "HR": "Croatian",
+    "HU": "Hungarian",
+    "ID": "Indonesian",
+    "IE": "Irish",
+    "IL": "Israeli",
+    "IN": "Indian",
+    "IS": "Icelandic",
+    "IT": "Italian",
+    "JP": "Japanese",
+    "KR": "Korean",
+    "KW": "Kuwaiti",
+    "LT": "Lithuanian",
+    "LV": "Latvian",
+    "MT": "Maltese",
+    "MX": "Mexican",
+    "MY": "Malaysian",
+    "NL": "Dutch",
+    "NO": "Norwegian",
+    "PL": "Polish",
+    "PT": "Portuguese",
+    "QA": "Qatari",
+    "RO": "Romanian",
+    "RS": "Serbian",
+    "RU": "Russian",
+    "SA": "Saudi",
+    "SE": "Swedish",
+    "SI": "Slovenian",
+    "SK": "Slovak",
+    "TH": "Thai",
+    "TR": "Turkish",
+    "TW": "Taiwanese",
+    "US": "American",
+    "VN": "Vietnamese",
+    "ZA": "South African",
+}
+# A spelling this short is an abbreviation, which other words share.
+_LONGEST_ABBREVIATION = 4
+
 _KEYS: dict[str, str] = {
     spelling.casefold(): names[0] for names in _COUNTRIES for spelling in names
 }
@@ -87,3 +152,41 @@ def country_key(text: str) -> str | None:
     """The country a text names, as its two-letter ISO code; None when it names none."""
 
     return _KEYS.get(" ".join(text.split()).casefold())
+
+
+def countries_named(text: str) -> dict[str, list[str]]:
+    """The countries a text names in words: each one's code, with the spellings used.
+
+    Abbreviations are left out, since "US" or "IN" may be another word.
+    """
+
+    named: dict[str, list[str]] = {}
+    for names in _COUNTRIES:
+        found = [
+            name
+            for name in names[2:]
+            if (name == names[2] or len(name) > _LONGEST_ABBREVIATION) and _stands_in(name, text)
+        ]
+        if found:
+            named[names[0]] = found
+    return named
+
+
+def mentions_country(text: str, code: str) -> bool:
+    """Whether a text mentions a country in any way: a name, its code or its adjective."""
+
+    names = next(names for names in _COUNTRIES if names[0] == code)
+    adjective = _ADJECTIVES.get(code)
+    if adjective and _stands_in(adjective, text, re.IGNORECASE):
+        return True
+    return any(
+        # File names set a code off with underscores and digits: "harvest_FR2".
+        re.search(rf"(?<![A-Za-z]){re.escape(name)}(?![A-Za-z])", text) is not None
+        if len(name) <= _LONGEST_ABBREVIATION
+        else _stands_in(name, text, re.IGNORECASE)
+        for name in names
+    )
+
+
+def _stands_in(name: str, text: str, flags: int = 0) -> bool:
+    return re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text, flags) is not None
