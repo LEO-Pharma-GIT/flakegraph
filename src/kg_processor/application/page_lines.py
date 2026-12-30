@@ -343,7 +343,7 @@ def _number(text: str) -> float | None:
 
 
 def _printed_number(cell: str) -> float | None:
-    """The number a cell prints, which marks may follow ("45% B"); None for other text."""
+    """The number a cell prints, which marks may follow ("12 *"); None for other text."""
 
     found = _NUMBER_RE.match(cell.strip())
     if found is None or any(character.isdigit() for character in cell.strip()[found.end() :]):
