@@ -49,9 +49,9 @@ ARG KG_INSTALL_MINERU=true
 ARG KG_INSTALL_TESSERACT=false
 # Legacy binary PowerPoint decks (.ppt) are read through a LibreOffice
 # conversion to .pptx, and it draws the Windows metafiles (EMF, WMF) that
-# `ocr.read_figures` reads. Off by default: LibreOffice adds about 190 MB, and
-# a worker without it fails a .ppt with a reason that says so and leaves
-# metafiles unread.
+# `ocr.read_figures` reads and the slides that `ocr.read_pages` does. Off by
+# default: LibreOffice adds about 190 MB, and a worker without it fails a .ppt
+# with a reason that says so and leaves metafiles and slides unread as pictures.
 ARG KG_INSTALL_LIBREOFFICE=false
 ARG KG_INSTALL_LOCAL_EMBEDDINGS=true
 ARG KG_INSTALL_GLINER=false

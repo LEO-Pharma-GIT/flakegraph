@@ -330,6 +330,22 @@ class OcrSettings(_SettingsModel):
     # picture is optional, and the run's own model timeout (often an hour)
     # would hold its whole document.
     figure_timeout_seconds: int = Field(default=300, gt=0)
+    # Each page of a deck or PDF read as a picture by a model that sees images,
+    # for what its text does not say: which column a value stands under, which
+    # date a marker stands at, what a flag says the page is about. Off by
+    # default - it costs a call per page, and a deck needs LibreOffice on the
+    # worker. The model is the graph's own unless `page_model` names one.
+    read_pages: bool = False
+    page_model: str | None = None
+    page_max_per_document: int = Field(default=500, ge=0)
+    # A page is drawn this long on its longest side: small print and thin
+    # marks must still be told apart, so larger than a picture within it.
+    page_max_side_px: int = Field(default=2880, ge=256)
+    page_max_output_tokens: int = Field(default=4096, gt=0)
+    # Pages read at once for one document, and how long one may take, are the
+    # deployment's business, as they are for its pictures.
+    page_parallelism: int = Field(default=8, gt=0)
+    page_timeout_seconds: int = Field(default=600, gt=0)
 
     def consumption_model(self, provider: str | None = None) -> str:
         """Return the name document parsing should be billed under.

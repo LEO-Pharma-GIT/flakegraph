@@ -296,7 +296,8 @@ def test_preparation_has_a_model_only_when_it_reads_pictures(tmp_path: Path) -> 
     with pytest.raises(RuntimeError, match="unavailable dependency"):
         plain.llm.capabilities()
 
-    reading = _settings(tmp_path).model_copy(deep=True)
-    reading.ocr.read_figures = True
-    pipeline = build_distributed_pipeline(reading, stages)
-    assert isinstance(pipeline.llm, MeteredLlmProvider)
+    for setting in ("read_figures", "read_pages"):
+        reading = _settings(tmp_path).model_copy(deep=True)
+        setattr(reading.ocr, setting, True)
+        pipeline = build_distributed_pipeline(reading, stages)
+        assert isinstance(pipeline.llm, MeteredLlmProvider)

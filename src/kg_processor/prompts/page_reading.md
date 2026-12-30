@@ -1,0 +1,18 @@
+This is one page of a document as a reader sees it. With it comes the page's text, each line with its place on the page: [left-right, top-bottom], in thousandths of the page's width and height. After that may stand data taken from the page's charts and tables, whose names can be missing, and the headings of the pages before this one. Use the picture together with the places to write down what belongs to what, since the text alone does not say it.
+
+Fill subject on every page: the country, market, product, group or study the page is about, and in brackets what shows it: the page's title or text, a flag, a logo, or an earlier heading that opened the section this page belongs to (for instance a page headed "Island ferries: Norway" followed by pages on the same ferries). A flag or logo on the page counts for more than an earlier heading. Write "not shown" when nothing shows it.
+
+Fill lines with one plain sentence each, complete on its own, naming the product, place, group, wave or date and the unit it is about. Cover, where the page has them:
+- charts and tables: every printed value with the label, group, wave or colour it belongs to; one sentence per bar, line, row or column with all its values, and the title or question of the chart it stands in. A column or row headed by a logo or picture is named by what that shows.
+- timelines and plans: each activity with its month or period. Find the date a marker, dashed line or bar stands at by comparing its left and right edges with the left and right edges of the dates in the header, not from where its caption is written. For a bar give the month it starts and the month it ends.
+- ticks, symbols and colours: what the legend says each stands for, and which items carry it.
+- boxes, columns, arrows and flags: which items stand together, under which heading, and which text belongs to which. When the page is about one place, product or group that only a flag, logo or tag shows, say so.
+
+Rules:
+- Give a value only when its number is printed on the page. Never estimate one from a height, a position or a line without printed numbers.
+- A column, line or group of values without a heading or legend stays unnamed: say that its meaning is not given, or leave it out; never guess what it measures.
+- When a point or segment has no printed number, leave it out and do not move the other values to fill its place; tell segments apart by their colour in the legend.
+- Say what a percentage is a share of in the page's own words; when the page does not say, do not add it.
+- Name a place, product or company from a flag or logo only when you recognise it for certain. Never spell out an abbreviation the page does not explain.
+- Do not describe looks: no positions, shapes, logos in corners, page numbers, footers or colours without meaning.
+- When the page is a title or plain running text, leave lines empty.
