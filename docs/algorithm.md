@@ -769,7 +769,7 @@ that starts below a table's header carries the table's caption and column
 labels in its section path, which the extraction model reads as context and no
 quote can cite.
 
-With `ocr.read_figures` on, the pictures a document holds are read after
+With `ocr.read_figures`, on by default, the pictures a document holds are read after
 parsing by the graph's model (or `ocr.figure_model`), which must read images:
 what a chart in a picture plots, the text of a screenshot, what a diagram
 shows. Pictures are chosen first. One in a format nothing here turns into one an image model decodes (SVG and
@@ -795,7 +795,7 @@ since it may be the legend that names the colours. A decoration adds nothing. Th
 metadata records how many pictures were read, cached, failed, and skipped and
 why, and so does its `ocr` event in the run's trace. A picture that cannot be read never fails its document. When the fallback parser takes a document's text from its secondary parser, the primary's pictures are kept for reading, as long as both paged the document alike.
 
-With `ocr.read_pages` on, each page of a slide deck or PDF is then also read as
+With `ocr.read_pages`, on by default, each page of a slide deck or PDF is then also read as
 a picture, for what its text does not say: which column a value stands under,
 which date a marker on a timeline stands at, which group a colour is, which
 country a flag says the page is about. LibreOffice turns a deck into a PDF,
@@ -830,6 +830,9 @@ Otherwise, or when the worker has no LibreOffice for a deck or the model takes
 no images, the document stays as parsed, and its OCR metadata and `ocr` event
 say why; they also count the pages read, cached, failed and unusable, and the
 lines kept, corrected and left out.
+
+A server may not say that its model takes no images. Once it has refused three of
+a document's pictures or pages and read none, the rest are not sent.
 
 ## Document Cards
 

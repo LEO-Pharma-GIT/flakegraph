@@ -35,6 +35,7 @@ from kg_processor.application.page_lines import (
     KeptReading,
     keep_what_adds,
 )
+from kg_processor.application.picture_calls import PictureRejections
 from kg_processor.application.prompt_registry import get_prompt_template
 from kg_processor.domain.documents import LayoutBlock, ParsedDocument, ParsedPage
 from kg_processor.domain.ids import sha256_hex, stable_id
@@ -69,7 +70,7 @@ _REPEATING_CHARACTERS = 400
 _REPEATING_SHARE = 0.12
 _LIST_MARK_RE = re.compile(r"^\s*(?:[-*•#]+|\d+[.)])\s+")
 
-Outcome = Literal["read", "cached", "failed", "unusable"]
+Outcome = Literal["read", "cached", "failed", "unusable", "rejected"]
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,7 @@ class PageReport:
             "cached": self.outcomes["cached"],
             "failed": self.outcomes["failed"],
             "unusable": self.outcomes["unusable"],
+            "rejected": self.outcomes["rejected"],
             "skipped": dict(sorted(self.skipped.items())),
             "subjects": self.subjects,
             "lines": self.lines,
@@ -166,6 +168,8 @@ def read_pages(  # noqa: PLR0913 - one document's reading context.
     if len(pages) < len(document.pages):
         report.skipped["over_limit"] = len(document.pages) - len(pages)
 
+    rejections = PictureRejections()
+
     def read_one(_index: int, position: int) -> tuple[PageReading | None, Outcome]:
         picture = rendered.page(position + 1)
         request = _reading_request(document, position, picture, policy)
@@ -176,7 +180,10 @@ def read_pages(  # noqa: PLR0913 - one document's reading context.
                 return PageReading.model_validate(cached), "cached"
             except ValidationError:
                 pass
-        reading = _usable_reading(llm, request)
+        if rejections.given_up:
+            return None, "rejected"
+        with rejections.watch():
+            reading = _usable_reading(llm, request)
         if reading is None:
             return None, "unusable"
         if store_reading is not None:

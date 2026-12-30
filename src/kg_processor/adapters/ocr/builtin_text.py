@@ -53,7 +53,7 @@ from kg_processor.adapters.ocr.office_images import (
     pdf_page_images,
 )
 from kg_processor.adapters.ocr.page_builder import BLOCK_BREAK, LINE_BREAK, PageBuilder
-from kg_processor.adapters.ocr.page_rendering import rendered_pages
+from kg_processor.adapters.ocr.page_rendering import draws_pages, rendered_pages
 from kg_processor.adapters.ocr.slide_calendars import CalendarShape, calendar_lines
 from kg_processor.adapters.ocr.slide_sections import SlideSections, divider_rank
 from kg_processor.adapters.ocr.table_structure import (
@@ -213,6 +213,11 @@ class BuiltinTextOcrProvider:
         payload = read_image_bytes(file.path, asset)
         content_type = str(asset.metadata.get("content_type") or "").lower()
         return drawn_picture(payload, content_type) if content_type in VECTOR_SUFFIXES else payload
+
+    def draws_pages(self, file: InputFile) -> bool:
+        """Whether this worker can draw a file of this format."""
+
+        return draws_pages(file.path)
 
     def rendered_pages(
         self, file: InputFile, max_side_px: int

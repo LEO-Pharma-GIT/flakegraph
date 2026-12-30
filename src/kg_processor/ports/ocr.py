@@ -306,6 +306,10 @@ class RenderedPages(Protocol):
 class PageSource(Protocol):
     """An OCR provider that can draw the pages of a file as pictures."""
 
+    def draws_pages(self, file: InputFile) -> bool:
+        """Whether this worker can draw a file of this format."""
+        ...
+
     def rendered_pages(
         self, file: InputFile, max_side_px: int
     ) -> AbstractContextManager[RenderedPages]:

@@ -54,6 +54,11 @@ class DataFileRoutingOcrProvider:
             raise ValueError(f"{type(self.builtin).__name__} cannot return pictures")
         return self.builtin.read_picture(file, asset)
 
+    def draws_pages(self, file: InputFile) -> bool:
+        """Whether this worker can draw a file of this format."""
+
+        return isinstance(self.builtin, PageSource) and self.builtin.draws_pages(file)
+
     def rendered_pages(
         self, file: InputFile, max_side_px: int
     ) -> AbstractContextManager[RenderedPages]:

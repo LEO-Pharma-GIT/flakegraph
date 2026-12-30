@@ -303,9 +303,10 @@ class OcrSettings(_SettingsModel):
     snowflake_page_split: bool = True
     # The pictures a document holds, read after parsing by a model that sees
     # images: what a chart plots, the text of a screenshot, what a diagram
-    # shows. Off by default - it needs such a model and costs a call per
-    # picture. The model is the graph's own unless `figure_model` names one.
-    read_figures: bool = False
+    # shows. It costs a call per picture, and a model that takes no images
+    # leaves them unread. The model is the graph's own unless `figure_model`
+    # names one.
+    read_figures: bool = True
     figure_model: str | None = None
     # Icons, bullets and rules are smaller than this on their shorter side.
     figure_min_side_px: int = Field(default=96, ge=1)
@@ -332,10 +333,11 @@ class OcrSettings(_SettingsModel):
     figure_timeout_seconds: int = Field(default=300, gt=0)
     # Each page of a deck or PDF read as a picture by a model that sees images,
     # for what its text does not say: which column a value stands under, which
-    # date a marker stands at, what a flag says the page is about. Off by
-    # default - it costs a call per page, and a deck needs LibreOffice on the
-    # worker. The model is the graph's own unless `page_model` names one.
-    read_pages: bool = False
+    # date a marker stands at, what a flag says the page is about. It
+    # costs a call per page; a model that takes no images, or a worker without
+    # LibreOffice for a deck, leaves them unread. The model is the graph's own
+    # unless `page_model` names one.
+    read_pages: bool = True
     page_model: str | None = None
     page_max_per_document: int = Field(default=500, ge=0)
     # A page is drawn this long on its longest side: small print and thin

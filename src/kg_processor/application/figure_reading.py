@@ -31,6 +31,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from kg_processor.application.ordered_map import ordered_map
+from kg_processor.application.picture_calls import PictureRejections
 from kg_processor.application.prompt_registry import get_prompt_template
 from kg_processor.domain.documents import LayoutBlock, ParsedAsset, ParsedDocument, ParsedPage
 from kg_processor.domain.ids import stable_id
@@ -309,6 +310,8 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
     if not candidates:
         return _with_report(document, report), report
 
+    rejections = PictureRejections()
+
     def read_one(_index: int, asset: ParsedAsset) -> tuple[FigureReading | None, str]:
         digest = _digest(asset)
         if digest and _heading(asset):
@@ -320,8 +323,11 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
                 return FigureReading.model_validate(cached), "cached"
             except ValidationError:
                 pass
+        if rejections.given_up:
+            return None, "rejected"
         image = _prepared_image(load_image(asset), policy.max_side_px)
-        result = llm.complete_structured(_reading_request(document, asset, image, policy))
+        with rejections.watch():
+            result = llm.complete_structured(_reading_request(document, asset, image, policy))
         reading = FigureReading.model_validate(result.payload)
         if store_reading is not None and digest:
             store_reading(digest, reading.model_dump(mode="json"))
@@ -331,7 +337,7 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
         _index: int, asset: ParsedAsset, exc: Exception
     ) -> tuple[FigureReading | None, str]:
         if isinstance(exc, UnreadablePictureError):
-            return None, "unreadable"
+            return None, "unreadable_format"
         logger.warning(
             "could not read picture %s of %s (%s: %s)",
             asset.id,
@@ -359,10 +365,10 @@ def read_figures(  # noqa: PLR0913 - one document's reading context.
             report.cached += 1
         elif outcome == "read":
             report.read += 1
-        elif outcome == "unreadable":
-            report.skipped["unreadable_format"] += 1
-        else:
+        elif outcome == "failed":
             report.failed += 1
+        else:
+            report.skipped[outcome] += 1
     readings = [reading for reading, _outcome in outcomes]
     by_page: dict[int, list[tuple[ParsedAsset, FigureReading]]] = {}
     for asset, reading in zip(candidates, readings, strict=True):

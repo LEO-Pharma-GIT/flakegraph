@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import pytest
 
 from kg_processor.adapters.cache.local_json import LocalJsonCache
@@ -239,6 +240,9 @@ class _Parser:
     def parse(self, file: InputFile, options: OcrOptions) -> ParsedDocument:
         return _document()
 
+    def draws_pages(self, file: InputFile) -> bool:
+        return self.drawn != "no_libreoffice"
+
     @contextmanager
     def rendered_pages(self, file: InputFile, max_side_px: int) -> Iterator[RenderedPages]:
         if isinstance(self.drawn, str):
@@ -301,12 +305,9 @@ def test_the_pipeline_reads_pages_once_and_again_when_the_settings_change(tmp_pa
     assert PAGE_READING_HEADING not in plain.pages[0].markdown
 
 
-@pytest.mark.parametrize(
-    ("drawn", "kept_in_cache"),
-    [(2, True), ("not_drawn", True), ("no_libreoffice", False)],
-)
+@pytest.mark.parametrize("drawn", [2, "not_drawn", "no_libreoffice"])
 def test_pages_that_cannot_be_read_leave_the_document_as_parsed(
-    tmp_path: Path, drawn: int | str, kept_in_cache: bool
+    tmp_path: Path, drawn: int | str
 ) -> None:
     parser = _Parser()
     parser.drawn = drawn
@@ -317,8 +318,42 @@ def test_pages_that_cannot_be_read_leave_the_document_as_parsed(
     reason = "page_count_differs" if drawn == 2 else drawn
     assert document.provider_metadata["page_reading"] == {"skipped_all": reason}
     assert document.pages == _document().pages
-    # Another worker may have what this one lacks.
-    assert pipeline._parse_file(_FILE, OcrOptions())[2] is kept_in_cache
+    assert pipeline._parse_file(_FILE, OcrOptions())[2]
+
+
+def test_a_worker_that_can_draw_reads_what_another_could_only_parse(tmp_path: Path) -> None:
+    without = _Parser()
+    without.drawn = "no_libreoffice"
+    _pipeline(tmp_path, without, _Reader())._parse_file(_FILE, OcrOptions())
+    reader = _Reader()
+
+    document, _key, hit = _pipeline(tmp_path, _Parser(), reader)._parse_file(_FILE, OcrOptions())
+
+    assert not hit and len(reader.requests) == 3
+    assert "The pear bar" in document.pages[0].markdown
+
+
+def test_a_file_without_pages_is_left_without_remark(tmp_path: Path) -> None:
+    parser = _Parser()
+    parser.drawn = "format_without_pages"
+
+    document, _key, _hit = _pipeline(tmp_path, parser, _Reader())._parse_file(_FILE, OcrOptions())
+
+    assert "page_reading" not in document.provider_metadata
+
+
+def test_a_model_that_refuses_pictures_is_not_sent_them_all() -> None:
+    request = httpx.Request("POST", "http://model.test")
+    refusal = httpx.HTTPStatusError(
+        "no images", request=request, response=httpx.Response(400, request=request)
+    )
+    reader = _Reader(refusal)
+
+    updated, report = read_pages(_document(9), llm=reader, policy=_policy(), rendered=_Pages(9))
+
+    assert len(reader.requests) == 3
+    assert report.outcomes == {"rejected": 9}
+    assert updated.pages == _document(9).pages
 
 
 def test_a_model_without_images_leaves_the_document_as_parsed(tmp_path: Path) -> None:

@@ -75,6 +75,13 @@ _MAX_PAGE_CHARACTERS = 50_000
 _SAME_ROW = 8
 
 
+def draws_pages(path: Path) -> bool:
+    """Whether this worker can draw a file of this format: any PDF, a deck with LibreOffice."""
+
+    suffix = path.suffix.lower()
+    return suffix == ".pdf" or (suffix in _DECK_SUFFIXES and soffice_command() is not None)
+
+
 @contextmanager
 def rendered_pages(path: Path, max_side_px: int) -> Iterator[RenderedPages]:
     """Open a PDF's or deck's pages, each drawn when asked for.

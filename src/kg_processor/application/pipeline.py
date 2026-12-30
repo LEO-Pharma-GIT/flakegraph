@@ -1743,7 +1743,9 @@ class KgProcessorPipeline:
                 **(provider_settings or {}),
                 "figure_reading": self._figure_settings_fingerprint(),
             }
-        if self.settings.ocr.read_pages:
+        # A worker that cannot draw this file keeps what it parses under the key
+        # of a document whose pages are not read, so one that can reads them.
+        if self.settings.ocr.read_pages and self._draws_pages(file):
             provider_settings = {
                 **(provider_settings or {}),
                 PAGE_READING_TASK: self._page_policy().fingerprint(),
@@ -1776,8 +1778,7 @@ class KgProcessorPipeline:
             pages=len(parsed.pages),
             file_id=file.id,
         )
-        # A worker with LibreOffice may still read the pages this one could not.
-        if self.cache is not None and not _pages_need_another_worker(parsed):
+        if self.cache is not None:
             self.cache.put_ocr_document(cache_key, parsed)
         return parsed, cache_key.id, False
 
@@ -1824,10 +1825,10 @@ class KgProcessorPipeline:
         across documents - a logo in every deck - is read once.
         """
 
-        llm = self._graph_llm()
         source = self.ocr
         if not isinstance(source, PictureSource):
             return _figures_not_read(parsed, "parser_cannot_return_pictures")
+        llm = self._graph_llm()
         if not llm.capabilities().supports_images:
             return _figures_not_read(parsed, "llm_cannot_take_images")
         policy = self._figure_policy()
@@ -1852,6 +1853,11 @@ class KgProcessorPipeline:
         )
         return document
 
+    def _draws_pages(self, file: InputFile) -> bool:
+        """Whether this worker can draw a file's pages."""
+
+        return isinstance(self.ocr, PageSource) and self.ocr.draws_pages(file)
+
     def _page_policy(self) -> PagePolicy:
         """With what model and budget pages are read, from the OCR settings."""
 
@@ -1875,9 +1881,9 @@ class KgProcessorPipeline:
         was sent with it.
         """
 
-        llm = self._graph_llm()
         if not isinstance(self.ocr, PageSource):
             return _pages_not_read(parsed, "parser_cannot_draw_pages")
+        llm = self._graph_llm()
         if not llm.capabilities().supports_images:
             return _pages_not_read(parsed, "llm_cannot_take_images")
         policy = self._page_policy()
@@ -1897,6 +1903,8 @@ class KgProcessorPipeline:
                     store_reading=store_reading,
                 )
         except PagesNotRenderedError as error:
+            if error.reason == "format_without_pages":
+                return parsed
             logger.info("did not read the pages of %s: %s", file.source_uri, error)
             return _pages_not_read(parsed, error.reason)
         logger.info(
@@ -2729,13 +2737,6 @@ def _pages_not_read(parsed: ParsedDocument, reason: str) -> ParsedDocument:
 
     metadata = {**parsed.provider_metadata, PAGE_READING_TASK: {"skipped_all": reason}}
     return parsed.model_copy(update={"provider_metadata": metadata})
-
-
-def _pages_need_another_worker(parsed: ParsedDocument) -> bool:
-    """Whether a document's pages went unread only for what this worker lacks."""
-
-    report = parsed.provider_metadata.get(PAGE_READING_TASK)
-    return isinstance(report, dict) and report.get("skipped_all") == "no_libreoffice"
 
 
 def graph_extraction_trace(

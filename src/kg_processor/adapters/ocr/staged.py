@@ -62,6 +62,11 @@ class StagedFileOcr:
             raise ValueError(f"{type(self.provider).__name__} cannot return pictures")
         return self.provider.read_picture(self._local(file), asset)
 
+    def draws_pages(self, file: InputFile) -> bool:
+        """Whether this worker can draw a file of this format, which its name tells."""
+
+        return isinstance(self.provider, PageSource) and self.provider.draws_pages(file)
+
     def rendered_pages(
         self, file: InputFile, max_side_px: int
     ) -> AbstractContextManager[RenderedPages]:

@@ -16,7 +16,7 @@ from kg_processor.adapters.ocr import page_rendering
 from kg_processor.adapters.ocr.builtin_text import BuiltinTextOcrProvider
 from kg_processor.adapters.ocr.data_routing import DataFileRoutingOcrProvider
 from kg_processor.adapters.ocr.legacy_office import SOFFICE_ENV
-from kg_processor.adapters.ocr.page_rendering import rendered_pages
+from kg_processor.adapters.ocr.page_rendering import draws_pages, rendered_pages
 from kg_processor.adapters.ocr.staged import StagedFileOcr
 from kg_processor.domain.documents import InputFile, ParsedDocument
 from kg_processor.ports.ocr import OcrOptions, PagesNotRenderedError, RenderedPages
@@ -180,6 +180,9 @@ class _Drawing(_Service):
     def __init__(self) -> None:
         self.asked: list[Path] = []
 
+    def draws_pages(self, file: InputFile) -> bool:
+        return draws_pages(file.path)
+
     def rendered_pages(
         self, file: InputFile, max_side_px: int
     ) -> AbstractContextManager[RenderedPages]:
@@ -219,6 +222,8 @@ def test_a_staged_files_pages_are_drawn_from_its_local_copy() -> None:
 
     drawing = _Drawing()
     staged = StagedFileOcr(drawing, download)
+    assert staged.draws_pages(_file(Path("uploads/ferries.pdf")))
+    assert not staged.draws_pages(_file(Path("uploads/ferries.csv")))
     with staged.rendered_pages(_file(Path("uploads/ferries.pdf")), 300) as pages:
         assert pages.count == 1
     assert drawing.asked[0].name == "ferries.pdf" and drawing.asked[0].is_absolute()
