@@ -20,6 +20,7 @@ vi.mock("ai", async (importOriginal) => ({
 vi.mock("./constants", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./constants")>()),
   ASK_HEARTBEAT_MS: 20,
+  ASK_OPEN_AFTER_MS: 60,
 }));
 vi.mock("./agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./agent")>()),
@@ -184,6 +185,43 @@ describe("the NDJSON ask stream", () => {
         }),
       );
       expect(ui.status).toBe(409);
+    } finally {
+      graph = async () => ({ graphId: "g1", nodes: [], edges: [] });
+    }
+  });
+
+  it("opens the reply while a graph is still being read, and says so until it is in", async () => {
+    agentChunks = [{ type: "text-delta", id: "a", delta: "An agency did." }];
+    let read!: (value: unknown) => void;
+    graph = () => new Promise((resolve) => (read = resolve));
+    try {
+      const response = await handleAskRequest(
+        new Request("https://console.example.test/api/ask", {
+          method: "POST",
+          body: JSON.stringify({ runId: "run_1", question: "Who conducted the study?", format: "ndjson" }),
+        }),
+      );
+      expect(response.status).toBe(200);
+      const events: AskStreamEvent[] = [];
+      for await (const event of readAskNdjson(response)) {
+        events.push(event);
+        if (events.length === 3) read({ graphId: "g1", nodes: [], edges: [] });
+      }
+      expect(events.slice(0, 3).map((event) => event.type === "status" && event.phase)).toEqual(Array(3).fill("loading_graph"));
+      expect(events.at(-1)).toMatchObject({ type: "done", answer: { summary: "An agency did." } });
+    } finally {
+      graph = async () => ({ graphId: "g1", nodes: [], edges: [] });
+    }
+  });
+
+  it("ends a question with an error when its graph turns out unreadable after the reply opened", async () => {
+    const { AskHttpError } = await import("./errors");
+    graph = () =>
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new AskHttpError(409, "Graph artifacts are not available.", "artifacts_unavailable")), 150),
+      );
+    try {
+      expect((await ask()).at(-1)).toEqual({ type: "error", message: "Graph artifacts are not available.", code: "artifacts_unavailable" });
     } finally {
       graph = async () => ({ graphId: "g1", nodes: [], edges: [] });
     }

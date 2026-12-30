@@ -7,7 +7,7 @@ import {
   type UIMessage,
 } from "ai";
 import type { GraphDataset } from "../protocol/schema";
-import { ASK_HEARTBEAT_MS, ASK_STREAM_TIMEOUT_MS } from "./constants";
+import { ASK_HEARTBEAT_MS, ASK_OPEN_AFTER_MS, ASK_STREAM_TIMEOUT_MS } from "./constants";
 import { AskModelMissingError, createAskAgent, type ClassifiedQuestion } from "./agent";
 import { AskHttpError, isAbortError } from "./errors";
 import { answerFromGrounding, emptyGrounding, groundingFromToolOutput, mergeGrounding } from "./grounding";
@@ -52,8 +52,8 @@ export async function handleAskRequest(request: Request): Promise<Response> {
     const documentIds = parseDocumentIds(body.documentIds);
     // Who asks and of which run is settled first; the graph is then read
     // while the model is probed, the perspective looked up and the question
-    // classified, and the answer starts only once the graph is in, so a graph
-    // that cannot be read is refused with its 409 rather than inside a stream.
+    // classified. The answer starts once the graph is in, so a graph that
+    // cannot be read is refused with its 409, or after ASK_OPEN_AFTER_MS.
     const run = await resolveAskRun({ headers: request.headers, runId });
     const dataset = loadAskDataset(run);
     dataset.catch(() => undefined);
@@ -68,18 +68,31 @@ export async function handleAskRequest(request: Request): Promise<Response> {
     const classified = model ? { question, scope: classifyQuestion(question, signal) } : undefined;
     classified?.scope.catch(() => undefined);
     const scope = mergeAskScope(perspective, documentIds ? { documentIds } : undefined);
-    await dataset;
     if (!model) {
       const answer = lexicalAsk(await dataset, question, mode === "global" ? "global" : "local", scope);
       return format === "ndjson"
         ? lexicalNdjsonResponse(answer)
         : lexicalUiResponse(answer);
     }
+    await settledWithin(dataset, ASK_OPEN_AFTER_MS);
     const answering = { request, question, mode, topK, dataset, scope, classified, signal, refused };
     return format === "ndjson" ? streamAskNdjson(answering) : streamAskUi({ ...answering, body });
   } catch (error) {
     refused.abort();
     return askErrorResponse(error);
+  }
+}
+
+/** Waits for the promise, but no longer than this; a failure within the time is thrown. */
+async function settledWithin(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  try {
+    await Promise.race([promise, late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -121,7 +134,7 @@ interface Answering {
   question: string;
   mode?: QueryMode;
   topK: number;
-  /** Already read: a graph that cannot be read is refused with a 409 before the answer starts. */
+  /** Read already, or still being read when that takes longer than ASK_OPEN_AFTER_MS. */
   dataset: Promise<GraphDataset>;
   scope?: AskScope;
   classified?: ClassifiedQuestion;
@@ -290,6 +303,7 @@ function streamAskNdjson(args: Answering): Response {
   const stream = new ReadableStream({
     async start(controller) {
       let lastSentAt = Date.now();
+      let phase: "loading_graph" | "answering" = "loading_graph";
       const send = (event: AskStreamEvent) => {
         lastSentAt = Date.now();
         try {
@@ -300,7 +314,7 @@ function streamAskNdjson(args: Answering): Response {
       };
       const heartbeat = setInterval(() => {
         if (Date.now() - lastSentAt >= ASK_HEARTBEAT_MS) {
-          send({ type: "status", phase: "answering", message: PROGRESS_LABELS.answering });
+          send({ type: "status", phase, message: PROGRESS_LABELS[phase] });
         }
       }, ASK_HEARTBEAT_MS);
       try {
@@ -310,6 +324,7 @@ function streamAskNdjson(args: Answering): Response {
           throw new AskModelMissingError();
         }
         const agent = await answeringAgent(args, (update) => send({ type: "status", ...update }));
+        phase = "answering";
         send({ type: "status", phase: "answering", message: PROGRESS_LABELS.answering });
         const uiStream = await createAgentUIStream({
           agent,
