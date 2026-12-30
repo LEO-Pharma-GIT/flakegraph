@@ -54,6 +54,7 @@ from kg_processor.adapters.ocr.office_images import (
 )
 from kg_processor.adapters.ocr.page_builder import BLOCK_BREAK, LINE_BREAK, PageBuilder
 from kg_processor.adapters.ocr.slide_calendars import CalendarShape, calendar_lines
+from kg_processor.adapters.ocr.slide_sections import SlideSections, divider_rank
 from kg_processor.adapters.ocr.table_structure import (
     GridCell,
     HtmlTableCollector,
@@ -311,7 +312,7 @@ class BuiltinTextOcrProvider:
         """Read each slide in presentation order as one page.
 
         See ``_pptx_slide_segments`` for what a slide page holds and in what
-        order.
+        order, and ``SlideSections`` for the part of the deck it stands in.
         """
 
         pages: list[ParsedPage] = []
@@ -319,10 +320,13 @@ class BuiltinTextOcrProvider:
             slide_names, control_names = _pptx_slide_member_names(path, archive)
             _validate_office_archive(path, archive, [*control_names, *slide_names])
             package = _OfficePackage(path, archive, parts, counted=[*control_names, *slide_names])
+            sections = SlideSections(_pptx_named_sections(path, archive, slide_names))
             for index, name in enumerate(slide_names, start=1):
                 root = ElementTree.fromstring(_read_zip_member(path, archive, name))
                 segments = _pptx_slide_segments(package, name, root, index)
-                pages.append(_page_from_segments(file, index, segments))
+                page = _page_from_segments(file, index, segments)
+                page.sections = sections.above(name, *_divider(package, name, root, segments))
+                pages.append(page)
         if not pages:
             raise ValueError(f"PPTX file contains no slides: {path}")
         return pages
@@ -912,6 +916,16 @@ class _OfficePackage:
             None,
         )
 
+    def layout_kind(self, slide: str) -> tuple[str, str]:
+        """The name and type of a slide's layout, empty where it states none."""
+
+        member = self.first_target(slide, "layout")
+        root = self.xml(member) if member is not None else None
+        body = _child_by_local_name(root, "cSld")
+        if root is None or body is None:
+            return "", ""
+        return _attribute_by_local_name(body, "name") or "", root.get("type") or ""
+
     def chart(self, member: str | None) -> tuple[ChartData, PlotArea | None] | None:
         """Read one chart part and where it plots, counting it as read or unreadable."""
 
@@ -1267,6 +1281,25 @@ def _pptx_slide_segments(
         package.parts.notes_pages += 1
         segments.append(_Segment("notes", "\n".join([_NOTES_HEADING, *notes])))
     return segments
+
+
+def _divider(
+    package: _OfficePackage, member: str, root: Element, segments: list[_Segment]
+) -> tuple[int, str]:
+    """A slide's rank as a divider and its title; rank 0 is a slide with content."""
+
+    if any(_local_name(node.tag) == "graphicFrame" for node in root.iter()):
+        return 0, ""
+    lines = [
+        line.strip()
+        for segment in segments
+        if segment.kind == "lines"
+        for line in segment.text.split("\n")
+        if line.strip()
+    ]
+    name, kind = package.layout_kind(member)
+    rank = divider_rank(name, kind, " ".join(lines))
+    return (rank, lines[0].removeprefix("# ")) if rank else (0, "")
 
 
 def _reading_order(items: list[_Item]) -> list[_Item]:
@@ -2934,6 +2967,34 @@ def _is_pptx_slide_xml(name: str) -> bool:
 def _slide_sort_key(name: str) -> int:
     match = re.search(r"slide(\d+)\.xml$", name)
     return int(match.group(1)) if match else 0
+
+
+def _pptx_named_sections(
+    path: Path, archive: zipfile.ZipFile, slide_names: list[str]
+) -> dict[str, str]:
+    """The section a deck's author put each slide in, by slide part."""
+
+    presentation = "ppt/presentation.xml"
+    relationships = "ppt/_rels/presentation.xml.rels"
+    names = set(archive.namelist())
+    if presentation not in names or relationships not in names:
+        return {}
+    targets = _office_relationships(path, archive, presentation, relationships)
+    root = ElementTree.fromstring(_read_zip_member(path, archive, presentation))
+    parts: dict[str, str] = {}
+    sections: dict[str, str] = {}
+    for node in root.iter():
+        kind = _local_name(node.tag)
+        if kind == "sldId" and (
+            target := targets.get(_office_document_relationship_id(node) or "")
+        ):
+            parts[node.get("id") or ""] = target[0]
+        elif kind == "section":
+            for child in node.iter():
+                if _local_name(child.tag) == "sldId":
+                    sections[child.get("id") or ""] = node.get("name") or ""
+    held = {parts[key]: name for key, name in sections.items() if key in parts}
+    return {name: held[name] for name in slide_names if name in held}
 
 
 def _pptx_slide_member_names(
