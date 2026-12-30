@@ -49,6 +49,7 @@ def deck(path: Path, *films: str) -> Path:
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("ppt/presentation.xml", "<p/>")
         archive.writestr("ppt/media/image1.png", b"still")
+        archive.writestr("customXml/item1.xml", b"<notes/>")
         for film in films:
             archive.writestr(f"ppt/media/{film}", b"moving pictures")
     return path
@@ -140,6 +141,8 @@ def test_a_deck_is_drawn_with_its_hidden_slides_and_without_its_films(
     with zipfile.ZipFile(tmp_path / "given.pptx") as given:
         assert given.read("ppt/media/tour.MP4") == b""
         assert given.read("ppt/media/image1.png") == b"still"
+        # Add-in data is on no page, and thousands of parts of it stop LibreOffice.
+        assert not [name for name in given.namelist() if name.startswith("customXml/")]
 
 
 def test_pages_that_cannot_be_drawn_say_why(

@@ -64,6 +64,9 @@ _FILMS = (
     ".wav .webm .wma .wmv"
 )
 _FILM_SUFFIXES = frozenset(_FILMS.split())
+# Data that add-ins store in a deck. No page shows it, and some decks gather so
+# many parts of it that LibreOffice cannot open them.
+_ADD_IN_DATA = "customXml/"
 # A photograph fills a PNG this large, more than some model services accept; as
 # JPEG it loses nothing a reader sees. Words and lines stay exact in the PNG.
 _MAX_PNG_BYTES = 3 * 1024 * 1024
@@ -115,15 +118,17 @@ def _deck_as_pdf(path: Path, folder: Path) -> Path:
         # The conversion its text was read from, so both have the same slides.
         path = converted_pptx(path)
     deck = folder / "deck.pptx"
-    _copy_without_films(path, deck)
+    _copy_what_pages_show(path, deck)
     return run_soffice(command, deck, target=_PDF_TARGET, timeout=DECK_TIMEOUT_SECONDS)
 
 
-def _copy_without_films(source: Path, target: Path) -> None:
-    """Copy a deck with its films emptied; each stays named, so nothing points nowhere."""
+def _copy_what_pages_show(source: Path, target: Path) -> None:
+    """Copy a deck without add-in data and with its films emptied, so each film stays named."""
 
     with zipfile.ZipFile(source) as deck:
-        members = deck.infolist()
+        members = [
+            member for member in deck.infolist() if not member.filename.startswith(_ADD_IN_DATA)
+        ]
         films = {
             member.filename
             for member in members
@@ -132,7 +137,7 @@ def _copy_without_films(source: Path, target: Path) -> None:
         kept = sum(member.file_size for member in members if member.filename not in films)
         if kept > MAX_DECK_BYTES:
             raise ValueError(f"the deck unpacks to more than {MAX_DECK_BYTES} bytes")
-        if not films:
+        if not films and len(members) == len(deck.infolist()):
             shutil.copyfile(source, target)
             return
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as copy:
