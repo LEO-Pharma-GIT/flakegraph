@@ -16,6 +16,7 @@ from pypdf import PdfReader, PdfWriter
 from kg_processor.adapters.files.local import LocalFileSource
 from kg_processor.adapters.ocr import builtin_text
 from kg_processor.adapters.ocr.builtin_text import BuiltinTextOcrProvider, read_image_bytes
+from kg_processor.application.chunking import chunk_document
 from kg_processor.domain.documents import InputFile, ParsedAsset, ParsedDocument, ParsedPage
 from kg_processor.domain.tables import ChartData, TableData, render_chart, render_table
 from kg_processor.ports.ocr import OcrOptions
@@ -1093,3 +1094,69 @@ def test_a_label_on_one_chart_does_not_name_the_chart_below_it(tmp_path: Path) -
     ]
     assert names == ["Series 1", "Series 1"]
     assert "Gamma" in page.markdown
+
+
+def test_passages_of_a_slide_carry_the_divider_above_it(tmp_path: Path) -> None:
+    layouts: dict[str, str | bytes] = {
+        f"ppt/slideLayouts/slideLayout{n}.xml": (
+            f'<p:sldLayout {NS}><p:cSld name="{name}"><p:spTree/></p:cSld></p:sldLayout>'
+        )
+        for n, name in ((1, "Cover (green)"), (2, "Heading and content"))
+    }
+
+    def slide(title: str, body: str, layout: int) -> tuple[str, list[tuple[str, str, str]]]:
+        tree = sp(para(title), x=0, y=0, ph='<p:ph type="title"/>') + (
+            sp(para(body), x=0, y=900) if body else ""
+        )
+        return tree, [("rId1", "slideLayout", f"../slideLayouts/slideLayout{layout}.xml")]
+
+    path = tmp_path / "deck.pptx"
+    write_pptx(
+        path,
+        [
+            slide("Chile review", "", 1),
+            slide("Roses", "The roses are planted in May in Chile.", 2),
+            slide("Garden visit: Norway", "", 1),
+            slide("Roses", "The roses were planted in March, before the last frost.", 2),
+        ],
+        layouts,
+    )
+
+    document = parse(path)
+
+    assert [page.sections for page in document.pages] == [[], [], [], ["Garden visit: Norway"]]
+    paths = [
+        chunk.section_path
+        for chunk in chunk_document(document, "graph", chunk_token_size=400, chunk_token_overlap=0)
+    ]
+    assert paths == [
+        ["Chile review"],
+        ["Roses"],
+        ["Garden visit: Norway"],
+        ["Garden visit: Norway", "Roses"],
+    ]
+
+
+def test_a_decks_named_sections_are_read_from_its_presentation_part(tmp_path: Path) -> None:
+    path = tmp_path / "plain.pptx"
+    write_pptx(path, [(sp(para(f"Point {n}"), x=0, y=0), []) for n in range(1, 4)])
+    named = tmp_path / "named.pptx"
+    listed = "".join(
+        f'<p14:section name="{name}"><p14:sldIdLst>'
+        + "".join(f'<p14:sldId id="{255 + n}"/>' for n in slides)
+        + "</p14:sldIdLst></p14:section>"
+        for name, slides in (("Soil", (1, 2)), ("Plan", (3,)))
+    )
+    with zipfile.ZipFile(path) as source, zipfile.ZipFile(named, "w") as target:
+        for item in source.namelist():
+            text = source.read(item)
+            if item == "ppt/presentation.xml":
+                extension = (
+                    '<p:extLst><p:ext><p14:sectionLst xmlns:p14="urn:p14">'
+                    f"{listed}</p14:sectionLst></p:ext></p:extLst></p:presentation>"
+                )
+                text = text.replace(b"</p:presentation>", extension.encode())
+            target.writestr(item, text)
+
+    assert [page.sections for page in parse(path).pages] == [[], [], []]
+    assert [page.sections for page in parse(named).pages] == [["Soil"], ["Soil"], ["Plan"]]
