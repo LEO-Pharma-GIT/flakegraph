@@ -80,8 +80,13 @@ class RevisionPlan:
     dropped: set[str]
     reprocess: dict[str, str] = field(default_factory=dict)
     lineage: dict[str, DocumentLineage] = field(default_factory=dict)
+    # What was read from each address, to recognise a file that has since changed
+    # there: an identity made from the bytes changes with them.
+    places: dict[str, set[str]] = field(default_factory=dict)
+    bytes_of: dict[str, str] = field(default_factory=dict)
     skipped: list[InputFile] = field(default_factory=list)
     replaced: list[InputFile] = field(default_factory=list)
+    _still_offered: set[str] = field(default_factory=set)
 
     @property
     def inherited(self) -> list[InheritedDocuments]:
@@ -125,21 +130,43 @@ class RevisionPlan:
         return bool(self.dropped or self.replaced or self.reprocess)
 
     def without_known(self, files: Iterator[InputFile]) -> Iterator[InputFile]:
-        """Skip files the graph already holds; let one with a held identity replace it.
+        """Skip files the graph already holds; let a changed one replace its old version.
 
         Equal bytes under any name are the same document, and re-extracting
-        them would only cost the fleet. A file with a held identity but other
-        bytes is the document updated, so the old version leaves the kept set,
-        and with it any reprocessing of the old version.
+        them would only cost the fleet. A file with other bytes than the
+        document held under its identity, or read from its address, is that
+        document updated: the old version leaves the kept set, and with it any
+        reprocessing of it. An old version still offered at another address
+        stays.
         """
 
         for file in files:
-            if file.checksum in self.checksums:
+            same = self.checksums.get(file.checksum)
+            if same is not None:
+                self._still_offered.add(same)
+            self._forget_older_versions(file)
+            if same is not None:
                 self.skipped.append(file)
                 continue
-            if self.held.pop(file.id, None) is not None:
-                self.replaced.append(file)
             yield file
+
+    def _forget_older_versions(self, file: InputFile) -> None:
+        """Let go of what is held under a file's identity or address with other bytes."""
+
+        older = [
+            file_id
+            for file_id in {file.id, *self.places.get(file.source_uri, ())}
+            if file_id in self.held
+            and file_id not in self._still_offered
+            and self.bytes_of.get(file_id) != file.checksum
+        ]
+        for file_id in older:
+            del self.held[file_id]
+            # Its bytes, met again elsewhere, are a document of their own.
+            if self.checksums.get(self.bytes_of.get(file_id, "")) == file_id:
+                del self.checksums[self.bytes_of[file_id]]
+        if older:
+            self.replaced.append(file)
 
     def seed_tasks(self, run_id: str, settings: Settings) -> Iterator[TaskDefinition]:
         """One task per reprocessed document, naming the outputs it starts from.
@@ -196,8 +223,8 @@ def plan_revision(
     """Work out what a revision keeps from its base, and what it reprocesses.
 
     Only a succeeded run of this graph can be revised: its documents are the
-    ones whose stage outputs exist. Their identities and byte checksums let the
-    source's files be told apart into new, already held, and replaced. Every
+    ones whose stage outputs exist. Their identities, addresses and byte checksums
+    let the source's files be told apart into new, already held, and replaced. Every
     document chosen for reprocessing has its stored outputs found here, so a
     document that lacks one is refused before the run exists.
     """
@@ -222,12 +249,22 @@ def plan_revision(
     for file_id in revision.drop_file_ids:
         held.pop(file_id, None)
     sources = _held_sources(held, artifact_store)
-    checksums = {
-        str(source["checksum"]): file_id
+    bytes_of = {
+        file_id: str(source["checksum"])
         for file_id, source in sources.items()
         if source.get("checksum")
     }
-    plan = RevisionPlan(held=held, checksums=checksums, dropped=set(revision.drop_file_ids))
+    places: dict[str, set[str]] = {}
+    for file_id, source in sources.items():
+        if source.get("source_uri"):
+            places.setdefault(str(source["source_uri"]), set()).add(file_id)
+    plan = RevisionPlan(
+        held=held,
+        checksums={checksum: file_id for file_id, checksum in bytes_of.items()},
+        dropped=set(revision.drop_file_ids),
+        places=places,
+        bytes_of=bytes_of,
+    )
     reextracted = _selected(revision.reextract, held, sources)
     chosen = {file_id: reextracted_provenance(revision.reextract_from) for file_id in reextracted}
     if revision.revalidate:

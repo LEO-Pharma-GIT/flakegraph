@@ -41,6 +41,7 @@ from kg_processor.application.revalidation import (
     revalidate_observations,
     revalidate_relation_window,
 )
+from kg_processor.application.revision_plan import HeldDocument, RevisionPlan
 from kg_processor.config.settings import Settings
 from kg_processor.domain.consumption import ConsumptionEvent
 from kg_processor.domain.distributed import (
@@ -802,6 +803,52 @@ def test_a_revision_keeps_replaces_skips_and_drops_against_its_base(tmp_path: Pa
         DistributedRunPlanner(settings, _StaticFileSource([]), store, store).submit(
             "bad-revision", RevisionRequest(base_run_id="base-run")
         )
+
+
+def test_a_file_changed_at_its_address_replaces_what_was_read_there(tmp_path: Path) -> None:
+    """Sources name a file by its bytes too, so only its address tells an update.
+
+    What was read from that address leaves the graph, also when the newer
+    version is held already; the same bytes still offered elsewhere stay.
+    """
+
+    def plan(*offered: InputFile) -> tuple[list[str], list[str]]:
+        held = {
+            "plan-1": ("old plan", "file:///lab/plan.txt"),
+            "plan-2": ("new plan", "file:///lab/plan.txt"),
+            "menu": ("menu", "file:///lab/menu.txt"),
+            "menu-copy": ("menu", "file:///lab/copy/menu.txt"),
+        }
+        revision = RevisionPlan(
+            held={name: HeldDocument("base", "base") for name in held},
+            checksums={sha256_hex(text.encode()): name for name, (text, _) in held.items()},
+            dropped=set(),
+            places={
+                place: {name for name, (_, at) in held.items() if at == place}
+                for _, place in held.values()
+            },
+            bytes_of={name: sha256_hex(text.encode()) for name, (text, _) in held.items()},
+        )
+        added = [file.id for file in revision.without_known(iter(offered))]
+        return added, sorted(revision.held)
+
+    def file(name: str, text: str, at: str) -> InputFile:
+        return _input_file(tmp_path, f"{name}.txt", text, file_id=name).model_copy(
+            update={"source_uri": f"file:///lab/{at}"}
+        )
+
+    everything = ["menu", "menu-copy", "plan-1", "plan-2"]
+    assert plan(file("plan-3", "newest plan", "plan.txt")) == (["plan-3"], ["menu", "menu-copy"])
+    assert plan(file("again", "new plan", "plan.txt")) == ([], ["menu", "menu-copy", "plan-2"])
+    assert plan(file("a", "menu", "menu.txt"), file("b", "menu", "copy/menu.txt")) == (
+        [],
+        everything,
+    )
+    kept = file("archive", "old plan", "archive/plan.txt")
+    newer = file("plan-3", "new plan", "plan.txt")
+    assert plan(kept, newer) == ([], everything)
+    # Met only after its address was given to the newer one, it is read anew.
+    assert plan(newer, kept) == (["archive"], ["menu", "menu-copy", "plan-2"])
 
 
 def test_explicit_run_id_submit_is_idempotent_without_cancelling_live_run(
