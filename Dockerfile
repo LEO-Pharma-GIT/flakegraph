@@ -18,7 +18,7 @@ FROM registry.k8s.io/kubectl:${KG_KUBECTL_VERSION} AS kubectl
 #
 # The Bun here is the one react/package.json names (packageManager) and CI
 # runs; keep the three in step.
-FROM oven/bun:1.4.3-slim@sha256:14a223fa35747ec728bce300ef85888bc5f7958164d15bbba6a54b22b52a3288 AS console-build
+FROM oven/bun:1.5.0-slim@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d AS console-build
 WORKDIR /console
 COPY react/package.json react/bun.lock ./
 # A build host whose egress is TLS-intercepted hands its trust bundle in as a
