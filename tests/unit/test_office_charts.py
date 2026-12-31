@@ -11,6 +11,7 @@ from kg_processor.adapters.ocr.office_charts import (
     describe_colour,
     read_chart,
     read_plot_area,
+    read_series_colours,
 )
 from kg_processor.domain.tables import render_chart
 
@@ -476,3 +477,32 @@ def test_a_plot_laid_out_automatically_or_relative_to_it_has_no_place() -> None:
     assert read_plot_area(bar_chart_space("bar", "minMax", "<c:layout/>")) is None
     assert read_plot_area(bar_chart_space("bar", "minMax", plot_layout(target="outer"))) is None
     assert read_plot_area(bar_chart_space("bar", "minMax", plot_layout(mode="factor"))) is None
+
+
+def test_a_series_whose_points_all_share_a_colour_of_their_own_is_drawn_in_it() -> None:
+    def fill(colour: str) -> str:
+        return f'<c:spPr><a:solidFill><a:srgbClr val="{colour}"/></a:solidFill></c:spPr>'
+
+    def series(*points: str) -> str:
+        own = "".join(f'<c:dPt><c:idx val="{at}"/>{fill(p)}</c:dPt>' for at, p in enumerate(points))
+        values = '<c:pt idx="0"><c:v>4</c:v></c:pt><c:pt idx="1"><c:v>6</c:v></c:pt>'
+        return (
+            f'<c:ser>{fill("DDEEFF")}{own}<c:val><c:numRef><c:numCache><c:ptCount val="2"/>'
+            f"{values}</c:numCache></c:numRef></c:val></c:ser>"
+        )
+
+    chart = "".join(
+        [series(), series("EF871F", "EF871F"), series("EF871F", "1F4E79"), series("EF871F")]
+    )
+    payload = (
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"'
+        ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:plotArea>'
+        f"<c:lineChart>{chart}</c:lineChart></c:plotArea></c:chart></c:chartSpace>"
+    ).encode()
+
+    assert read_series_colours(payload) == [
+        (("DDEEFF",), True),
+        (("EF871F",), True),
+        (("DDEEFF",), True),
+        (("DDEEFF",), True),
+    ]

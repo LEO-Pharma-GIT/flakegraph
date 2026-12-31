@@ -403,3 +403,126 @@ def test_how_fast_pages_are_read_does_not_change_which_workers_may_claim_a_run()
     digest = distributed_processing_config_digest(base)
     assert digest == distributed_processing_config_digest(tuned)
     assert digest != distributed_processing_config_digest(larger)
+
+
+def _pages(*texts: str) -> ParsedDocument:
+    document = _document(len(texts))
+    for page, text in zip(document.pages, texts, strict=True):
+        page.markdown = page.raw_text = text
+        page.blocks = []
+    return document
+
+
+_TEMPLATE = "Season plan / draft"
+_DECK = (
+    f"{_TEMPLATE}\nOrchard review",
+    f"{_TEMPLATE}\nAna Example\nVisits : \nNorway",
+    f"{_TEMPLATE}\nYield\nPears rose by a third after the drip lines were laid.",
+    "Harvest\nPlums came in two weeks early.",
+    f"{_TEMPLATE}\nVisits: Peru",
+    "Harvest\nPears came late.",
+)
+
+
+def test_pages_after_a_divider_carry_the_part_it_opens() -> None:
+    def reading(opens: str = "") -> dict[str, Any]:
+        return {"subject": "not shown", "shown_by": "not shown", "opens_part": opens, "lines": []}
+
+    reader = _Reader(
+        reading("Orchard review"),
+        reading("Visits : Norway"),
+        reading(),
+        # A title the page does not print opens nothing.
+        reading("Harvest in Chile"),
+        reading("Visits: Peru"),
+        reading(),
+    )
+    read, report = read_pages(
+        _pages(*_DECK), llm=reader, policy=_policy(), rendered=_Pages(len(_DECK))
+    )
+
+    assert [page.sections for page in read.pages] == [
+        [],
+        [],
+        ["Visits : Norway"],
+        ["Visits : Norway"],
+        [],
+        ["Visits: Peru"],
+    ]
+    assert report.as_metadata()["parts"] == 2
+
+
+def test_the_parts_a_deck_marks_itself_are_kept() -> None:
+    document = _pages(*_DECK)
+    document.pages[3].sections = ["Field notes"]
+    reader = _Reader({**_READING, "subject": "not shown", "opens_part": "Visits: Peru"})
+
+    read, _report = read_pages(document, llm=reader, policy=_policy(), rendered=_Pages(len(_DECK)))
+
+    assert [page.sections for page in read.pages] == [[], [], [], ["Field notes"], [], []]
+
+
+def test_a_heading_is_the_pages_own_where_its_first_line_is_the_templates() -> None:
+    reader = _Reader()
+    read_pages(_pages(*_DECK), llm=reader, policy=_policy(), rendered=_Pages(len(_DECK)))
+
+    assert reader.requests[3].user.endswith(
+        "Headings of the pages before:\n"
+        f"page 1: Orchard review ({_TEMPLATE})\n"
+        f"page 2: Ana Example Visits : Norway ({_TEMPLATE})\n"
+        f"page 3: Yield Pears rose by a third after the drip lines were laid. ({_TEMPLATE})"
+    )
+
+
+def test_a_part_ends_where_the_deck_returns_to_its_own_pages() -> None:
+    own = "Grower scorecard: is the season on track\n"
+    texts = [
+        own + "1 Water",
+        own + "2 Soil",
+        "Guest talk: Norway",
+        "Drip lines cut water use by a third.",
+        own + "3 Labour",
+        "Notes on the scorecard",
+        own + "4 Price",
+    ]
+    empty = {"subject": "not shown", "shown_by": "not shown", "opens_part": "", "lines": []}
+    divider = {**empty, "opens_part": "Guest talk: Norway"}
+    reader = _Reader(empty, empty, divider, empty)
+
+    read, _report = read_pages(
+        _pages(*texts), llm=reader, policy=_policy(), rendered=_Pages(len(texts))
+    )
+
+    assert [page.sections for page in read.pages] == [
+        [],
+        [],
+        [],
+        ["Guest talk: Norway"],
+        [],
+        [],
+        [],
+    ]
+
+
+def test_a_title_left_open_goes_on_and_a_divider_after_another_is_part_of_it() -> None:
+    texts = [
+        "Orchard review",
+        "Ana Example\nSite visit:\nNorway",
+        "Setting the scene",
+        "Drip lines cut water use by a third.",
+        "Harvest",
+        "Plums came early.",
+    ]
+
+    def opens(title: str) -> dict[str, Any]:
+        return {"subject": "not shown", "shown_by": "", "opens_part": title, "lines": []}
+
+    reader = _Reader(
+        *(opens(title) for title in ("", "Site visit:", "Setting the scene", "", "Harvest", ""))
+    )
+    read, _report = read_pages(
+        _pages(*texts), llm=reader, policy=_policy(), rendered=_Pages(len(texts))
+    )
+
+    assert read.pages[3].sections == ["Site visit: Norway", "Setting the scene"]
+    assert read.pages[5].sections == ["Harvest"]

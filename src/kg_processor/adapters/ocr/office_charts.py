@@ -81,7 +81,10 @@ class PlotArea:
     True when its categories run left to right (columns), False when they
     run top to bottom (horizontal bars). ``reversed`` says that columns run
     from the last category; ``read_chart`` lists horizontal bars from the top
-    whichever way their axis runs.
+    whichever way their axis runs. ``between`` says that a category has a band
+    of its own, as bars need, rather than standing on the plot's edge as a
+    line's first point may; ``x_range`` is the range of a numeric axis
+    under the plot, when the chart fixes it.
     """
 
     left: float
@@ -90,6 +93,8 @@ class PlotArea:
     height: float
     categories_across: bool | None = None
     reversed: bool = False
+    between: bool = True
+    x_range: tuple[float, float] | None = None
 
     def category_at(self, x: float, y: float, count: int) -> int | None:
         """The category whose band holds a point given in fractions of the frame."""
@@ -210,7 +215,70 @@ def read_plot_area(payload: bytes) -> PlotArea | None:
         and len(_children(plots[0], "ser")) == 1
     ):
         across = _value(_child(plots[0], "barDir")) != "bar"
-    return PlotArea(left, top, width, height, across, _reversed_categories(plot_area))
+    crossing = {_value(_child(axis, "crossBetween")) for axis in _children(plot_area, "valAx")}
+    return PlotArea(
+        left,
+        top,
+        width,
+        height,
+        across,
+        _reversed_categories(plot_area),
+        between="midCat" not in crossing,
+        x_range=_range_below(plot_area),
+    )
+
+
+def _range_below(plot_area: Element) -> tuple[float, float] | None:
+    """The least and greatest value of a numeric axis under the plot, when both are fixed."""
+
+    for axis in _children(plot_area, "valAx"):
+        scaling = _child(axis, "scaling")
+        if _value(_child(axis, "axPos")) != "b" or scaling is None:
+            continue
+        low, high = (_float(_value(_child(scaling, name))) for name in ("min", "max"))
+        backwards = _value(_child(scaling, "orientation")) == "maxMin"
+        if low is not None and high is not None and not backwards:
+            return low, high
+    return None
+
+
+def read_series_colours(payload: bytes) -> list[tuple[tuple[str, ...], bool]]:
+    """Each series' colour and whether a line draws it, in ``read_chart``'s order."""
+
+    root = ElementTree.fromstring(payload)
+    chart = _child(root, "chart")
+    plot_area = _child(chart, "plotArea") if chart is not None else None
+    colours: list[tuple[tuple[str, ...], bool]] = []
+    for plot in plot_area if plot_area is not None else ():
+        plot_name = _local_name(plot.tag)
+        if plot_name in _PLOT_TYPES:
+            colours.extend(
+                (_series_colour(node, plot_name), _PLOT_TYPES[plot_name] in {"line", "scatter"})
+                for node in _children(plot, "ser")
+            )
+    return colours
+
+
+def _series_colour(node: Element, plot_name: str) -> tuple[str, ...]:
+    """A series' own colour, or the one that all its points are given one by one."""
+
+    points = {
+        _fill_colours(_point_properties(point, plot_name)) for point in _children(node, "dPt")
+    } - {()}
+    values, _format = _numbers(_child(node, "yVal" if plot_name in _XY_PLOTS else "val"))
+    drawn = sum(value is not None for value in values)
+    if len(points) == 1 and len(_children(node, "dPt")) >= max(drawn, 1):
+        return points.pop()
+    return shape_colours(_child(node, "spPr"))
+
+
+def shape_colours(properties: Element | None) -> tuple[str, ...]:
+    """What a shape is seen in: its fill, or its line's colour when it has no fill."""
+
+    if properties is None:
+        return ()
+    line = _child(properties, "ln")
+    return _fill_colours(properties) or _fill_colours(line)
 
 
 def _reversed_categories(plot_area: Element) -> bool:

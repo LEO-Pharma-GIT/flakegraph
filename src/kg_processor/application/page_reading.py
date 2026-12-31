@@ -12,7 +12,8 @@ What adds to the page (see ``page_lines``) is appended to it as one block, so
 that chunking, extraction, evidence and search treat it as text with a source,
 marked as read from a picture. What the page is about, where only a flag or an
 earlier heading says so, becomes a part the page stands in, which every passage
-of the page carries.
+of the page carries; so does the title of the divider page before it, in a
+document whose file does not mark its parts.
 """
 
 from __future__ import annotations
@@ -72,10 +73,20 @@ _REPEATING_SHARE = 0.12
 # closes with a quoted word of its own has marks inside and no comma after them.
 _QUOTED_ITEM_RE = re.compile(r'^\s*"(?:([^"]*)"|(.*)",)\s*$')
 _NO_STATEMENT_RE = re.compile(
-    r"[\W_]*(?:subject|shown_by|lines)\W*:|not shown\W*$"
+    r"[\W_]*(?:subject|shown_by|opens_part|lines)\W*:|not shown\W*$"
     r"|(?:the|this) (?:page|slide)(?:'s)?(?: title| heading)? is (?:about|titled|headed)\b",
     re.I,
 )
+_NO_LETTER_RE = re.compile(r"[\d\W_]+")
+# A line on this many pages, and on this share of them, is the template's.
+_REPEATED_PAGES = 3
+_REPEATED_SHARE = 0.15
+# A shorter line, such as "Key findings", heads pages of any part.
+_TEMPLATE_WORDS = 4
+# A title that ends so goes on in the line below it.
+_OPEN_ENDS = (":", "|", "-", "\N{EN DASH}")
+# A page with more words than this has something to say of its own.
+_MAX_DIVIDER_WORDS = 25
 _LIST_MARK_RE = re.compile(r"^\s*(?:[-*•#]+|\d+[.)])\s+")
 
 Outcome = Literal["read", "cached", "failed", "unusable", "rejected"]
@@ -116,6 +127,8 @@ class PageReading(BaseModel):
     # What on the page, or before it, shows the subject: asked for so that the
     # model looks for it rather than guesses, and kept with the reading only.
     shown_by: str = ""
+    # The title of the part that a divider page opens; empty on any other page.
+    opens_part: str = ""
     lines: list[str] = Field(default_factory=list)
 
 
@@ -131,6 +144,7 @@ class PageReport:
     outcomes: Counter[str] = field(default_factory=Counter)
     skipped: Counter[str] = field(default_factory=Counter)
     subjects: int = 0
+    parts: int = 0
     lines: int = 0
     corrected: int = 0
     left_out: Counter[str] = field(default_factory=Counter)
@@ -147,6 +161,7 @@ class PageReport:
             "rejected": self.outcomes["rejected"],
             "skipped": dict(sorted(self.skipped.items())),
             "subjects": self.subjects,
+            "parts": self.parts,
             "lines": self.lines,
             "corrected": self.corrected,
             "left_out": dict(sorted(self.left_out.items())),
@@ -177,10 +192,11 @@ def read_pages(  # noqa: PLR0913 - one document's reading context.
         report.skipped["over_limit"] = len(document.pages) - len(pages)
 
     rejections = PictureRejections()
+    repeated = _repeated_lines(document)
 
     def read_one(_index: int, position: int) -> tuple[PageReading | None, Outcome]:
         picture = rendered.page(position + 1)
-        request = _reading_request(document, position, picture, policy)
+        request = _reading_request(document, position, picture, policy, repeated)
         digest = sha256_hex(f"{sha256_hex(picture.data)}:{request.user}")
         cached = cached_reading(digest) if cached_reading is not None else None
         if cached is not None:
@@ -223,6 +239,10 @@ def read_pages(  # noqa: PLR0913 - one document's reading context.
         [unquote(document.source_uri), *(page.markdown or page.raw_text for page in document.pages)]
     )
     updated = list(document.pages)
+    parts = _parts_opened(document, [reading for reading, _outcome in outcomes], repeated)
+    report.parts = len({tuple(part) for part in parts.values()})
+    for index, part in parts.items():
+        updated[index] = updated[index].model_copy(update={"sections": part})
     for index, (reading, outcome) in enumerate(outcomes):
         report.outcomes[outcome] += 1
         if reading is None:
@@ -230,7 +250,7 @@ def read_pages(  # noqa: PLR0913 - one document's reading context.
         kept = keep_what_adds(
             reading.subject,
             _clean_lines(reading.lines),
-            pages[index],
+            updated[index],
             document_text=document_text,
             file_name=name,
         )
@@ -238,9 +258,97 @@ def read_pages(  # noqa: PLR0913 - one document's reading context.
         report.lines += len(kept.lines)
         report.corrected += kept.corrected
         report.left_out.update(kept.left_out)
-        updated[index] = _with_reading(pages[index], kept, document.file_id)
+        updated[index] = _with_reading(updated[index], kept, document.file_id)
     metadata = {**document.provider_metadata, PAGE_READING_TASK: report.as_metadata()}
     return document.model_copy(update={"pages": updated, "provider_metadata": metadata}), report
+
+
+def _parts_opened(
+    document: ParsedDocument, readings: list[PageReading | None], repeated: frozenset[str]
+) -> dict[int, list[str]]:
+    """The part each page stands in, by its place, as the dividers before it name it.
+
+    Only for a document whose file does not say: a deck saved as a PDF keeps its
+    dividers and loses what marks them as such. A divider holds few words, its
+    title among them; a page the model takes for one that says more is none.
+
+    A part ends at the next divider, or where the pages before it go on: a deck
+    may take in a few pages of another and then return to its own, which shows
+    in a line of its template that those pages do not carry. A divider right after
+    another opens a part of that one's.
+    """
+
+    if any(page.sections for page in document.pages):
+        return {}
+    template = [
+        {bare for line in _lines(page) if (bare := _bare(line)) in repeated}
+        for page in document.pages
+    ]
+    parts: dict[int, list[str]] = {}
+    opened: list[str] = []
+    since = 0
+    for index, reading in enumerate(readings):
+        if opened and _resumes(template, since, index):
+            opened = []
+        page = document.pages[index]
+        # The first page is the document's own title, which its name already gives.
+        title = _divider_title(page, reading, repeated) if index else ""
+        if title:
+            opened = [*(opened[-1:] if since == index - 1 else []), title]
+            since = index
+        elif opened:
+            parts[index] = opened
+    return parts
+
+
+def _divider_title(page: ParsedPage, reading: PageReading | None, repeated: frozenset[str]) -> str:
+    """The title a page is a divider with, as far as the page bears the reading out."""
+
+    title = " ".join(reading.opens_part.split()).strip(" .") if reading is not None else ""
+    own = " ".join(" ".join(_own_lines(page, repeated)).split())
+    printed = "".join((page.markdown or page.raw_text).casefold().split())
+    if (
+        not title
+        or len(own.split()) > _MAX_DIVIDER_WORDS
+        or "".join(title.casefold().split()) not in printed
+    ):
+        return ""
+    if title.endswith(_OPEN_ENDS):
+        # "Site visits:" stands above the name of the site.
+        title = f"{title} {own.partition(title)[2].strip()}".strip()
+    return title.rstrip("".join((" ", *_OPEN_ENDS)))
+
+
+def _resumes(template: list[set[str]], since: int, index: int) -> bool:
+    """Whether a page takes up a template's line left off where the part ``since`` opened."""
+
+    within = set[str]().union(*template[since:index])
+    before = set[str]().union(*template[:since])
+    return any(len(line.split()) >= _TEMPLATE_WORDS for line in (template[index] & before) - within)
+
+
+def _repeated_lines(document: ParsedDocument) -> frozenset[str]:
+    """The lines that stand on several pages, numbers aside: a template's, not a page's own."""
+
+    counts = Counter(
+        line for page in document.pages for line in {_bare(line) for line in _lines(page)} if line
+    )
+    least = max(_REPEATED_PAGES, len(document.pages) * _REPEATED_SHARE)
+    return frozenset(line for line, count in counts.items() if count >= least)
+
+
+def _bare(line: str) -> str:
+    return " ".join(_NO_LETTER_RE.sub(" ", line).casefold().split())
+
+
+def _lines(page: ParsedPage) -> list[str]:
+    return [line.strip("# \t") for line in (page.markdown or page.raw_text).splitlines()]
+
+
+def _own_lines(page: ParsedPage, repeated: frozenset[str]) -> list[str]:
+    """A page's lines with words of their own, without those its template repeats."""
+
+    return [line for line in _lines(page) if (bare := _bare(line)) and bare not in repeated]
 
 
 def _usable_reading(
@@ -315,14 +423,18 @@ def _with_reading(page: ParsedPage, kept: KeptReading, file_id: str) -> ParsedPa
 
 
 def _reading_request(
-    document: ParsedDocument, position: int, picture: PagePicture, policy: PagePolicy
+    document: ParsedDocument,
+    position: int,
+    picture: PagePicture,
+    policy: PagePolicy,
+    repeated: frozenset[str],
 ) -> StructuredCompletionRequest:
     template = get_prompt_template(PAGE_READING_TASK)
     return StructuredCompletionRequest(
         task_name=PAGE_READING_TASK,
         model=policy.model,
         system=template.text,
-        user=_page_context(document, position, picture.lines),
+        user=_page_context(document, position, picture.lines, repeated),
         json_schema=page_reading_schema(),
         timeout_seconds=policy.timeout_seconds,
         max_tokens=policy.max_output_tokens,
@@ -341,7 +453,9 @@ def _reading_request(
     )
 
 
-def _page_context(document: ParsedDocument, position: int, lines: list[PageLine]) -> str:
+def _page_context(
+    document: ParsedDocument, position: int, lines: list[PageLine], repeated: frozenset[str]
+) -> str:
     """What goes with a page's picture: its text by place, its charts, and what came before."""
 
     page = document.pages[position]
@@ -366,19 +480,26 @@ def _page_context(document: ParsedDocument, position: int, lines: list[PageLine]
     headings = [
         f"page {earlier.page_number}: {heading}"
         for earlier in document.pages[max(0, position - _MAX_HEADINGS) : position]
-        if (heading := _heading(earlier))
+        if (heading := _heading(earlier, repeated))
     ]
     if headings:
         parts.append("Headings of the pages before:\n" + "\n".join(headings))
     return "\n\n".join(parts)
 
 
-def _heading(page: ParsedPage) -> str:
-    """The first line of a page, which heads it on most slides."""
+def _heading(page: ParsedPage, repeated: frozenset[str]) -> str:
+    """The first line of a page, which heads it on most slides.
 
-    text = page.markdown or page.raw_text
-    first = next((line for line in text.splitlines() if line.strip("# \t")), "")
-    return first.strip("# \t")[:_MAX_HEADING_CHARACTERS]
+    Where that line is on many pages it may be the template's, so the page's
+    first line of its own goes before it; a page of few words gives them all.
+    """
+
+    first = next((line for line in _lines(page) if line), "")
+    own = _own_lines(page, repeated)
+    if own and _bare(first) in repeated:
+        text = " ".join(own)
+        first = f"{text if len(text.split()) <= _MAX_DIVIDER_WORDS else own[0]} ({first})"
+    return first[:_MAX_HEADING_CHARACTERS]
 
 
 def _file_name(document: ParsedDocument) -> str:
@@ -393,12 +514,13 @@ def page_reading_schema() -> dict[str, Any]:
         "properties": {
             "subject": {"type": "string", "maxLength": _MAX_SUBJECT_CHARACTERS},
             "shown_by": {"type": "string", "maxLength": _MAX_SUBJECT_CHARACTERS},
+            "opens_part": {"type": "string", "maxLength": _MAX_SUBJECT_CHARACTERS},
             "lines": {
                 "type": "array",
                 "maxItems": _MAX_LINES,
                 "items": {"type": "string", "maxLength": _MAX_LINE_CHARACTERS},
             },
         },
-        "required": ["subject", "shown_by", "lines"],
+        "required": ["subject", "shown_by", "opens_part", "lines"],
         "additionalProperties": False,
     }

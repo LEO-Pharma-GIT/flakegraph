@@ -111,13 +111,15 @@ _PROVIDER_OCR_CACHE_FIELDS = {
 #   builtin_text 13: a chart of horizontal bars lists them from the top, as drawn.
 #   builtin_text 14: a slide's page names the divider slides and the named
 #     section it stands under.
+#   builtin_text 15: a chart without names of its own takes its categories and
+#     series from the axis labels and the legend set around it.
 #   MinerU 2: HTML table blocks rendered as markdown tables with structure.
 #   fallback 1: an Office document the primary read any text from keeps that
 #     reading, however sparse its slides; only one without text goes to the
 #     secondary.
 OCR_PARSER_REVISIONS: dict[str, int] = {
     "fallback": 1,
-    "builtin_text": 14,
+    "builtin_text": 15,
     "mineru_internal": 2,
     "mineru_api": 2,
 }
