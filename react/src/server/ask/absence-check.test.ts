@@ -3,6 +3,7 @@ import type { GraphDataset } from "../protocol/schema";
 import {
   absenceCheck,
   absenceClaimed,
+  absencesIn,
   evidenceSeen,
   followUpNote,
   MAX_FOLLOW_UP_DOCUMENTS,
@@ -194,5 +195,34 @@ describe("the check an answer is held back by", () => {
     // Once the collection was searched, the rejection stands as written.
     const wide = [...results, searched(["doc_post"])];
     expect(absenceCheck({ dataset, question, scope: scope(["Region North"]), results: wide, made: { read: false, search: false } })?.check("The premise does not hold.") ?? null).toBeNull();
+  });
+});
+
+describe("what an answer says is missing, as words to search for", () => {
+  it("keeps what each sentence is about and drops the words that deny", () => {
+    const answer = [
+      "**Short answer:** No document states an exact approval date for Product Alpha in Region North. The first launch was in Region South.",
+      "- The total by the end of July is not given in the documents read.",
+      "- No data.",
+    ].join("\n");
+    const found = absencesIn(answer);
+    expect(found.map((one) => one.said)).toEqual([
+      "Short answer: No document states an exact approval date for Product Alpha in Region North.",
+      "The total by the end of July is not given in the documents read.",
+    ]);
+    expect(found[0]!.query).toContain("exact approval date for Product Alpha in Region North");
+    expect(found[0]!.query).not.toMatch(/no document/i);
+    expect(found[1]!.query).not.toMatch(/not given/i);
+  });
+
+  it("keeps the denial of a long sentence, however late it comes", () => {
+    const long = `The tracker lists ${"Region North and Region South, ".repeat(14)}while the approval date for Product Alpha is not stated in it.`;
+    const [found] = absencesIn(long);
+    expect(found!.said).toContain("the approval date for Product Alpha is not stated in it.");
+    expect(found!.said.length).toBeLessThanOrEqual(303);
+  });
+
+  it("finds none in an answer that states what it was asked", () => {
+    expect(absencesIn("Product Alpha was approved on 4 May 2031. Awareness rose from 12% to 18%.")).toEqual([]);
   });
 });

@@ -14,7 +14,8 @@ import { answerFromGrounding, emptyGrounding, groundingFromToolOutput, mergeGrou
 import { loadAskDataset, perspectiveScope, resolveAskRun } from "./load";
 import { classifyQuestion } from "./question-scope";
 import { probeAskModel, resolveAskModel } from "./model";
-import { answerCheckEnabled, checkAnswer, evidenceFromOutput, readOneByOne } from "./answer-check";
+import { answerCheckEnabled, evidenceFromOutput, readOneByOne } from "./answer-check";
+import { checkedAnswer, documentsShown } from "./checked-answer";
 import { renderStudies, studyFindingsFromOutput, type StudyFinding } from "./per-document";
 import { encodeAskEvent } from "./protocol";
 import { acceptFormat, clampTopK, extractQuestion, parseDocumentIds, parseMode, toUiUserMessage } from "./request";
@@ -200,6 +201,7 @@ function streamAskUi(args: Answering & { body: AskRequestBody }) {
       // Once documents have been read one by one, the answer written from
       // their findings is held back, checked against them, and sent checked.
       const evidence: string[] = [];
+      const shown = new Set<string>();
       let read = false;
       let held = "";
       let answered = false;
@@ -223,22 +225,24 @@ function streamAskUi(args: Answering & { body: AskRequestBody }) {
           }
           const found = evidenceFromOutput(chunk.output);
           if (found) evidence.push(found);
+          for (const id of documentsShown(chunk.output)) shown.add(id);
           read ||= readOneByOne(chunk.output);
         }
         answered ||= chunk.type === "text-delta" && Boolean(chunk.delta);
         failed ||= chunk.type === "error" || chunk.type === "abort";
       }
+      let listed = [...studies.values()];
       if (held.trim()) {
         let text = held;
         if (!failed) {
           writer.write({ type: "data-status", data: { phase: "answering", message: "Checking the answer against the documents" }, transient: true });
-          text = await checkAnswer({ question: args.question, answer: held, evidence, signal: args.request.signal });
+          ({ answer: text, studies: listed } = await checkedAnswer({ dataset: await args.dataset, question: args.question, answer: held, evidence, studies: listed, documentIds: shown, scope: args.scope, signal: args.request.signal }));
         }
         writer.write({ type: "text-start", id: "answer" });
         writer.write({ type: "text-delta", id: "answer", delta: text });
         writer.write({ type: "text-end", id: "answer" });
       }
-      const appendix = answered && !failed ? renderStudies([...studies.values()]) : "";
+      const appendix = answered && !failed ? renderStudies(listed) : "";
       if (appendix) {
         writer.write({ type: "text-start", id: "studies" });
         writer.write({ type: "text-delta", id: "studies", delta: `\n\n${appendix}` });
@@ -342,6 +346,7 @@ function streamAskNdjson(args: Answering): Response {
         const seenCitations = new Set<string>();
         const studies = new Map<string, StudyFinding>();
         const evidence: string[] = [];
+        const shown = new Set<string>();
         let read = false;
         for await (const chunk of uiStream) {
           if (args.request.signal.aborted) {
@@ -374,6 +379,7 @@ function streamAskNdjson(args: Answering): Response {
             }
             const found = evidenceFromOutput(chunk.output);
             if (found) evidence.push(found);
+            for (const id of documentsShown(chunk.output)) shown.add(id);
             read ||= readOneByOne(chunk.output);
             const next = groundingFromToolOutput(chunk.output);
             grounding = mergeGrounding(grounding, next);
@@ -397,14 +403,15 @@ function streamAskNdjson(args: Answering): Response {
         // A question without an answer ends in an error, never in a `done`
         // that a caller could pass on as the graph's answer.
         let written = (textParts.join("") || earlierText).trim();
+        let listed = [...studies.values()];
         if (written && read && answerCheckEnabled()) {
           send({ type: "status", phase: "answering", message: "Checking the answer against the documents" });
-          written = (await checkAnswer({ question: args.question, answer: written, evidence, signal: args.request.signal })).trim();
+          ({ answer: written, studies: listed } = await checkedAnswer({ dataset: await args.dataset, question: args.question, answer: written, evidence, studies: listed, documentIds: shown, scope: args.scope, signal: args.request.signal }));
           send({ type: "text", delta: written });
         }
         // Every document read one by one that bears on the question follows the
         // answer with what it says, so none is left out however the answer is written.
-        const appendix = written ? renderStudies([...studies.values()]) : "";
+        const appendix = written ? renderStudies(listed) : "";
         if (appendix) {
           send({ type: "text", delta: `\n\n${appendix}` });
         }

@@ -28,12 +28,13 @@ import {
   renderDataResult,
 } from "./data-tables";
 import { runDataSql } from "./data-sql";
+import { datedDocuments } from "./dated-documents";
 import { askEmbeddingFor, prepareDense } from "./dense";
 import { resolveAskEmbeddings } from "./embedding-model";
 import { formatGraphSearch, hasGraphHit } from "./format";
 import { graphSearch } from "./graph-search";
 import { structuredObservation } from "./observations";
-import { documentPassageCount, searchPassages, type PassageHit } from "./passages";
+import { documentPassageCount, documentPassages, searchPassages, type PassageHit } from "./passages";
 import { documentRecords, ORGANIZATION_ROLES, renderRecord } from "./card-record";
 import { selectDocuments } from "./select-documents";
 import {
@@ -54,6 +55,7 @@ import {
   PER_DOCUMENT_MAX_SECTIONS,
   PER_DOCUMENT_PASSAGES,
   PER_DOCUMENT_PASSAGES_PER_ASPECT,
+  PER_DOCUMENT_WHOLE_SECTIONS,
   REREAD_PASSAGES,
   REREAD_CONTEXT_CHAR_LIMIT,
   SECTION_CANDIDATES,
@@ -76,7 +78,7 @@ import {
   searchEvidence,
   searchRelations,
 } from "./retrieve";
-import { intersectIds, scopeDataset, scopedDocumentIds } from "./scope";
+import { intersectIds, scopeDataset, scopedChunkIds, scopedDocumentIds } from "./scope";
 import type { AskScope, QueryMode, QueryRetrievalPlan, SearchProgressUpdate } from "./types";
 
 /**
@@ -130,9 +132,7 @@ export function createAskTools(input: AskToolSession) {
   // the index for every question and lose the chunks' section headings.
   const embedding = askEmbeddingFor(input.dataset, resolveAskEmbeddings());
   prepareDense(input.dataset, embedding);
-  const scopedChunkIds = input.scope?.search || input.scope?.communityIds?.length
-    ? new Set(session.dataset.chunks.map((chunk) => String(chunk.id ?? chunk.chunk_id ?? "")))
-    : undefined;
+  const allowedChunkIds = scopedChunkIds(input.dataset, input.scope);
   const documentScope = (documentIds: string[] | undefined) => {
     const available = listGraphDocuments(session.dataset);
     const availableIds = new Set(available.map((document) => document.id));
@@ -217,7 +217,7 @@ Use this first for any factual question: exact facts, numbers, percentages, date
           topK: topK ?? PASSAGE_DEFAULT_TOP_K,
           expand: expand ?? false,
           documentIds: scoped.documentIds,
-          chunkIds: scopedChunkIds,
+          chunkIds: allowedChunkIds,
           embedding,
           abortSignal: options?.abortSignal,
         });
@@ -343,15 +343,27 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
                 words,
                 scope: session.question?.scope,
                 embedding,
-                chunkIds: scopedChunkIds,
+                chunkIds: allowedChunkIds,
                 signal: options?.abortSignal,
               })
             : null;
+        // Chosen by the model alone, they may miss the source the question describes by its date.
+        const dated =
+          selection || askerScoped || followUp
+            ? []
+            : await datedDocuments(input.dataset, session.question?.asked ?? question, picked.map((card) => card.documentId), {
+                query: words,
+                available: new Set(listGraphDocuments(session.dataset).map((document) => document.id)),
+                chunkIds: allowedChunkIds,
+                embedding,
+                abortSignal: options?.abortSignal,
+              });
+        const ofItsDate = dated.length ? findDocuments(session.dataset, { documentIds: dated, limit: dated.length }).cards : [];
         const seenCards = new Set<string>();
         // A document filed more than once is read once, from the first of its files chosen.
         const chosen = distinctCards(
           session.dataset,
-          [...picked, ...(selection?.cards ?? [])].filter((card) => !seenCards.has(card.documentId) && Boolean(seenCards.add(card.documentId))),
+          [...picked, ...ofItsDate, ...(selection?.cards ?? [])].filter((card) => !seenCards.has(card.documentId) && Boolean(seenCards.add(card.documentId))),
         ).slice(0, PER_DOCUMENT_MAX_DOCUMENTS);
         if (chosen.length === 0) {
           return structuredObservation("GRAPH_EMPTY_RESULT", { question, tool: "readEachDocument" });
@@ -374,7 +386,7 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
               query,
               topK,
               documentIds: [card.documentId],
-              chunkIds: scopedChunkIds,
+              chunkIds: allowedChunkIds,
               embedding,
               abortSignal: options?.abortSignal,
             });
@@ -403,7 +415,7 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
           // What the reading had no room for is still to be read.
           const held = passagesShown(source);
           const shown = new Set(kept.slice(0, held).map((passage) => passage.chunkId));
-          return { ...source, ...(deep ? {} : { moreSections: () => sectionsFor(card.documentId, shown, kept.slice(held)) }) };
+          return { ...source, ...(deep ? {} : { moreSections: (whole: boolean) => sectionsFor(card.documentId, shown, kept.slice(held), whole) }) };
         };
         // A document whose first reading bears on the question, with more
         // passages bearing on it than that reading held, is read in further
@@ -412,7 +424,9 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
         // already read, in the document's order, packed one reading's worth to
         // a section. Without a reranker there is no score to say which bear on
         // it, and only what the first reading had no room for is read further.
-        const sectionsFor = async (documentId: string, alreadyRead: Set<string>, unread: PassageHit[]): Promise<DocumentPassage[][]> => {
+        // One of the few documents a question rests on is read whole instead:
+        // its best-scored passages first, then the rest, as far as they fit.
+        const sectionsFor = async (documentId: string, alreadyRead: Set<string>, unread: PassageHit[], whole: boolean): Promise<DocumentPassage[][]> => {
           if (documentPassageCount(input.dataset, documentId) <= alreadyRead.size) {
             return [];
           }
@@ -421,15 +435,16 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
               searchPassages(input.dataset, {
                 query,
                 topK: SECTION_CANDIDATES,
-                minScore: SECTION_MIN_SCORE,
+                ...(whole ? {} : { minScore: SECTION_MIN_SCORE }),
                 documentIds: [documentId],
-                chunkIds: scopedChunkIds,
+                chunkIds: allowedChunkIds,
                 embedding,
                 abortSignal: options?.abortSignal,
               }),
             ),
           );
-          if (!found.some((result) => result.reranked)) {
+          const most = whole ? PER_DOCUMENT_WHOLE_SECTIONS : PER_DOCUMENT_MAX_SECTIONS;
+          if (!whole && !found.some((result) => result.reranked)) {
             // Without a score to say which others bear on it, what the first reading had no room for is read.
             return packSections(unread.map(toPassage));
           }
@@ -441,12 +456,16 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
             if (!seen || (passage.relevance ?? 0) > (seen.relevance ?? 0)) best.set(passage.chunkId, passage);
           }
           const further = [...best.values()].sort((left, right) => (right.relevance ?? 0) - (left.relevance ?? 0));
-          let room = (PER_DOCUMENT_MAX_SECTIONS - 1) * (PER_DOCUMENT_CONTEXT_CHAR_LIMIT - SECTION_HEADER_ROOM);
+          if (whole) {
+            further.push(...documentPassages(input.dataset, documentId, allowedChunkIds).filter((passage) => !alreadyRead.has(passage.chunkId) && !best.has(passage.chunkId)));
+          }
+          let room = (most - 1) * (PER_DOCUMENT_CONTEXT_CHAR_LIMIT - SECTION_HEADER_ROOM);
           const kept = further.filter((passage) => (room -= passage.text.length + 16) >= 0);
           return packSections(
             kept
               .sort((left, right) => (left.pageNumber ?? 0) - (right.pageNumber ?? 0))
               .map(toPassage),
+            most,
           );
         };
         // Each document is read as soon as its own passages are found; its
@@ -456,6 +475,8 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
           signal: options?.abortSignal,
           assumptions: session.question?.scope?.assumptions ?? [],
           aspects,
+          // Few enough documents named by the agent are the ones the question is about.
+          named: new Set(picked.length <= NAMED_FEW ? picked.map((card) => card.documentId) : []),
           onProgress: (done: number, total: number) =>
             session.onProgress?.({ phase: "searching_evidence", message: `Read ${done} of ${total} documents`, detail: question }),
         };
@@ -508,6 +529,8 @@ Use it whenever the answer spans documents: comparing them, listing or counting 
             documents: findings.filter((finding) => finding.sections).length,
             readings: findings.reduce((sum, finding) => sum + (finding.sections?.read ?? 0), 0),
           },
+          // The pages each document was read from, for diagnosis: whether a missed fact was overlooked or never shown.
+          pagesShown: Object.fromEntries(findings.map((finding) => [finding.documentId, finding.pagesShown ?? []])),
           // Why each unread document could not be read, for diagnosis; the model reads only the text.
           unread: findings.flatMap((finding) => (finding.failure ? [{ documentId: finding.documentId, reason: finding.failure.slice(0, 300) }] : [])),
           documentIds: findings.filter((finding) => finding.relevant).map((finding) => finding.documentId),
@@ -1023,7 +1046,11 @@ export function readingWords(asked: string | undefined, worded: string): string 
 }
 
 /** Passages packed into sections of one reading's size, at most the sections a document may add. */
-export function packSections(passages: DocumentPassage[], limit = PER_DOCUMENT_CONTEXT_CHAR_LIMIT - SECTION_HEADER_ROOM): DocumentPassage[][] {
+export function packSections(
+  passages: DocumentPassage[],
+  most = PER_DOCUMENT_MAX_SECTIONS,
+  limit = PER_DOCUMENT_CONTEXT_CHAR_LIMIT - SECTION_HEADER_ROOM,
+): DocumentPassage[][] {
   const sections: DocumentPassage[][] = [];
   let current: DocumentPassage[] = [];
   let used = 0;
@@ -1031,7 +1058,7 @@ export function packSections(passages: DocumentPassage[], limit = PER_DOCUMENT_C
     const size = passage.text.length + passage.sectionPath.join(" > ").length + 16;
     if (current.length && used + size > limit) {
       sections.push(current);
-      if (sections.length >= PER_DOCUMENT_MAX_SECTIONS - 1) {
+      if (sections.length >= most - 1) {
         return sections;
       }
       current = [];
@@ -1041,8 +1068,10 @@ export function packSections(passages: DocumentPassage[], limit = PER_DOCUMENT_C
     used += size;
   }
   if (current.length) sections.push(current);
-  return sections.slice(0, PER_DOCUMENT_MAX_SECTIONS - 1);
+  return sections.slice(0, most - 1);
 }
 
 // Room in a section for the document's name, folder and the note on which reading it is.
 const SECTION_HEADER_ROOM = 600;
+/** So few documents named for a reading are the question's own, each worth reading whole. */
+const NAMED_FEW = 3;

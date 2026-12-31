@@ -1314,7 +1314,7 @@ def _label_and_question(
     own. Every other text is part of the label, in the codebook's column
     order: a grid of therapies by severity labels each column with both, and
     a grid of products by attribute names the product its ticked option
-    stands for ("1 = Alitretinoin") beside the attribute. A tick that only
+    stands for ("1 = Brand A") beside the attribute. A tick that only
     says it was ticked ("1 = Yes") adds nothing.
     """
 

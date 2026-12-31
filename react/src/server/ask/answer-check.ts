@@ -1,6 +1,7 @@
 import { streamText } from "ai";
 import { errorMessage } from "./errors";
 import { answerModel, resolveAskModel } from "./model";
+import { numbersIn } from "./per-document";
 
 /**
  * A written answer checked against the evidence it was written from: corrected
@@ -23,6 +24,9 @@ import { answerModel, resolveAskModel } from "./model";
 const MAX_EVIDENCE_CHARACTERS = 400_000;
 const CHECK_TIMEOUT_MS = 20 * 60_000;
 const CHECK_MAX_OUTPUT_TOKENS = 12_000;
+// Under this an answer is a line at most, and the check may write a full one:
+// a model now and then ends on "I will do that" with every finding before it.
+const LINE_CHARACTERS = 80;
 
 const CHECK_SYSTEM = `You check, correct and complete an answer against the evidence it was written from: what a reader found in each document, each fact marked with its kind - result, expectation, reaction, conclusion, cited, method - and the document's own words, and the passages and quotes searches returned.
 
@@ -31,12 +35,16 @@ Find every place the answer goes beyond or against that evidence:
 - overstated: the finding is an expectation, a reaction to something shown or tested, a document's conclusion, a cited claim, or one document's result, but the answer states it as an observed result or as holding generally;
 - unsupported cause: it gives something as a reason for, cause of or effect of something else where no finding presents it so - what holds people back from starting or extending something, or a preference for an alternative, is not a reason they stop or leave it;
 - wrong detail: a number, date, place, group, source or attribution differs from the finding's;
+- wrong opening: it opens with yes where what it goes on to say is no, or the other way round;
+- guessed long form: it says what an abbreviation stands for though no finding spells it out - keep the abbreviation, drop the long form;
+- named source passed over: the question names a document, plan or meeting, and an item that document gives on the question is missing from the main part;
 - wrong count: a total that does not match the items the answer itself lists, or the documents the evidence counts - recount the items the evidence holds first; a total that drops items the evidence supports is not a correction;
 - denied: it says the documents do not cover or support something a finding states, or rejects the question or one of its assumptions although findings support it;
-- absent: it says something does not exist, is not stated, or is missing from a document or the collection, where the evidence only shows it was not found in what was read - say it is not shown in the documents read, naming them; a chart or picture the evidence gives as an image placeholder holds values that could not be read, not none;
+- missing after all: under "Searched again" stand passages found after the answer was written, each under the sentence that says something is missing. Where one states that very thing - the same product, place, group and date - give what it states, with its document, in place of the sentence and of any figure or date the answer worked out or put forward instead; where none does, the sentence stands;
+- absent: it says something does not exist, is not stated, or is missing from a document or the collection, where the evidence only shows it was not found in what was read - say it is not shown in the documents read, naming them; a chart or picture the evidence gives as an image placeholder holds values that could not be read, not none. A document whose catalogue card alone was shown was not read: take out what the answer says it lacks, and say it was found but not read;
 - narrowed: it reads the question more strictly than it says - excludes a document, study or item that the findings show does or covers what the question names (as one part of a broader study, or for one group among several), or demands identical results where the question asks what recurs. Leaving out of a list or count one that only gives context or mentions it is not narrowing.
 
-Then go through the evidence document by document, those listed first above all, and find every point the answer leaves out that a person asking the question would want: what a document concludes, recommends or warns of on it, a difference it found between groups, places, products or times, a driver or a limit, what speaks against.
+Then go through the evidence document by document, those listed first above all, and find every point the question asks for that the answer leaves out: what a document concludes, recommends or warns of on just that, a difference it found between the groups, places, products or times the question is about, a driver or a limit of what it asks about, what speaks against it. What the documents say of other things is no such point.
 
 Write the answer with those places corrected and those points added, each to the section it belongs to, in one or two sentences with its numbers and document; nothing that does not answer the question, nothing the answer already says. Correct an opening that does not answer the question as the evidence does. Otherwise keep the answer: its structure, headings, wording, document names and every other claim. Write only the answer, from its first line, with no note on what changed; where it holds and leaves nothing out, write it out as it is.`;
 
@@ -68,8 +76,8 @@ export function answerCheckEnabled(): boolean {
 }
 
 /**
- * Whether a checked answer still is the answer: near its length, with most of
- * its headings. A model that has used up its thinking goes on thinking where
+ * Whether a checked answer still is the answer: near its length, unless that
+ * was a line, with most of its headings. A model that has used up its thinking goes on thinking where
  * the answer should be, and writes notes on it, with the answer after them or
  * without.
  */
@@ -78,7 +86,18 @@ function keepsAnswer(checked: string, answer: string): boolean {
   const lines = new Set(checked.split("\n").map((line) => line.trim()));
   const kept = headings.filter((heading) => lines.has(heading.trim())).length;
   const length = checked.length / answer.trim().length;
-  return length >= 0.5 && length <= 2 && kept >= headings.length * 0.5;
+  const line = headings.length === 0 && answer.trim().length < LINE_CHARACTERS;
+  return length >= 0.5 && (line || length <= 2) && kept >= headings.length * 0.5;
+}
+
+// More than these and the list says that the two were compared wrongly, not that the answer is.
+const MAX_UNSEEN_NUMBERS = 30;
+
+/** The numbers an answer gives, as written, that its question and evidence hold nowhere. */
+export function unseenNumbers(answer: string, source: string): string[] {
+  const known = numbersIn(source);
+  const written = answer.match(/\d[\d.,\u202f\u00a0]*\d/g) ?? [];
+  return [...new Set(written)].filter((number) => [...numbersIn(number)].some((digits) => !known.has(digits)));
 }
 
 /** The answer, corrected and completed from the evidence. */
@@ -86,6 +105,8 @@ export async function checkAnswer(args: {
   question: string;
   answer: string;
   evidence: readonly string[];
+  /** What was found by searching for what the answer says is missing (absence-search.ts). */
+  searchedAgain?: string | null;
   signal?: AbortSignal;
 }): Promise<string> {
   const model = resolveAskModel();
@@ -93,6 +114,12 @@ export async function checkAnswer(args: {
   if (!model || !args.answer.trim() || !evidence.trim()) {
     return args.answer;
   }
+  // Compared in code: a total added up wrong looks as sound as one that is right.
+  const unseen = unseenNumbers(args.answer, `${args.question}\n${evidence}\n${args.searchedAgain ?? ""}`).slice(0, MAX_UNSEEN_NUMBERS);
+  const compared = unseen.length
+    ? `\n\nNumbers in the answer that stand nowhere in the evidence: ${unseen.join("; ")}. Keep one only when it follows from figures the answer gives beside it - work it out again, over exactly those figures; else take it out with what is said of it.`
+    : "";
+  const again = args.searchedAgain ? `\n\nSearched again for what the answer says is missing:\n${args.searchedAgain}` : "";
   const timeout = AbortSignal.timeout(CHECK_TIMEOUT_MS);
   try {
     // Streamed although it is returned whole, as the answer itself is: a long
@@ -102,7 +129,7 @@ export async function checkAnswer(args: {
       maxOutputTokens: CHECK_MAX_OUTPUT_TOKENS,
       abortSignal: args.signal ? AbortSignal.any([args.signal, timeout]) : timeout,
       instructions: CHECK_SYSTEM,
-      prompt: `Question: ${args.question}\n\nEvidence:\n${evidence}\n\nAnswer:\n${args.answer}`,
+      prompt: `Question: ${args.question}\n\nEvidence:\n${evidence}${again}\n\nAnswer:\n${args.answer}${compared}`,
       onError: () => undefined,
     });
     const text = (await checked.text).trim();

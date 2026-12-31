@@ -35,9 +35,9 @@ export const PER_DOCUMENT_CONCURRENCY = 16;
  */
 export const PER_DOCUMENT_SHARED_SLOTS = 40;
 /** Passages each document is read from. */
-export const PER_DOCUMENT_PASSAGES = 10;
+export const PER_DOCUMENT_PASSAGES = 14;
 /** How much of one document's passages and card a call reads. */
-export const PER_DOCUMENT_CONTEXT_CHAR_LIMIT = 18_000;
+export const PER_DOCUMENT_CONTEXT_CHAR_LIMIT = 24_000;
 /** Passages each part of a question adds to a document's reading, beyond those for the question as a whole. */
 export const PER_DOCUMENT_PASSAGES_PER_ASPECT = 4;
 /** A document an exact match chose that came back silent is read again with this much more of it. */
@@ -58,10 +58,20 @@ export const PER_DOCUMENT_ATTEMPTS = 2;
  * length.
  */
 export const PER_DOCUMENT_MAX_SECTIONS = 6;
+/**
+ * Readings of one document at most when the question rests on it and few
+ * others: it is then read whole, or as much of it as these hold. The page that
+ * answers a question about one report often says so in other words than the
+ * question's, and a search that ranks passages by the question leaves it out.
+ */
+export const PER_DOCUMENT_WHOLE_SECTIONS = 12;
 /** Passages a search for a document's sections considers, and the reranker score that counts one as bearing on the question. */
 export const SECTION_CANDIDATES = 60;
 export const SECTION_MIN_SCORE = 0.5;
 const MAX_FACTS = 16;
+/** The facts a document's finding is summed up by, and how much of them. */
+const SUMMARY_FACTS = 6;
+const SUMMARY_CHARACTERS = 1_600;
 const MAX_FACT_CHARACTERS = 400;
 const MAX_QUOTE_CHARACTERS = 300;
 const MAX_ANSWER_CHARACTERS = 900;
@@ -69,6 +79,7 @@ const MAX_ISSUES = 5;
 /** So few documents bearing on the question are all read further, without choosing among them. */
 const MAIN_WITHOUT_CHOOSING = 3;
 const MAIN_MAX_OUTPUT_TOKENS = 1_500;
+const DECISIVE_MAX_OUTPUT_TOKENS = 400;
 
 export interface DocumentPassage {
   page: number;
@@ -94,9 +105,10 @@ export interface PerDocumentSource {
    * The further sections, found only once a first reading shows the document's
    * own work is on the question: finding and reading them costs more than the first
    * reading, and a document that says nothing on the question in its best
-   * passages rarely says it elsewhere.
+   * passages rarely says it elsewhere. `whole` asks for all of the document
+   * that was not read yet, not only what a search finds.
    */
-  moreSections?: () => Promise<DocumentPassage[][]>;
+  moreSections?: (whole: boolean) => Promise<DocumentPassage[][]>;
   /** Which of the document's readings this is, when it is read in sections. */
   part?: { index: number; of: number };
 }
@@ -129,6 +141,8 @@ export interface DocumentFinding {
   silentWithFacts?: boolean;
   /** Kept from a reading cut off or malformed part way, rather than reported unread. */
   salvaged?: boolean;
+  /** The pages whose passages its readings were shown in full, for diagnosis. */
+  pagesShown?: number[];
   /** For a document read in sections: how many readings it took, and how many of them failed. */
   sections?: { read: number; failed: number };
   /** The document's other files, when it is filed more than once: read once, as this one, and counted once. */
@@ -311,7 +325,7 @@ The question is the asker's own words, and may be followed by the agent's focus 
 
 The input may list the question's parts as numbered aspects; a document often bears on only some of them. Write the facts first, then the answer, then the premise issues, and decide relevant last, from the facts you found.
 - facts are every statement of the document that bears on any aspect, up to sixteen, the most decisive first. A statement bears on an aspect when it speaks to it even in part - for one of the places, groups, products, times or sides it asks about; when unsure, list it. What fell short - confused, failed, was rejected or held back - bears on it as much as what worked. An aspect across documents - which of them did something, how many, how they compare, which is most common or most often named - is answered by putting each document's part together, so no one document answers it whole: a document bears on it when it states its own part, the thing the answer would list, count or compare - who prepared it and for whom, where and when, what it tested, what it found. Each fact has:
-  statement - the fact in one sentence, with its number, unit, the group or base a number is of, the place and the time; never round, convert, add up or combine numbers, and give each number the document states on the question as a fact of its own. A number labelled with another group, place or time - a comparison such as "vs. US 42%" or "▲2021: 30%" - is that one's, not the document's own, and it compares with a number of the document's own only where the text joins the two, in one sentence or table row: a label on a line of its own, as a slide's loose text leaves it, is reported alone, never paired with a number near it;
+  statement - the fact in one sentence, with its number, unit, the group or base a number is of, the place and the time; never round, convert, add up or combine numbers, and give each number the document states on the question as a fact of its own. A number labelled with another group, place or time - a comparison such as "vs. US 42%" or "▲2021: 30%" - is that one's, not the document's own, and it compares with a number of the document's own only where the text joins the two, in one sentence or table row: a label on a line of its own, as a slide's loose text leaves it, is reported alone, never paired with a number near it. Keep what limits the fact: the country, product, study, group, chart or stage its heading, box or sentence gives it to, and whether the document calls it a scenario, a proposal, an example, illustrative or of an earlier date. Where the passage names none, the statement names none - never the question's;
   quote - the exact words of the passage or card it rests on, copied, not paraphrased, holding every number of the statement;
   page - the page it is on, null when not given;
   aspect - the number of the aspect it bears on, 0 when it bears on the question as a whole;
@@ -319,13 +333,19 @@ The input may list the question's parts as numbered aspects; a document often be
 - answer is what this document says on the question, in up to five sentences, keeping its numbers, units, dates, places, sample sizes and qualifiers exactly as written. Report only what it states: never what it does not mention, state or cover - a gap is not a finding, in the answer or as a fact. A statement the document itself makes - that a sample excluded a group, that a market was not surveyed - is a finding. Keep the document's own framing, never the question's: what holds people back from starting, extending or adopting something is not a reason they stop it, a preference for an alternative is not a switch away, and a change it reports without a reason has none.
 - premise_issues: the question may take things for granted (listed as assumptions). For each assumption about what this document itself reports - its own study, sample, places, dates or results - that the document contradicts, by stating the opposite, say why in one sentence. Leave it empty when the document agrees, does not mention it, or does not concern it: not stating something is no contradiction. Leave out assumptions about other documents or the collection - that studies on a subject exist, how many there are, what a set of them covers: one document cannot contradict those, and being a single study is no contradiction.
 - relevant is true when any fact you listed bears on the question. It is false only when the document states nothing on any aspect, and then facts and answer are empty.
-- Use only the document's name, folder, card and passages given; its name and folder are part of what it states. Never use outside knowledge, and never infer what the document does not say: an organization, product, place or claim the question names is in it only where its own words state it.`;
+- Use only the document's name, folder, card and passages given; its name and folder are part of what it states. Never use outside knowledge, never spell out an abbreviation the text does not, and never infer what the document does not say: an organization, product, place or claim the question names is in it only where its own words state it.`;
 
 const FULL_ANSWER = `Write a full answer, not a summary of one: for each part of the question, in its own section, every point the first documents above make on it - what each concludes or recommends, what it found for each group, place, product or time it distinguishes, and what speaks against - each point in one or two sentences with its numbers and the documents behind it. Put together what several say; leave out what does not answer the question. Begin with two or three sentences that answer it as a whole from what the documents show. What documents report of opinions, practice, associations or recommendations is evidence on the question: never open with, or dwell on, what they did not test or compare directly.`;
 
 const MAIN_SYSTEM = `Documents were read one by one for a question, each on its own. From what the readers found, choose the documents to read further for it: those the answer should rest on.
 
 For each numbered part of the question, or the question as a whole when it has none, list the numbers of every document whose own findings answer it, even in part: one whose study covers only some of the groups, places, products or times the question compares, or one finding of a broader study, answers its part, and the answer needs every one of them. When in doubt, list it. Leave out only a document that merely mentions it, gives background, or whose findings are about another product, group, place or time than the question's.`;
+
+const DECISIVE_SYSTEM = `One document was read in parts for a question, and each part's facts are listed. List the numbers of the facts that answer the question, the most decisive first, ${SUMMARY_FACTS * 2} at most.
+
+A fact answers it when it states what is asked for: for the very thing, group, place and time the question names. When the question asks what a document concludes or recommends, that is where the document says so, not the findings beside it. Leave out what is only near the question, what repeats a fact already listed, and what describes the document itself. When two facts give different numbers for the same thing, list both.`;
+
+const DecisiveSchema = z.object({ facts: z.array(z.number().int()) });
 
 const MainDocumentsSchema = z.object({ parts: z.array(z.object({ part: z.number().int(), documents: z.array(z.number().int()) })) });
 
@@ -378,13 +398,89 @@ function wordsIn(text: string): string[] {
   return text.normalize("NFKC").toLowerCase().match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]|[\p{L}\p{N}]+/gu) ?? [];
 }
 
-/** The share of a quote's words the document must hold: a quote may join two lines or mend a typo, not say something else. */
+const OTHER_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Arabic}\p{Script=Cyrillic}]/gu;
+
+/** Whether a text holds characters of a script its source does not: a model that slips into another language mid-sentence. */
+export function strayScript(text: string, source: string): boolean {
+  const found = text.match(OTHER_SCRIPT);
+  if (!found) return false;
+  const known = new Set(source.match(OTHER_SCRIPT) ?? []);
+  return found.some((character) => !known.has(character));
+}
+
+/** A summary of fewer than three words says nothing: a stray label or mark where one should be. */
+function saysSomething(answer: string): boolean {
+  return (answer.match(/[\p{L}\p{N}]+/gu) ?? []).length >= 3 || strayScript(answer, "");
+}
+
+/** The share of a quote's words, and of its runs of three words, the document must hold: a quote may join two lines or mend a typo, not say something else. */
 const QUOTE_MIN_SHARE = 0.5;
+const QUOTE_RUN = 3;
+
+/** A text's words and its runs of words, as quotes are compared with them. */
+export function statedWords(text: string): ReadonlySet<string> {
+  const words = wordsIn(text);
+  return new Set([...words, ...runsOf(words)]);
+}
+
+function runsOf(words: readonly string[]): string[] {
+  return words.slice(QUOTE_RUN - 1).map((_, index) => words.slice(index, index + QUOTE_RUN).join(" "));
+}
+
+/** The first facts found, as sentences: without one that gives the same numbers from the same page as an earlier one. */
+export function firstFacts(facts: ReadonlyArray<{ statement: string; page: number | null }>): string {
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  let used = 0;
+  for (const { statement, page } of facts) {
+    const numbers = [...numbersIn(statement)].sort().join(" ");
+    const key = numbers ? `${page} ${numbers}` : statement.toLowerCase();
+    const line = /[.!?]["')\]]*$/.test(statement) ? statement : `${statement}.`;
+    if (seen.has(key) || (lines.length > 0 && used + line.length > SUMMARY_CHARACTERS)) continue;
+    seen.add(key);
+    lines.push(line);
+    used += line.length + 1;
+    if (lines.length === SUMMARY_FACTS) break;
+  }
+  return lines.join(" ");
+}
 
 /** Whether a quote's words are the document's; a quote of fewer than three words says too little to tell. */
 export function quoteStated(quote: string, known: ReadonlySet<string>): boolean {
   const words = wordsIn(quote);
-  return words.length < 3 || words.filter((word) => known.has(word)).length >= words.length * QUOTE_MIN_SHARE;
+  const runs = runsOf(words);
+  return (
+    runs.length === 0 ||
+    (words.filter((word) => known.has(word)).length >= words.length * QUOTE_MIN_SHARE &&
+      runs.filter((run) => known.has(run)).length >= runs.length * QUOTE_MIN_SHARE)
+  );
+}
+
+/**
+ * A statement without the long forms its source does not give: a reader spells
+ * out an abbreviation from what it knows or guesses, "QRS (Quick Response Scheme)" or
+ * "Quick Response Scheme (QRS)", and the guess reads as the document's.
+ */
+export function withoutGuessedForms(statement: string, source: string): string {
+  const said = ` ${wordsIn(source).join(" ")} `;
+  const stated = (text: string) => said.includes(` ${wordsIn(text).join(" ")} `);
+  const spells = (form: string, short: string) => {
+    const initials = wordsIn(form).map((word) => word[0]).join("");
+    const letters = wordsIn(short).join("");
+    return wordsIn(form).length > 1 && initials[0] === letters[0] && [...letters].filter((letter) => initials.includes(letter)).length >= letters.length * 0.6;
+  };
+  return statement
+    .replace(/(?<![\p{L}\p{N}])(\p{Lu}[\p{Lu}\p{N}&/-]{1,7})s? \(([^()\d]{5,80})\)/gu, (whole, short: string, form: string) =>
+      spells(form, short) && !stated(form) ? short : whole,
+    )
+    .replace(/((?:[\p{L}'’-]+ ){1,7}[\p{L}'’-]+) \((\p{Lu}[\p{Lu}\p{N}&/-]{1,7})s?\)/gu, (whole, before: string, short: string) => {
+      const words = before.split(" ");
+      // The long form is the nearest of the words before it that spell it.
+      const start = words.findLastIndex((_, index) => words.length - index <= short.length + 2 && spells(words.slice(index).join(" "), short));
+      if (start < 0) return whole;
+      const form = words.slice(start).join(" ");
+      return stated(form) ? whole : [...words.slice(0, start), short].join(" ");
+    });
 }
 
 /** A document's reading cut to half its passages and context, for a second try after a failed one. */
@@ -451,6 +547,8 @@ export function passagesShown(source: PerDocumentSource, limit = source.contextL
   return shownInContext(source, limit).shown;
 }
 
+const CARD_FINDINGS = /^Key findings:/m;
+
 function shownInContext(source: PerDocumentSource, limit: number): { text: string; shown: number } {
   // The folder is the collection's statement about the document - often its
   // study, agency or date - and costs one line.
@@ -460,8 +558,11 @@ function shownInContext(source: PerDocumentSource, limit: number): { text: strin
       `This is reading ${source.part.index} of ${source.part.of} of this document: each holds other passages of it that bear on the question. Report what these passages state; the other readings cover the rest.`,
     );
   }
-  if (source.card) {
-    parts.push(`Card:\n${source.card}`);
+  // The card's findings are a model's summary of the document, not its words:
+  // shown here, one of them that is wrong is quoted as if a page said it.
+  const card = source.card?.split(CARD_FINDINGS)[0]?.trim();
+  if (card) {
+    parts.push(`Card:\n${card}`);
   }
   let used = parts.join("\n\n").length;
   let shown = 0;
@@ -499,6 +600,8 @@ export async function readEachDocument(
     assumptions?: readonly string[];
     /** The question's parts, numbered, that each document's facts are tied to. */
     aspects?: readonly string[];
+    /** Documents the question points at: read whole when they bear on it. */
+    named?: ReadonlySet<string>;
   } = {},
 ): Promise<DocumentFinding[]> {
   // Each is awaited in turn below; one failing first must not leave the others' failures unhandled.
@@ -555,9 +658,12 @@ export async function readEachDocument(
     let found: DocumentFinding = main && finding.relevant && !main.has(index) ? { ...finding, side: true } : finding;
     // What the answer rests on is read further.
     if (main?.has(index) && source.moreSections) {
-      const further = sectionSources({ ...source, sections: await source.moreSections() }).slice(1);
+      const whole = main.size <= MAIN_WITHOUT_CHOOSING || Boolean(options.named?.has(source.documentId));
+      const sections = await source.moreSections(whole);
+      const further = sectionSources({ ...source, sections }, whole ? PER_DOCUMENT_WHOLE_SECTIONS : PER_DOCUMENT_MAX_SECTIONS).slice(1);
       if (further.length) {
-        found = mergeFindings([finding, ...(await Promise.all(further.map(read)))]);
+        const merged = mergeFindings([finding, ...(await Promise.all(further.map(read)))]);
+        found = await decisiveFirst(question, merged, options.signal);
       }
     }
     results[index] = found;
@@ -622,12 +728,58 @@ async function mainDocuments(
 }
 
 /**
+ * A document's facts from several readings, those that answer the question
+ * first. Each reading saw one part of the document and put its own part's
+ * facts first, so only a look at all of them can tell the page that answers
+ * the question from the pages near it. The facts chosen sum the document up;
+ * the others follow them. As merged when there is little to choose from, or
+ * the call fails or chooses none.
+ */
+async function decisiveFirst(question: string, finding: DocumentFinding, signal: AbortSignal | undefined): Promise<DocumentFinding> {
+  const model = resolveReaderModel();
+  if (!model || !finding.relevant || finding.facts.length <= SUMMARY_FACTS) {
+    return finding;
+  }
+  const timeout = AbortSignal.timeout(PER_DOCUMENT_CALL_TIMEOUT_MS);
+  const streamed = streamedCall();
+  const release = await sharedGate().acquire(Symbol(finding.documentName), signal);
+  try {
+    const result = streamText({
+      model: model.languageModel,
+      output: Output.object({ schema: DecisiveSchema }),
+      ...model.structuredOptions,
+      temperature: 0,
+      maxOutputTokens: DECISIVE_MAX_OUTPUT_TOKENS,
+      abortSignal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      instructions: DECISIVE_SYSTEM,
+      prompt: [
+        `Question: ${question}`,
+        `Document: ${finding.documentName}`,
+        finding.facts.map((fact, index) => `[${index + 1}]${fact.page != null ? ` p${fact.page}:` : ""} ${fact.statement}`).join("\n"),
+      ].join("\n\n"),
+      onError: streamed.onError,
+    });
+    const output = await streamed.output(result);
+    const chosen = [...new Set(output?.facts ?? [])].flatMap((number) => finding.facts[number - 1] ?? []);
+    if (!chosen.length) return finding;
+    const first = new Set(chosen);
+    return { ...finding, facts: [...chosen, ...finding.facts.filter((fact) => !first.has(fact))], answer: firstFacts(chosen) };
+  } catch (error) {
+    signal?.throwIfAborted();
+    console.warn(`Ask: a document's facts could not be ordered, and stay as read: ${errorMessage(error)}`);
+    return finding;
+  } finally {
+    release();
+  }
+}
+
+/**
  * The readings of a document: itself, or, when it has sections, one reading per
  * section, the first with the card and its best passages and the others
  * without the card, each marked with its place.
  */
-export function sectionSources(source: PerDocumentSource): PerDocumentSource[] {
-  const sections = (source.sections ?? []).filter((passages) => passages.length > 0).slice(0, PER_DOCUMENT_MAX_SECTIONS - 1);
+export function sectionSources(source: PerDocumentSource, most = PER_DOCUMENT_MAX_SECTIONS): PerDocumentSource[] {
+  const sections = (source.sections ?? []).filter((passages) => passages.length > 0).slice(0, most - 1);
   if (sections.length === 0) {
     return [source];
   }
@@ -644,7 +796,7 @@ export function sectionSources(source: PerDocumentSource): PerDocumentSource[] {
  * them found, without repeats, under the first bearing reading's answer. A
  * reading of one section sees only part of the document, so its answer's
  * claims about the rest - "the report does not cover X" - would contradict
- * what another section found; its facts, each with its quote, stand.
+ * what another section found; the facts, each with its quote, stand for it.
  */
 export function mergeFindings(findings: DocumentFinding[]): DocumentFinding {
   if (findings.length === 1) {
@@ -676,14 +828,19 @@ export function mergeFindings(findings: DocumentFinding[]): DocumentFinding {
   return {
     ...base,
     relevant: bearing.length > 0,
-    answer: bearing[0]?.answer ?? "",
+    answer: facts.length ? firstFacts(facts) : (bearing[0]?.answer ?? ""),
     facts,
     premiseIssues,
     ...(unverified ? { unverified } : {}),
     ...(bearing.length === 0 && read.some((finding) => finding.silentWithFacts) ? { silentWithFacts: true } : {}),
     ...(read.some((finding) => finding.salvaged) ? { salvaged: true } : {}),
+    pagesShown: pagesOf(read.flatMap((finding) => finding.pagesShown ?? [])),
     sections: { read: findings.length, failed },
   };
+}
+
+function pagesOf(pages: number[]): number[] {
+  return [...new Set(pages)].sort((a, b) => a - b);
 }
 
 let gate: FairGate | null = null;
@@ -738,7 +895,7 @@ async function readOne(
     return { ...base, relevant: false, answer: "", facts: [] };
   }
   const timeout = AbortSignal.timeout(PER_DOCUMENT_CALL_TIMEOUT_MS);
-  const context = documentContext(source, source.contextLimit ?? PER_DOCUMENT_CONTEXT_CHAR_LIMIT);
+  const { text: context, shown } = shownInContext(source, source.contextLimit ?? PER_DOCUMENT_CONTEXT_CHAR_LIMIT);
   const streamed = streamedCall();
   let output: ReaderOutput | null;
   let salvaged = false;
@@ -778,7 +935,7 @@ async function readOne(
   // the sentence or fact holding it is dropped. So is a fact that only says
   // what the document leaves out.
   const known = numbersIn(context);
-  const knownWords = new Set(wordsIn(context));
+  const knownWords = statedWords(context);
   // Facts whose quotes are not the document's words are not from it. When
   // every quoted fact is such, neither is the answer: the reading is of
   // something else, and is tried again like any that failed.
@@ -786,13 +943,21 @@ async function readOne(
   if (quoted.length > 0 && quoted.every((fact) => !quoteStated(fact.quote, knownWords))) {
     return { ...base, relevant: false, answer: "", facts: [], failure: "the reading quotes nothing the document says" };
   }
-  const answer = verifyNumbers(withoutGaps(output.answer), known);
+  // A slip into another script is the model's, not the document's.
+  const own = (text: string) => !strayScript(text, `${question}\n${context}`);
+  const summary = verifyNumbers(withoutGaps(output.answer), known);
   const stated = output.facts
-    .map((fact) => ({ ...fact, statement: withoutGaps(fact.statement) }))
+    .map((fact) => ({ ...fact, statement: withoutGuessedForms(withoutGaps(fact.statement), context) }))
     .filter((fact) => fact.statement.length > 0);
   const facts = stated.filter(
-    (fact) => quoteStated(fact.quote, knownWords) && [...numbersIn(fact.statement)].every((number) => known.has(number)),
+    (fact) =>
+      quoteStated(fact.quote, knownWords) && own(fact.statement) && [...numbersIn(fact.statement)].every((number) => known.has(number)),
   );
+  // What a document says is its facts, each with the words it rests on. The
+  // summary is written from memory of them - it swaps two groups' numbers or
+  // denies what a fact states - and stands only where no fact was kept.
+  const kept = withoutGuessedForms(summary.text.split(SENTENCE_BREAK).filter(own).join(" "), context);
+  const answer = { text: facts.length ? firstFacts(facts) : saysSomething(kept) ? kept : "", dropped: summary.dropped };
   // The reader's verdict decides whether the document bears on the question:
   // facts listed under a "silent" verdict are what the document says near the
   // question, not on it - of 151 such readings on a market-research benchmark,
@@ -804,6 +969,7 @@ async function readOne(
   return {
     ...base,
     relevant,
+    pagesShown: pagesOf(source.passages.slice(0, shown).map((passage) => passage.page)),
     answer: relevant ? answer.text : "",
     facts: relevant ? facts.map((fact) => ({ ...fact, aspect: fact.aspect > aspects.length ? 0 : fact.aspect })) : [],
     ...(unverified ? { unverified } : {}),
@@ -919,7 +1085,8 @@ export function renderFindings(
       `${grouped ? "###" : "##"} ${finding.documentName} (${finding.documentId})${finding.side ? " - touches on it" : ""}`,
       ...(finding.copies?.files.length ? [renderCopies(finding.copies.files, finding.copies.differingLines)] : []),
       ...(finding.record ? [`Record: ${finding.record}`] : []),
-      finding.answer,
+      // Its facts say it; the sum of them is for the reader of the answer.
+      ...(finding.facts.length ? [] : [finding.answer]),
     ];
     const facts = finding.facts.map((fact) => {
       const page = fact.page != null ? `[p${fact.page}] ` : "";
@@ -1053,18 +1220,18 @@ export function studyFindingsFromOutput(output: unknown): StudyFinding[] {
  * Every document that bears on the question with what it says, grouped by the
  * folder it sits in, so an answer accounts for each of them however it is
  * written: a synthesis across many documents names the ones behind each point,
- * and this lists all of them.
+ * and this lists all of them, those with nothing more to say by name.
  */
 export function renderStudies(studies: readonly StudyFinding[]): string {
   if (!studies.length) {
     return "";
   }
   const groups = new Map<string, StudyFinding[]>();
-  for (const study of studies) {
+  for (const study of studies.filter((item) => item.answer.trim())) {
     const key = study.group ?? study.documentName;
     groups.set(key, [...(groups.get(key) ?? []), study]);
   }
-  const lines = ["## Study by study"];
+  const lines = groups.size ? ["## Study by study"] : [];
   for (const [group, members] of groups) {
     lines.push("", `### ${group}`);
     for (const study of members) {
@@ -1072,6 +1239,10 @@ export function renderStudies(studies: readonly StudyFinding[]): string {
       const also = study.alsoFiledAs?.length ? ` (also filed as ${study.alsoFiledAs.join("; ")})` : "";
       lines.push(study.group ? `- **${study.documentName}**${also}${pages}: ${study.answer}` : `${study.answer}${pages}${also}`);
     }
+  }
+  const named = studies.filter((item) => !item.answer.trim()).map((study) => study.documentName);
+  if (named.length) {
+    lines.push(...(lines.length ? [""] : []), `${groups.size ? "Also read, with nothing to add" : "Documents read"}: ${named.join("; ")}.`);
   }
   return lines.join("\n");
 }

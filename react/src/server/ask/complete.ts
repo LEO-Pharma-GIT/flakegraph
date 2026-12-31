@@ -1,6 +1,7 @@
 import "server-only";
 
-import { answerCheckEnabled, checkAnswer, evidenceFromOutput, readOneByOne } from "./answer-check";
+import { answerCheckEnabled, evidenceFromOutput, readOneByOne } from "./answer-check";
+import { checkedAnswer, documentsShown } from "./checked-answer";
 import { ASK_STREAM_TIMEOUT_MS } from "./constants";
 import { createAskAgent } from "./agent";
 import { answerFromGrounding, groundingFromGenerateSteps } from "./grounding";
@@ -76,6 +77,7 @@ export async function completeAsk(args: {
   // the question follows the answer with what it says.
   const studies = new Map<string, StudyFinding>();
   const evidence: string[] = [];
+  const shown = new Set<string>();
   let read = false;
   for (const step of steps) {
     for (const toolResult of step.toolResults) {
@@ -84,16 +86,19 @@ export async function completeAsk(args: {
       }
       const found = evidenceFromOutput(toolResult.output);
       if (found) evidence.push(found);
+      for (const id of documentsShown(toolResult.output)) shown.add(id);
       read ||= readOneByOne(toolResult.output);
     }
   }
   let written = (await result.text).trim();
+  let listed = [...studies.values()];
   if (written && read && answerCheckEnabled()) {
-    const checked = await checkAnswer({ question: args.question, answer: written, evidence, signal: args.abortSignal });
-    args.onToolEvent?.({ name: "checkAnswer", state: "done", output: { revised: checked !== written } });
-    written = checked.trim();
+    const { answer, studies: kept, ...done } = await checkedAnswer({ dataset: args.dataset, question: args.question, answer: written, evidence, studies: listed, documentIds: shown, scope, signal: args.abortSignal });
+    args.onToolEvent?.({ name: "checkAnswer", state: "done", output: done });
+    written = answer;
+    listed = kept;
   }
-  const appendix = written ? renderStudies([...studies.values()]) : "";
+  const appendix = written ? renderStudies(listed) : "";
   const summary = (appendix ? `${written}\n\n${appendix}` : written) || "No answer was generated from this graph.";
   return answerFromGrounding({
     question: args.question,

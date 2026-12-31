@@ -42,7 +42,7 @@ vi.mock("./model", async (importOriginal) => {
   return { ...original, resolveAskModel: () => scriptedModel() };
 });
 
-const { checkAnswer, evidenceFromOutput, readOneByOne } = await import("./answer-check");
+const { checkAnswer, evidenceFromOutput, readOneByOne, unseenNumbers } = await import("./answer-check");
 const evidence = ["## Orchard trial\n- (expectation) Growers expect to irrigate more. - \"growers expect\""];
 
 describe("checkAnswer", () => {
@@ -52,6 +52,20 @@ describe("checkAnswer", () => {
     const text = await checkAnswer({ question: "What do growers do?", answer: "Growers irrigate more, the orchard trial found.", evidence });
     expect(text).toBe("Growers expect to irrigate more, the orchard trial found.");
     expect(prompts[0]).toContain("Growers expect to irrigate more.");
+  });
+
+  it("is shown what a second search found for what the answer says is missing", async () => {
+    prompts.length = 0;
+    replies = ["The trial ended on 4 May 2031, the grower report states."];
+    const text = await checkAnswer({
+      question: "When did the trial end?",
+      answer: "No document states when the orchard trial ended.",
+      evidence,
+      searchedAgain: 'The answer says: "No document states when the orchard trial ended."\n- Grower report p3: The trial ended on 4 May 2031.',
+    });
+    expect(text).toContain("4 May 2031");
+    expect(prompts[0]).toContain("Searched again for what the answer says is missing");
+    expect(prompts[0]).toContain("Grower report p3");
   });
 
   it("keeps the answer when the check lost most of it, was cut off or failed", async () => {
@@ -77,6 +91,20 @@ describe("checkAnswer", () => {
 
     replies = ["# Growers\nThey expect to irrigate more.\n# Limits\nOne trial."];
     expect(await checkAnswer({ question: "Q?", answer, evidence })).toContain("They expect to irrigate more.");
+  });
+
+  it("takes the full answer the check writes where the written one is a stray line", async () => {
+    const full = `Growers expect to irrigate more, the orchard trial found. ${"Dry plots expect it most. ".repeat(6)}`.trim();
+    replies = [full];
+    expect(await checkAnswer({ question: "Q?", answer: "I will do that.", evidence })).toBe(full);
+  });
+
+  it("names the numbers that stand nowhere in the evidence", async () => {
+    prompts.length = 0;
+    replies = ["Yield was 12 and 30."];
+    await checkAnswer({ question: "In 2025?", answer: "Yield was 12 and 30, 43 in all, in 2025.", evidence: ["Yield 12; yield 30."] });
+    expect(prompts[0]).toContain("Numbers in the answer that stand nowhere in the evidence: 43.");
+    expect(unseenNumbers("It rose 1,200 to 45.5%.", "from 1200, by 45,5 %")).toEqual([]);
   });
 
   it("takes as evidence everything a tool showed the writer, and checks only answers from one-by-one readings", () => {
