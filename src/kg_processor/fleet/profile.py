@@ -37,6 +37,8 @@ DEPLOYMENT_LOCAL_KEYS: Mapping[str, frozenset[str]] = {
             "mineru_command",
             "mineru_server_url",
             "model_cache_dir",
+            "page_parallelism",
+            "page_timeout_seconds",
             "tesseract_command",
             "tesseract_pdf_renderer_command",
             "timeout_seconds",

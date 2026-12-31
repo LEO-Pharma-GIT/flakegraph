@@ -22,7 +22,7 @@ import sys
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from html.parser import HTMLParser
@@ -53,6 +53,7 @@ from kg_processor.adapters.ocr.office_images import (
     pdf_page_images,
 )
 from kg_processor.adapters.ocr.page_builder import BLOCK_BREAK, LINE_BREAK, PageBuilder
+from kg_processor.adapters.ocr.page_rendering import draws_pages, rendered_pages
 from kg_processor.adapters.ocr.slide_calendars import CalendarShape, calendar_lines
 from kg_processor.adapters.ocr.slide_sections import SlideSections, divider_rank
 from kg_processor.adapters.ocr.table_structure import (
@@ -72,13 +73,14 @@ from kg_processor.domain.documents import (
 )
 from kg_processor.domain.ids import stable_id
 from kg_processor.domain.tables import (
+    CALENDAR_HEADING,
     ChartData,
     TableData,
     is_placeholder_series_name,
     render_chart,
     render_table,
 )
-from kg_processor.ports.ocr import NoTextReadError, OcrOptions, parse_page_range
+from kg_processor.ports.ocr import NoTextReadError, OcrOptions, RenderedPages, parse_page_range
 
 MAX_OFFICE_ENTRY_BYTES = 25 * 1024 * 1024
 # PowerPoint packages read as they are: a macro-enabled deck differs only in its
@@ -211,6 +213,18 @@ class BuiltinTextOcrProvider:
         payload = read_image_bytes(file.path, asset)
         content_type = str(asset.metadata.get("content_type") or "").lower()
         return drawn_picture(payload, content_type) if content_type in VECTOR_SUFFIXES else payload
+
+    def draws_pages(self, file: InputFile) -> bool:
+        """Whether this worker can draw a file of this format."""
+
+        return draws_pages(file.path)
+
+    def rendered_pages(
+        self, file: InputFile, max_side_px: int
+    ) -> AbstractContextManager[RenderedPages]:
+        """Draw a deck's or PDF's pages (see ``page_rendering``)."""
+
+        return rendered_pages(file.path, max_side_px)
 
     def _parse_pdf(
         self, path: Path, file: InputFile, parts: _DocumentParts
@@ -1141,7 +1155,6 @@ _MASTER_PLACEHOLDER_KINDS = {
 _SAME_ROW_EMU = 137_160
 # How much of a label laid over a table must stand within one cell to be its text.
 _MIN_LABEL_IN_CELL = 2 / 3
-_CALENDAR_HEADING = "On this calendar, by the column each stands in:"
 _BAR_ARROWS = {"homePlate", "chevron", "rightArrow", "leftRightArrow", "notchedRightArrow"}
 _FILLS = {"solidFill", "gradFill", "blipFill", "pattFill", "grpFill"}
 # Two edges bound one row; two labelled columns make a header band.
@@ -1685,7 +1698,7 @@ def _labels_into_tables(items: list[_Item], context: _SlideContext, held: set[in
             _mark_cell(tables, part, context)
     for table, lines in zip(tables, dates, strict=True):
         if lines:
-            text = "\n".join([_CALENDAR_HEADING, *(f"- {line}" for line in lines)])
+            text = "\n".join([CALENDAR_HEADING, *(f"- {line}" for line in lines)])
             table.segments.append(_Segment("lines", text))
     return kept
 

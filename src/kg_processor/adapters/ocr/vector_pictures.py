@@ -13,7 +13,6 @@ import io
 import json
 import re
 import tempfile
-import threading
 from pathlib import Path
 
 from kg_processor.adapters.ocr.legacy_office import run_soffice, soffice_command
@@ -48,9 +47,6 @@ _VIEW_BOX_RE = re.compile(
     rb"""<svg\b[^>]*?\bviewBox\s*=\s*["']\s*[-+.\de]+[\s,]+[-+.\de]+[\s,]+([.\d]+)[\s,]+([.\d]+)\s*["']"""
 )
 _MARGIN_PX = 12
-# A document's pictures are read several at a time; one LibreOffice at a time
-# keeps a worker's memory where it was.
-_DRAWING = threading.Lock()
 
 
 def drawn_picture(payload: bytes, content_type: str) -> bytes:
@@ -69,7 +65,7 @@ def drawn_picture(payload: bytes, content_type: str) -> bytes:
         if _reaches_out(payload):
             raise UnreadablePictureError("the SVG refers to something outside itself")
         size = _svg_size(payload)
-    with _DRAWING, tempfile.TemporaryDirectory(prefix="kg-picture-") as folder:
+    with tempfile.TemporaryDirectory(prefix="kg-picture-") as folder:
         source = Path(folder) / f"picture{VECTOR_SUFFIXES[content_type]}"
         source.write_bytes(payload)
         page = run_soffice(

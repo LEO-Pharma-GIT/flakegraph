@@ -12,9 +12,19 @@ other file the provider configured.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
+
 from kg_processor.adapters.ocr.builtin_text import BuiltinTextOcrProvider
 from kg_processor.domain.documents import InputFile, ParsedAsset, ParsedDocument
-from kg_processor.ports.ocr import BUILTIN_DATA_SUFFIXES, OcrOptions, OcrProvider, PictureSource
+from kg_processor.ports.ocr import (
+    BUILTIN_DATA_SUFFIXES,
+    OcrOptions,
+    OcrProvider,
+    PagesNotRenderedError,
+    PageSource,
+    PictureSource,
+    RenderedPages,
+)
 
 
 class DataFileRoutingOcrProvider:
@@ -43,6 +53,20 @@ class DataFileRoutingOcrProvider:
         if not isinstance(self.builtin, PictureSource):
             raise ValueError(f"{type(self.builtin).__name__} cannot return pictures")
         return self.builtin.read_picture(file, asset)
+
+    def draws_pages(self, file: InputFile) -> bool:
+        """Whether this worker can draw a file of this format."""
+
+        return isinstance(self.builtin, PageSource) and self.builtin.draws_pages(file)
+
+    def rendered_pages(
+        self, file: InputFile, max_side_px: int
+    ) -> AbstractContextManager[RenderedPages]:
+        """Draw a file's pages, which takes the file alone, whichever parser read it."""
+
+        if not isinstance(self.builtin, PageSource):
+            raise PagesNotRenderedError("parser_cannot_draw_pages")
+        return self.builtin.rendered_pages(file, max_side_px)
 
     def close(self) -> None:
         """Release both parsers' resources."""

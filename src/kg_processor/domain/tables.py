@@ -20,6 +20,10 @@ from pydantic import BaseModel, Field
 TableSource = Literal["native", "ocr", "vision"]
 ChartSource = Literal["native", "vision"]
 
+# Opens the lines a parser writes under a calendar table, "- name: when", for
+# the marks and bars drawn over it.
+CALENDAR_HEADING = "On this calendar, by the column each stands in:"
+
 # A cell is one line of a markdown row: a pipe would end it and a line break
 # would end the row.
 _CELL_BREAK_RE = re.compile(r"\s*[\r\n]+\s*")

@@ -117,6 +117,11 @@ from kg_processor.application.llm_extractors import (
 from kg_processor.application.metered_llm import MeteredLlmProvider
 from kg_processor.application.ontology import LoadedOntology, load_ontology
 from kg_processor.application.ordered_map import ordered_map
+from kg_processor.application.page_reading import (
+    PAGE_READING_TASK,
+    PagePolicy,
+    read_pages,
+)
 from kg_processor.application.progress import (
     ProgressEvent,
     ProgressSink,
@@ -185,7 +190,14 @@ from kg_processor.ports.extraction import EntityExtractor, RelationExtractor, Re
 from kg_processor.ports.file_source import FileSource
 from kg_processor.ports.graph_writer import GraphWriter
 from kg_processor.ports.llm import LlmProvider, StructuredCompletionProvider
-from kg_processor.ports.ocr import NoTextReadError, OcrOptions, OcrProvider, PictureSource
+from kg_processor.ports.ocr import (
+    NoTextReadError,
+    OcrOptions,
+    OcrProvider,
+    PagesNotRenderedError,
+    PageSource,
+    PictureSource,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1731,6 +1743,13 @@ class KgProcessorPipeline:
                 **(provider_settings or {}),
                 "figure_reading": self._figure_settings_fingerprint(),
             }
+        # A worker that cannot draw this file keeps what it parses under the key
+        # of a document whose pages are not read, so one that can reads them.
+        if self.settings.ocr.read_pages and self._draws_pages(file):
+            provider_settings = {
+                **(provider_settings or {}),
+                PAGE_READING_TASK: self._page_policy().fingerprint(),
+            }
         cache_key = build_ocr_cache_key(
             file,
             self.settings.ocr.provider,
@@ -1743,6 +1762,9 @@ class KgProcessorPipeline:
         parsed = self.ocr.parse(file, ocr_options)
         if self.settings.ocr.read_figures:
             parsed = self._read_figures(file, parsed)
+        if self.settings.ocr.read_pages:
+            # After the pictures, so that what they were read as is not said twice.
+            parsed = self._read_pages(file, parsed)
         # Recorded after the call, so a cache hit contributes nothing: it was
         # never billed, and counting it would make re-running an unchanged
         # corpus look as expensive as the first run. The adapter that ran is
@@ -1803,41 +1825,16 @@ class KgProcessorPipeline:
         across documents - a logo in every deck - is read once.
         """
 
-        llm = self._graph_llm()
         source = self.ocr
         if not isinstance(source, PictureSource):
             return _figures_not_read(parsed, "parser_cannot_return_pictures")
+        llm = self._graph_llm()
         if not llm.capabilities().supports_images:
             return _figures_not_read(parsed, "llm_cannot_take_images")
         policy = self._figure_policy()
-        fingerprint = self._figure_settings_fingerprint()
-        cache = self.cache
-
-        def cache_key(digest: str) -> EnrichmentCacheKey:
-            options_hash = sha256_hex(json.dumps({**fingerprint, "sha256": digest}, sort_keys=True))
-            return EnrichmentCacheKey(
-                id=stable_id(
-                    "enrichment_cache",
-                    self.settings.job.graph_id,
-                    FIGURE_READING_TASK,
-                    self.settings.llm.provider,
-                    policy.model,
-                    options_hash,
-                ),
-                graph_id=self.settings.job.graph_id,
-                stage=FIGURE_READING_TASK,
-                llm_provider=self.settings.llm.provider,
-                model=policy.model,
-                options_hash=options_hash,
-            )
-
-        def cached_reading(digest: str) -> dict[str, object] | None:
-            return cache.get_enrichment_result(cache_key(digest)) if cache is not None else None
-
-        def store_reading(digest: str, reading: Mapping[str, object]) -> None:
-            if cache is not None:
-                cache.put_enrichment_result(cache_key(digest), dict(reading))
-
+        cached_reading, store_reading = self._reading_cache(
+            FIGURE_READING_TASK, policy.model, self._figure_settings_fingerprint()
+        )
         document, report = read_figures(
             parsed,
             llm=llm,
@@ -1855,6 +1852,108 @@ class KgProcessorPipeline:
             sum(report.skipped.values()),
         )
         return document
+
+    def _draws_pages(self, file: InputFile) -> bool:
+        """Whether this worker can draw a file's pages."""
+
+        return isinstance(self.ocr, PageSource) and self.ocr.draws_pages(file)
+
+    def _page_policy(self) -> PagePolicy:
+        """With what model and budget pages are read, from the OCR settings."""
+
+        ocr = self.settings.ocr
+        return PagePolicy(
+            model=ocr.page_model or self.settings.llm.model,
+            timeout_seconds=min(ocr.page_timeout_seconds, self.settings.llm.timeout_seconds),
+            max_output_tokens=ocr.page_max_output_tokens,
+            max_per_document=ocr.page_max_per_document,
+            max_side_px=ocr.page_max_side_px,
+            seed=self.settings.graph.deterministic_seed,
+            parallelism=ocr.page_parallelism,
+        )
+
+    def _read_pages(self, file: InputFile, parsed: ParsedDocument) -> ParsedDocument:
+        """Read each page of a parsed document as a picture and write what that adds onto it.
+
+        The pages drawn must be the pages parsed, one for one, and the model's
+        transport must carry images; otherwise the document is kept as parsed
+        and says why. Each page's reading is cached by its picture and all that
+        was sent with it.
+        """
+
+        if not isinstance(self.ocr, PageSource):
+            return _pages_not_read(parsed, "parser_cannot_draw_pages")
+        llm = self._graph_llm()
+        if not llm.capabilities().supports_images:
+            return _pages_not_read(parsed, "llm_cannot_take_images")
+        policy = self._page_policy()
+        cached_reading, store_reading = self._reading_cache(
+            PAGE_READING_TASK, policy.model, policy.fingerprint()
+        )
+        try:
+            with self.ocr.rendered_pages(file, policy.max_side_px) as rendered:
+                if rendered.count != len(parsed.pages):
+                    return _pages_not_read(parsed, "page_count_differs")
+                document, report = read_pages(
+                    parsed,
+                    llm=llm,
+                    policy=policy,
+                    rendered=rendered,
+                    cached_reading=cached_reading,
+                    store_reading=store_reading,
+                )
+        except PagesNotRenderedError as error:
+            if error.reason == "format_without_pages":
+                return parsed
+            logger.info("did not read the pages of %s: %s", file.source_uri, error)
+            return _pages_not_read(parsed, error.reason)
+        logger.info(
+            "read %d pages of %s (%d cached, %d failed, %d unusable), keeping %d lines",
+            report.outcomes["read"],
+            file.source_uri,
+            report.outcomes["cached"],
+            report.outcomes["failed"],
+            report.outcomes["unusable"],
+            report.lines,
+        )
+        return document
+
+    def _reading_cache(
+        self, task: str, model: str, fingerprint: Mapping[str, object]
+    ) -> tuple[
+        Callable[[str], dict[str, object] | None],
+        Callable[[str, Mapping[str, object]], None],
+    ]:
+        """How one task's readings are found and kept, each by the digest of what was read."""
+
+        cache = self.cache
+
+        def cache_key(digest: str) -> EnrichmentCacheKey:
+            options_hash = sha256_hex(json.dumps({**fingerprint, "sha256": digest}, sort_keys=True))
+            return EnrichmentCacheKey(
+                id=stable_id(
+                    "enrichment_cache",
+                    self.settings.job.graph_id,
+                    task,
+                    self.settings.llm.provider,
+                    model,
+                    options_hash,
+                ),
+                graph_id=self.settings.job.graph_id,
+                stage=task,
+                llm_provider=self.settings.llm.provider,
+                model=model,
+                options_hash=options_hash,
+            )
+
+        def cached_reading(digest: str) -> dict[str, object] | None:
+            return cache.get_enrichment_result(cache_key(digest)) if cache is not None else None
+
+        def store_reading(digest: str, reading: Mapping[str, object]) -> None:
+            if cache is not None:
+                cache.put_enrichment_result(cache_key(digest), dict(reading))
+
+        return cached_reading, store_reading
 
     def _parse_file_or_image(
         self,
@@ -2630,6 +2729,13 @@ def _figures_not_read(parsed: ParsedDocument, reason: str) -> ParsedDocument:
     """Keep a document as parsed, saying why none of its pictures were read."""
 
     metadata = {**parsed.provider_metadata, "figure_reading": {"skipped_all": reason}}
+    return parsed.model_copy(update={"provider_metadata": metadata})
+
+
+def _pages_not_read(parsed: ParsedDocument, reason: str) -> ParsedDocument:
+    """Keep a document as parsed, saying why its pages were not read as pictures."""
+
+    metadata = {**parsed.provider_metadata, PAGE_READING_TASK: {"skipped_all": reason}}
     return parsed.model_copy(update={"provider_metadata": metadata})
 
 

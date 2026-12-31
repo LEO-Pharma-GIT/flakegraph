@@ -8,7 +8,8 @@ configuration surface, but graph code only consumes the normalized
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from contextlib import AbstractContextManager
+from typing import NamedTuple, Protocol, runtime_checkable
 
 from pydantic import BaseModel
 
@@ -255,4 +256,67 @@ class PictureSource(Protocol):
         ``UnreadablePictureError`` for a format this worker cannot convert.
         """
 
+        ...
+
+
+class PageLine(NamedTuple):
+    """A line of a page's text and its edges, in thousandths of the page's width and height."""
+
+    text: str
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+
+class PagePicture(NamedTuple):
+    """A page as a reader sees it, and where each line of its text stands."""
+
+    media_type: str
+    data: bytes
+    lines: list[PageLine]
+
+
+class PagesNotRenderedError(Exception):
+    """A document's pages cannot be drawn here; ``reason`` is recorded with the document."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(detail or reason)
+        self.reason = reason
+
+
+class RenderedPages(Protocol):
+    """A document's pages, each drawn when it is asked for.
+
+    A long document's pictures together would not fit a worker's memory, so
+    none is kept: several threads may ask, and each holds only its own page.
+    """
+
+    @property
+    def count(self) -> int:
+        """How many pages the document has."""
+        ...
+
+    def page(self, number: int) -> PagePicture:
+        """Draw one page, counted from 1; raises when that page cannot be drawn."""
+        ...
+
+
+@runtime_checkable
+class PageSource(Protocol):
+    """An OCR provider that can draw the pages of a file as pictures."""
+
+    def draws_pages(self, file: InputFile) -> bool:
+        """Whether this worker can draw a file of this format."""
+        ...
+
+    def rendered_pages(
+        self, file: InputFile, max_side_px: int
+    ) -> AbstractContextManager[RenderedPages]:
+        """Open a file's pages, each drawn ``max_side_px`` long on its longest side.
+
+        Raises ``PagesNotRenderedError`` for a format without drawn pages, on a
+        worker that lacks what drawing them needs, and for a file that cannot
+        be drawn.
+        """
         ...

@@ -769,7 +769,7 @@ that starts below a table's header carries the table's caption and column
 labels in its section path, which the extraction model reads as context and no
 quote can cite.
 
-With `ocr.read_figures` on, the pictures a document holds are read after
+With `ocr.read_figures`, on by default, the pictures a document holds are read after
 parsing by the graph's model (or `ocr.figure_model`), which must read images:
 what a chart in a picture plots, the text of a screenshot, what a diagram
 shows. Pictures are chosen first. One in a format nothing here turns into one an image model decodes (SVG and
@@ -794,6 +794,48 @@ bubble chart that colours its points apart is read whatever its size too,
 since it may be the legend that names the colours. A decoration adds nothing. The document's OCR
 metadata records how many pictures were read, cached, failed, and skipped and
 why, and so does its `ocr` event in the run's trace. A picture that cannot be read never fails its document. When the fallback parser takes a document's text from its secondary parser, the primary's pictures are kept for reading, as long as both paged the document alike.
+
+With `ocr.read_pages`, on by default, each page of a slide deck or PDF is then also read as
+a picture, for what its text does not say: which column a value stands under,
+which group a colour is, which row of a plan an activity stands in, which
+country a flag says the page is about. A date is kept only where the page
+prints it: one told by nothing but a marker's place under a row of months is
+read wrong too often. The long form of an abbreviation, too, is kept only where
+the document gives it. LibreOffice turns a deck into a PDF, hidden slides
+included and films left out, and PDFium draws each page
+`ocr.page_max_side_px` long on its longest side when its turn comes. The page
+goes to the graph's model (or `ocr.page_model`), which must read images, with
+its text and where each line of it stands, the data of its charts, the part of
+the document it is in and the headings of the pages before. A reading that
+repeats itself or is cut off at `ocr.page_max_output_tokens` is asked for
+again, twice at most. At most `ocr.page_max_per_document` pages are read,
+`ocr.page_parallelism` at a time; a call is given up after
+`ocr.page_timeout_seconds`, and failed pages are sent once more after the
+others. As with pictures, neither the parallelism nor the timeout changes which
+workers may claim a run, and a reading is cached by the page's picture and all
+that was sent with it.
+
+Of a reading only what adds to the page is kept. A line whose words nearly all
+stand in one line of the page is left out. One that restates a chart or table
+the parser read from the file is left out when the table names its values too,
+and gets the file's values under the reading's name when the chart leaves them
+unnamed and the reading miscounts them. A line that dates what the parser dated
+from a calendar's columns is left out, and a country that a document in
+English never mentions is not taken from a flag. What is kept is appended to the page as one
+`page_reading` block marked `source: vision`, one sentence per line under "As
+the page shows it (read from its picture):", and no chunk boundary cuts a
+sentence. What the page is about, when neither its text nor the file's name
+says so, becomes the last of the page's sections, which every chunk of the page
+carries in its section path.
+
+A document's pages are read only when as many were drawn as were parsed.
+Otherwise, or when the worker has no LibreOffice for a deck or the model takes
+no images, the document stays as parsed, and its OCR metadata and `ocr` event
+say why; they also count the pages read, cached, failed and unusable, and the
+lines kept, corrected and left out.
+
+A server may not say that its model takes no images. Once it has refused three of
+a document's pictures or pages and read none, the rest are not sent.
 
 ## Document Cards
 

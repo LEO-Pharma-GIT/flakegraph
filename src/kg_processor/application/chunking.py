@@ -27,8 +27,9 @@ from kg_processor.domain.tables import ChartData, TableData, clean_cell
 
 _TOKEN_RE = re.compile(r"\S+")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
-# Blocks written into page text one row per line.
-_ROW_BLOCK_KINDS = frozenset({"table", "chart"})
+# Blocks written into page text one row per line; a page's reading is one sentence
+# per line, under a line that says it was read from a picture.
+_ROW_BLOCK_KINDS = frozenset({"table", "chart", "page_reading"})
 # A chunk ends at a row's end only if it keeps at least this share of its
 # token budget; a shorter one would leave a sliver before the next chunk.
 _MIN_SNAPPED_SHARE = 0.5

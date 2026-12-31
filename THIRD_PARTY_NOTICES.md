@@ -204,8 +204,8 @@ above, optionally MinerU, and optionally system packages:
 - `poppler-utils` is installed only when `KG_INSTALL_TESSERACT=true`; Debian's
   poppler packages include GPL/LGPL/MIT licensed components. Review this
   optional image variant before redistribution.
-- `libreoffice-core-nogui` and `libreoffice-impress-nogui` are installed only
-  when `KG_INSTALL_LIBREOFFICE=true`, to convert legacy `.ppt` decks to `.pptx`;
+- `libreoffice-core-nogui` and `libreoffice-impress-nogui` are installed unless
+  `KG_INSTALL_LIBREOFFICE=false`, to draw slides and convert legacy `.ppt` decks;
   LibreOffice is MPL-2.0, with components under other licences. Source:
   https://www.libreoffice.org/about-us/source-code/
 

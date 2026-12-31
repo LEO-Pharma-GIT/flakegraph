@@ -36,6 +36,8 @@ SOFFICE_ENV = "KG_SOFFICE"
 CONVERSION_TIMEOUT_SECONDS = 300
 MAX_LEGACY_SOURCE_BYTES = 200 * 1024 * 1024
 _KEPT_CONVERSIONS = 4
+# One LibreOffice at a time, whatever it converts, keeps a worker's memory where it was.
+_SOFFICE = threading.Lock()
 
 
 class LegacyOfficeUnavailableError(ValueError):
@@ -137,27 +139,28 @@ def run_soffice(command: str, source: Path, *, target: str, timeout: int) -> Pat
         "LANG": os.environ.get("LANG", "C.UTF-8"),
     }
     try:
-        completed = subprocess.run(
-            [
-                command,
-                "--headless",
-                "--norestore",
-                "--nologo",
-                "--nodefault",
-                "--nolockcheck",
-                f"-env:UserInstallation={profile.as_uri()}",
-                "--convert-to",
-                target,
-                "--outdir",
-                str(output),
-                str(source),
-            ],
-            capture_output=True,
-            timeout=timeout,
-            env=environment,
-            cwd=folder,
-            check=False,
-        )
+        with _SOFFICE:
+            completed = subprocess.run(
+                [
+                    command,
+                    "--headless",
+                    "--norestore",
+                    "--nologo",
+                    "--nodefault",
+                    "--nolockcheck",
+                    f"-env:UserInstallation={profile.as_uri()}",
+                    "--convert-to",
+                    target,
+                    "--outdir",
+                    str(output),
+                    str(source),
+                ],
+                capture_output=True,
+                timeout=timeout,
+                env=environment,
+                cwd=folder,
+                check=False,
+            )
     except subprocess.TimeoutExpired as error:
         raise ValueError(
             f"LibreOffice did not convert the {source.stem} within {timeout} s"
