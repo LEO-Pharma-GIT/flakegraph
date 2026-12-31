@@ -9,6 +9,7 @@ let inFlight = 0;
 let mostInFlight = 0;
 const flaky = new Set<string>();
 /** What the call choosing the documents the answer rests on replies; null when it fails. */
+let many: Array<Record<string, unknown>> | null = null;
 let chosen: number[] | null = [];
 
 const reply = (text: string, finish: "stop" | "length" = "stop") => ({
@@ -57,6 +58,9 @@ function awkwardReading(prompt: string) {
       }),
     );
   }
+  if (many && prompt.includes("Plot report") && prompt.includes("Plot 1 gave") && !prompt.includes("One document was read in parts")) {
+    return reply(JSON.stringify({ facts: many, answer: "", premise_issues: [], relevant: true }));
+  }
   if (prompt.includes("Mixed report")) {
     // One quote with a typo mended and a line joined, one that is not the document's.
     return reply(
@@ -66,6 +70,23 @@ function awkwardReading(prompt: string) {
           fact("The caller was asked to ring back.", "caller asked to ring back"),
         ],
         answer: "Uptake rose in the north.",
+        premise_issues: [],
+        relevant: true,
+      }),
+    );
+  }
+  if (prompt.includes("Terse report")) {
+    // A stray label where the summary should be.
+    return reply(
+      JSON.stringify({ facts: [fact("Uptake rose in the north.", "Uptake rose in the north."), fact("It fell in the south.", "It fell in the south.")], answer: "## Facts", premise_issues: [], relevant: true }),
+    );
+  }
+  if (prompt.includes("Slipping report")) {
+    // One sentence and one fact slip into another language; the name in it is the document's.
+    return reply(
+      JSON.stringify({
+        facts: [fact("Uptake of 北方 seed rose.", "Uptake of 北方 seed rose."), fact("It fell in the 南方.", "It fell in the south.")],
+        answer: "Uptake of 北方 seed rose. It fell in the 南方.",
         premise_issues: [],
         relevant: true,
       }),
@@ -101,6 +122,10 @@ function scriptedModel(): AskModel {
       if (prompt.includes("Documents were read one by one")) {
         if (chosen === null) throw new Error("engine unavailable");
         return reply(JSON.stringify({ parts: [{ part: 1, documents: chosen }] }));
+      }
+      if (prompt.includes("One document was read in parts")) {
+        // The last fact listed is the one that answers.
+        return reply(JSON.stringify({ facts: [Math.max(...[...prompt.matchAll(/\\n\[(\d+)\]/g)].map((found) => Number(found[1])))] }));
       }
       if (prompt.includes("Broken report")) {
         throw new Error("engine unavailable");
@@ -170,7 +195,7 @@ vi.mock("./model", async (importOriginal) => {
 });
 
 process.env.FLAKEGRAPH_ASK_READ_SLOTS = "3";
-const { PER_DOCUMENT_ATTEMPTS, documentContext, fairShares, mergeFindings, passagesShown, quoteStated, readEachDocument, renderFindings, renderStudies, sectionSources, studyFindings, studyFindingsFromOutput, withoutGaps } =
+const { PER_DOCUMENT_ATTEMPTS, documentContext, fairShares, firstFacts, mergeFindings, passagesShown, quoteStated, readEachDocument, renderFindings, renderStudies, sectionSources, statedWords, studyFindings, studyFindingsFromOutput, withoutGaps, withoutGuessedForms } =
   await import("./per-document");
 
 const source = (id: string, name: string, text: string, group: string | null = null) => ({
@@ -217,7 +242,7 @@ describe("readEachDocument with further sections", () => {
     const more = { doc_s: 0, doc_t: 0 };
     const further = (id: "doc_s" | "doc_t") => async () => {
       more[id] += 1;
-      return [[{ page: 40, sectionPath: ["Annex"], text: "With irrigation the orchard also needed less fertiliser." }]];
+      return [[{ page: 40, sectionPath: ["Annex"], text: "With irrigation the yield rose 12% on the slopes too." }]];
     };
     const before = prompts.length;
     const [bearing, silent] = await readEachDocument("What did irrigation change?", [
@@ -251,6 +276,52 @@ describe("readEachDocument with further sections", () => {
     const unchosen = await readEachDocument("What did irrigation change?", sources);
     expect(read).toEqual([]);
     expect(unchosen.some((finding) => finding.side)).toBe(false);
+  });
+});
+
+describe("a document the question rests on", () => {
+  const recorder = (name: string, asked: Record<string, boolean>, sections = 1) => ({
+    ...source(`doc_${name}`, `Report ${name}`, "With irrigation the yield rose 12%."),
+    moreSections: async (whole: boolean) => {
+      asked[name] = whole;
+      return Array.from({ length: sections }, (_, at) => [{ page: 9 + at, sectionPath: ["Later"], text: "With irrigation the yield rose 12%." }]);
+    },
+  });
+
+  it("is read whole when there are few of them, or when the question points at it", async () => {
+    const few: Record<string, boolean> = {};
+    await readEachDocument("What did irrigation change?", [recorder("north", few), recorder("south", few)]);
+    expect(few).toEqual({ north: true, south: true });
+
+    const many: Record<string, boolean> = {};
+    chosen = [1, 2, 3, 4];
+    await readEachDocument("What did irrigation change?", ["north", "south", "east", "west"].map((name) => recorder(name, many)), {
+      named: new Set(["doc_east"]),
+    });
+    chosen = null;
+    expect(many).toEqual({ north: false, south: false, east: true, west: false });
+  });
+
+  it("is read in more parts than one read by its best passages alone", async () => {
+    const [finding] = await readEachDocument("What did irrigation change?", [recorder("north", {}, 20)]);
+    expect(finding?.sections).toEqual({ read: 12, failed: 0 });
+  });
+
+  it("puts the facts that answer the question first, and sums itself up by them", async () => {
+    const facts = Array.from({ length: 8 }, (_, at) => ({ statement: `Plot ${at + 1} gave ${at + 20} sacks.`, quote: `Plot ${at + 1} gave ${at + 20} sacks.`, page: 4, aspect: 0, kind: "result" }));
+    many = facts;
+    const [finding] = await readEachDocument("What did irrigation change?", [
+      {
+        ...source("doc_plots", "Plot report", facts.map((fact) => fact.quote).join(" ")),
+        moreSections: async () => [[{ page: 5, sectionPath: [], text: "With irrigation the yield rose 12%." }]],
+      },
+    ]);
+    many = null;
+    const answering = "Yield rose 12% with irrigation.";
+    expect(finding?.facts.length).toBeGreaterThan(6);
+    expect(finding?.answer.startsWith(finding!.facts[0]!.statement)).toBe(true);
+    expect(finding?.answer).not.toContain("Plot 1 gave");
+    expect(finding?.facts.map((fact) => fact.statement)).toContain(answering);
   });
 });
 
@@ -371,7 +442,7 @@ describe("renderFindings", () => {
     expect(text.split("\n")[0]).toContain("Read 3 documents one by one: 1 bear on the question, 1 do not, 1 could not be read.");
     expect(text.split("\n")[0]).toContain("Each one's findings are added after your answer, study by study");
     expect(text).toContain("Open with what they show.");
-    expect(text).toContain("## Orchard trial (doc_a)\nOrchard trial says yes.\n- [p2] A fact. - \"the exact words\"");
+    expect(text).toContain("## Orchard trial (doc_a)\n- [p2] A fact. - \"the exact words\"");
     // A document that says nothing on the question does not settle its assumptions while others bear on it.
     expect(text).not.toContain("Problems with");
     expect(text).toContain("Say nothing on it: Soil survey");
@@ -429,6 +500,14 @@ describe("studyFindings and renderStudies", () => {
     expect(renderStudies([])).toBe("");
   });
 
+  it("names the documents that have nothing to add after those that do", () => {
+    const study = (documentName: string, answer: string) => ({ documentId: documentName, documentName, group: null, answer, pages: [2] });
+    expect(renderStudies([study("Survey", "Yield rose 12%."), study("Plan", ""), study("Memo", "")])).toBe(
+      "## Study by study\n\n### Survey\nYield rose 12%. (p. 2)\n\nAlso read, with nothing to add: Plan; Memo.",
+    );
+    expect(renderStudies([study("Plan", "")])).toBe("Documents read: Plan.");
+  });
+
   it("reads study findings only from a tool output that carries them", () => {
     expect(studyFindingsFromOutput({ text: "x" })).toEqual([]);
     expect(studyFindingsFromOutput({ studies: [{ documentId: "d", documentName: "D", answer: "A", pages: [], group: null }, { bad: 1 }] })).toHaveLength(1);
@@ -464,7 +543,8 @@ describe("the reader's numbers", () => {
       source("doc_n", "Numbers report", "With irrigation the yield rose 12%."),
     ]);
     // 37 is in neither the passage nor the card: the sentence and the fact holding it go.
-    expect(finding?.answer).toBe("Irrigated plots yielded 12% more.");
+    // What is left is said by its facts, not by the summary written beside them.
+    expect(finding?.answer).toBe("Yield rose 12% with irrigation.");
     expect(finding?.facts.map((fact) => fact.statement)).toEqual(["Yield rose 12% with irrigation."]);
     expect(finding?.unverified).toBe(2);
   });
@@ -494,9 +574,22 @@ describe("the reader's quotes", () => {
     expect(finding?.unverified).toBe(1);
   });
 
+  it("sums up the first facts where the reader wrote no summary", async () => {
+    const [finding] = await readEachDocument("What did uptake do?", [source("doc_t", "Terse report", "Uptake rose in the north. It fell in the south.")]);
+    expect(finding?.answer).toBe("Uptake rose in the north. It fell in the south.");
+  });
+
+  it("drops what slips into a script the document does not use", async () => {
+    const [finding] = await readEachDocument("What did uptake do?", [source("doc_s", "Slipping report", "Uptake of 北方 seed rose. It fell in the south.")]);
+    expect(finding?.answer).toBe("Uptake of 北方 seed rose.");
+    expect(finding?.facts.map((item) => item.statement)).toEqual(["Uptake of 北方 seed rose."]);
+  });
+
   it("compares a quote by its words, in any script", () => {
-    const words = new Set(["yield", "rose", "in", "the", "north", "增", "产", "率"]);
+    const words = statedWords("Yield rose in the north. 增产率");
     expect(quoteStated("Yield ROSE in the south", words)).toBe(true);
+    // The document's words in another order are not its words.
+    expect(quoteStated("The north rose in yield", words)).toBe(false);
     expect(quoteStated("caller asked to ring back", words)).toBe(false);
     expect(quoteStated("增产率", words)).toBe(true);
     expect(quoteStated("北方降雨", words)).toBe(false);
@@ -641,8 +734,8 @@ describe("reading a long document in sections", () => {
     const fact = (statement: string) => ({ statement, quote: statement, page: 1, aspect: 0, kind: "result" as const });
     const base = { documentId: "doc_manual", documentName: "harbour-manual.pdf" };
     const merged = mergeFindings([
-      { ...base, relevant: true, answer: "Sales rose.", facts: [fact("Sales rose 12%.")], premiseIssues: [] },
-      { ...base, relevant: false, answer: "", facts: [] },
+      { ...base, relevant: true, answer: "Sales rose.", facts: [fact("Sales rose 12%.")], premiseIssues: [], pagesShown: [2, 9] },
+      { ...base, relevant: false, answer: "", facts: [], pagesShown: [2, 4] },
       { ...base, relevant: true, answer: "Traffic doubled.", facts: [fact("Sales rose 12%."), fact("Traffic doubled.")] },
       { ...base, relevant: false, answer: "", facts: [], failure: "timed out" },
     ]);
@@ -653,10 +746,11 @@ describe("reading a long document in sections", () => {
       { ...base, relevant: true, answer: "", facts: [fact("Traffic doubled.")] },
     ]);
     expect(inTurn.facts.map((item) => item.statement)).toEqual(["Sales rose.", "Traffic doubled.", "Costs fell."]);
-    expect(merged.answer).toBe("Sales rose.");
+    expect(merged.answer).toBe("Sales rose 12%. Traffic doubled.");
     expect(merged.silentWithFacts).toBeUndefined();
     expect(merged.failure).toBeUndefined();
     expect(merged.sections).toEqual({ read: 4, failed: 1 });
+    expect(merged.pagesShown).toEqual([2, 4, 9]);
     const allFailed = mergeFindings([
       { ...base, relevant: false, answer: "", facts: [], failure: "timed out" },
       { ...base, relevant: false, answer: "", facts: [], failure: "timed out" },
@@ -665,7 +759,32 @@ describe("reading a long document in sections", () => {
   });
 });
 
+describe("what a finding is summed up by", () => {
+  it("gives the first facts as sentences, without one that repeats a page's numbers", () => {
+    const fact = (statement: string, page = 1) => ({ statement, page });
+    expect(firstFacts([fact("Sales rose 12% in 2025"), fact("In 2025, sales were up 12%."), fact("Sales rose 12% in 2025", 4), fact("Costs fell.")])).toBe(
+      "Sales rose 12% in 2025. Sales rose 12% in 2025. Costs fell.",
+    );
+    expect(firstFacts(Array.from({ length: 20 }, (_, index) => fact(`Finding ${index + 10} stands.`))).split(". ")).toHaveLength(6);
+  });
+
+  it("takes out a long form the document does not give", () => {
+    const text = "Local QRS planned. Field staff (FS) meet the LMA, the Local Market Authority.";
+    expect(withoutGuessedForms("The local QRS (Quick Response Scheme) is planned.", text)).toBe("The local QRS is planned.");
+    expect(withoutGuessedForms("A Quick Response Scheme (QRS) is planned.", text)).toBe("A QRS is planned.");
+    expect(withoutGuessedForms("Queues shorten as the Quick Response Scheme (QRS) starts.", text)).toBe("Queues shorten as the QRS starts.");
+    expect(withoutGuessedForms("The LMA (Local Market Authority) meets field staff (FS).", text)).toBe("The LMA (Local Market Authority) meets field staff (FS).");
+    expect(withoutGuessedForms("Sales in the UK (up on last year) rose.", text)).toBe("Sales in the UK (up on last year) rose.");
+  });
+});
+
 describe("what a reading is shown", () => {
+  it("leaves out the card's findings, which are a model's words", () => {
+    const text = documentContext({ documentId: "d", documentName: "Field notes", card: "Title: Field notes\nKey findings:\n- Yield rose 90%.", group: null, passages: [] });
+    expect(text).toContain("Title: Field notes");
+    expect(text).not.toContain("90%");
+  });
+
   it("counts only the passages its room holds whole, so the rest are still to be read", () => {
     const passage = (text: string) => ({ page: 1, sectionPath: [], text });
     const source = { documentId: "d", documentName: "Field notes", card: null, group: null, passages: ["a", "b", "c", "d"].map((letter) => passage(letter.repeat(500))) };
@@ -679,9 +798,9 @@ describe("packing a document's further passages into sections", () => {
   it("fills each section to a reading's size and stops at the document's limit", async () => {
     const { packSections } = await import("./tools");
     const passage = (text: string) => ({ page: 1, sectionPath: [], text });
-    expect(packSections([passage("a".repeat(600)), passage("b".repeat(600)), passage("c".repeat(600))], 1300).map((section) => section.length)).toEqual([2, 1]);
+    expect(packSections([passage("a".repeat(600)), passage("b".repeat(600)), passage("c".repeat(600))], undefined, 1300).map((section) => section.length)).toEqual([2, 1]);
     const many = Array.from({ length: 40 }, () => passage("x".repeat(900)));
-    expect(packSections(many, 1000)).toHaveLength(5);
+    expect(packSections(many, undefined, 1000)).toHaveLength(5);
   });
 });
 

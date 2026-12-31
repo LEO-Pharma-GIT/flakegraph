@@ -35,7 +35,7 @@ const MAX_SAID_CHARACTERS = 300;
 // shown or available, that a document has, gives or reports none, that it
 // cannot be worked out.
 const ABSENCE =
-  /\b(?:not (?:stated|given|reported|available|provided|shown|included|covered|found|mentioned|listed|broken down|among|in (?:this|the) (?:graph|documents?|collection|passages?))|(?:does|do|did|could|can|is|are)(?:n't| not) (?:state|give|report|provide|show|include|cover|contain|mention|list|exist|hold|break|available|stated)|(?:gives|has|have|had|holds|contains|reports|includes|shows|states) no|no (?:data|figures?|values?|percentages?|numbers?|information|mention|evidence|breakdown|separate)|cannot be (?:calculated|computed|determined|answered|reported|given|confirmed))\b/i;
+  /\b(?:not (?:stated|given|reported|available|provided|shown|included|covered|found|mentioned|listed|broken down|among|in (?:this|the) (?:graph|documents?|collection|passages?))|(?:does|do|did|could|can|is|are)(?:n't| not) (?:state|give|report|provide|show|include|cover|contain|mention|list|exist|hold|break|available|stated)|(?:gives|has|have|had|holds|contains|reports|includes|shows|states) no|(?:no|none of the) (?:[\w-]+ )?(?:documents?|reports?|decks?|sources?|passages?|slides?|pages?)(?: [\w-]+)? (?:states?|gives?|reports?|provides?|shows?|includes?|mentions?|lists?|names?|says?)|no (?:data|figures?|values?|percentages?|numbers?|information|mention|evidence|breakdown|separate)|cannot be (?:calculated|computed|determined|answered|reported|given|confirmed))\b/i;
 // What an answer says when it rejects the question's premise.
 const PREMISE = /\b(?:premise|assumption)s?\b[^.]{0,80}\b(?:not|wrong|false|incorrect)\b|\b(?:does|do|did)(?:n't| not) exist\b|\bno such\b/i;
 
@@ -242,6 +242,29 @@ export function unreadMatches(dataset: GraphDataset, question: QuestionFacets, s
     .filter((match) => match.facets === best?.facets && match.words === best.words)
     .slice(0, MAX_FOLLOW_UP_DOCUMENTS)
     .map((match) => ({ documentId: match.id, adds: match.adds }));
+}
+
+/** The most statements of absence one answer is searched again for. */
+const MAX_ABSENCES = 6;
+
+/**
+ * What an answer says is missing, each as words to search for: its sentences
+ * of absence without the words that deny, so that a passage stating the very
+ * thing is close to them. A sentence that says little besides is passed over.
+ */
+export function absencesIn(answer: string): { said: string; query: string }[] {
+  const found: { said: string; query: string }[] = [];
+  for (const sentence of sentences(answer)) {
+    const plain = sentence.replace(/[*_`#]+/g, "").replace(/^[-\s]+/, "");
+    const at = plain.search(ABSENCE);
+    if (at < 0) continue;
+    // Of a long sentence, the stretch that says what is missing: some words before the denial, and what follows it.
+    const from = plain.length > MAX_SAID_CHARACTERS && at > MAX_SAID_CHARACTERS / 2 ? plain.indexOf(" ", at - MAX_SAID_CHARACTERS / 2) + 1 : 0;
+    const said = clip(plain.slice(from));
+    const query = said.replace(ABSENCE, " ").replace(/\s+/g, " ").trim();
+    if (terms(query).length >= 3 && !found.some((one) => one.query === query)) found.push({ said, query });
+  }
+  return found.slice(0, MAX_ABSENCES);
 }
 
 /** The answer's sentences, split where a sentence, list item or line ends. */

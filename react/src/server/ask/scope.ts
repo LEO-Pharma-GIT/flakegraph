@@ -44,6 +44,17 @@ export function scopeDataset(dataset: GraphDataset, scope?: AskScope): GraphData
   return copy;
 }
 
+/**
+ * The chunks a perspective's words or communities leave, by id, to narrow a
+ * search in the graph as loaded; undefined when only documents, or nothing,
+ * limit it.
+ */
+export function scopedChunkIds(dataset: GraphDataset, scope?: AskScope): Set<string> | undefined {
+  return scope?.search || scope?.communityIds?.length
+    ? new Set(scopeDataset(dataset, scope).chunks.map((chunk) => String(chunk.id ?? chunk.chunk_id ?? "")))
+    : undefined;
+}
+
 function scopeAnew(dataset: GraphDataset, scope?: AskScope): GraphDataset {
   let next = dataset;
   if (scope?.documentIds !== undefined) {

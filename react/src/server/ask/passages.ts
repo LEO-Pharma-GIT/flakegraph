@@ -165,6 +165,15 @@ export function documentPassageCount(dataset: GraphDataset, documentId: string):
   return aliases.reduce((sum, id) => sum + (id === documentId ? 0 : (index.chunksOf!.get(id) ?? 0)), 0);
 }
 
+/** Every passage of a document that a search may return, in reading order. */
+export function documentPassages(dataset: GraphDataset, documentId: string, chunkIds?: ReadonlySet<string>): PassageHit[] {
+  const index = passageIndex(dataset);
+  const allow = admission(dataset, index, { documentIds: [documentId], ...(chunkIds ? { chunkIds } : {}) });
+  const order = (position: number) => asNumber(dataset.chunks[position]!.chunk_index, position);
+  const positions = index.chunkIds.flatMap((_, position) => (!allow || allow(position) ? [position] : [])).sort((left, right) => order(left) - order(right));
+  return buildPassages(dataset, index, positions, () => "bm25", false);
+}
+
 /**
  * Search a graph's source passages: BM25 over every chunk, fused by
  * reciprocal rank with dense retrieval when the graph and the configured
