@@ -38,6 +38,7 @@ from defusedxml import ElementTree
 from pypdf import PdfReader
 from pypdf.errors import LimitReachedError
 
+from kg_processor.adapters.ocr.chart_labels import Label, PlacedChart, Swatch, name_chart
 from kg_processor.adapters.ocr.data_files import DATA_FILE_SUFFIXES, read_data_file
 from kg_processor.adapters.ocr.legacy_office import LEGACY_PRESENTATION_SUFFIX, converted_pptx
 from kg_processor.adapters.ocr.office_charts import (
@@ -45,6 +46,8 @@ from kg_processor.adapters.ocr.office_charts import (
     PlotArea,
     read_chart,
     read_plot_area,
+    read_series_colours,
+    shape_colours,
 )
 from kg_processor.adapters.ocr.office_images import (
     content_type_for_member,
@@ -638,6 +641,8 @@ class _Segment:
     metadata: dict[str, Any] = field(default_factory=dict)
     # Where a chart draws its plot in its frame, when its layout says.
     plot: PlotArea | None = None
+    # The colour a chart draws each series in, and whether as a line.
+    colours: list[tuple[tuple[str, ...], bool]] = field(default_factory=list)
 
 
 # Segments that sit on the page as blocks of their own, set off by blank lines.
@@ -827,6 +832,10 @@ class _DocumentParts:
         return {key: value for key, value in counts.items() if value}
 
 
+# A chart's data, where it is plotted, and each series' colour.
+_ReadChart = tuple[ChartData, PlotArea | None, list[tuple[tuple[str, ...], bool]]]
+
+
 class _OfficePackage:
     """Bounded access to the parts of one open Office package.
 
@@ -940,8 +949,8 @@ class _OfficePackage:
             return "", ""
         return _attribute_by_local_name(body, "name") or "", root.get("type") or ""
 
-    def chart(self, member: str | None) -> tuple[ChartData, PlotArea | None] | None:
-        """Read one chart part and where it plots, counting it as read or unreadable."""
+    def chart(self, member: str | None) -> _ReadChart | None:
+        """Read one chart part, where and in what colours it plots, and count it."""
 
         if member is None:
             self.parts.charts_unreadable += 1
@@ -950,6 +959,7 @@ class _OfficePackage:
             payload = self.read_xml_bytes(member)
             chart = read_chart(payload)
             plot = read_plot_area(payload)
+            colours = read_series_colours(payload)
         except _OfficeBudgetError:
             raise
         except EmptyChartError:
@@ -960,7 +970,7 @@ class _OfficePackage:
             self.parts.charts_unreadable += 1
             return None
         self.parts.charts += 1
-        return chart, plot
+        return chart, plot, colours
 
     def picture(
         self,
@@ -1166,6 +1176,8 @@ _MAX_STACKED_ITEMS = 2_000
 # its own ("62%") rather than in a name ("V2x").
 _MAX_CHART_LABEL_CHARACTERS = 40
 _NUMBER_RE = re.compile(r"(?<![\w.,])\d")
+# The shapes a legend shows a line by; bars have a square.
+_LINE_MARKS = frozenset({"ellipse", "line", "straightConnector1"})
 # Marks a slide sets beside a value to say it rose or fell significantly.
 _CHANGE_MARKS = frozenset("▲▼△▽↑↓")
 # A mark laid on a chart's bar: the letters of the groups the bar differs from
@@ -1247,6 +1259,9 @@ class _Item:
     # than words alone: on a calendar it is then a mark or a bar.
     drawn: bool = False
     geometry: str = ""
+    # What a shape without words is filled or outlined with, such as the
+    # squares of a legend.
+    colours: tuple[str, ...] = ()
     parts: list[_Item] = field(default_factory=list)
 
 
@@ -1277,6 +1292,7 @@ def _pptx_slide_segments(
     context = _SlideContext(package, member, page_number, _layout_placeholders(package, member))
     tree = next((node for node in root.iter() if _local_name(node.tag) == "spTree"), None)
     items = _shape_items(tree, _Transform(), context, depth=0) if tree is not None else []
+    named = _name_charts(items)
     segments: list[_Segment] = []
     title = " ".join(line for line in context.title if line)
     if title:
@@ -1285,7 +1301,7 @@ def _pptx_slide_segments(
         # Often a draft or a backup the slides shown have replaced.
         segments.append(_Segment("lines", "(Hidden slide: in the file but not shown.)"))
     for item in _reading_order(items):
-        segments.extend(item.segments)
+        segments.extend(segment for segment in item.segments if id(segment) not in named)
     for segment in segments:
         if segment.kind == "table" and segment.table is not None:
             _tidy_slide_table(segment.table)
@@ -1294,6 +1310,43 @@ def _pptx_slide_segments(
         package.parts.notes_pages += 1
         segments.append(_Segment("notes", "\n".join([_NOTES_HEADING, *notes])))
     return segments
+
+
+def _name_charts(items: list[_Item]) -> set[int]:
+    """Name what the slide's charts leave unnamed from the labels around them.
+
+    Returns the ids of the segments that are now a chart's categories, which
+    are not read a second time as text.
+    """
+
+    shapes = _single_shapes(items)
+    charts = [
+        (segment, shape.box)
+        for shape in shapes
+        if shape.box is not None and (segment := _plot_segment(shape)) is not None
+    ]
+    if not charts:
+        return set()
+    segments: dict[int, _Segment] = {}
+    labels: list[Label] = []
+    swatches: list[Swatch] = []
+    for shape in shapes:
+        if shape.box is None:
+            continue
+        if len(shape.segments) == 1 and shape.segments[0].kind == "lines":
+            label = Label(shape.box, " ".join(shape.segments[0].text.split()))
+            segments[id(label)] = shape.segments[0]
+            labels.append(label)
+        elif not shape.segments and shape.colours:
+            swatches.append(Swatch(shape.box, shape.colours, line=shape.geometry in _LINE_MARKS))
+    named: set[int] = set()
+    for segment, box in charts:
+        if segment.chart is not None:
+            chart = PlacedChart(segment.chart, box, segment.plot, segment.colours)
+            others = [other for held, other in charts if held is not segment]
+            taken = name_chart(chart, labels, swatches, others)
+            named.update(id(segments[id(label)]) for label in taken)
+    return named
 
 
 def _divider(
@@ -1935,6 +1988,7 @@ def _text_shape_item(node: Element, transform: _Transform, context: _SlideContex
         arrow="" if lines else _arrow(node),
         drawn=_is_drawn(node, lines),
         geometry=_geometry(node),
+        colours=() if lines else shape_colours(_child_by_local_name(node, "spPr")),
     )
 
 
@@ -2079,7 +2133,10 @@ def _graphic_data_segments(
         if name == "chart" and uri.endswith("/chart"):
             relationship_id = _office_document_relationship_id(child)
             read = package.chart(package.target(member, relationship_id, "chart"))
-            return [_Segment("chart", chart=read[0], plot=read[1])] if read is not None else []
+            if read is None:
+                return []
+            chart, plot, colours = read
+            return [_Segment("chart", chart=chart, plot=plot, colours=colours)]
         if name == "relIds" and uri.endswith("/diagram"):
             lines = _smartart_lines(package, member, child)
             return [_Segment("lines", "\n".join(lines))] if lines else []

@@ -1160,3 +1160,49 @@ def test_a_decks_named_sections_are_read_from_its_presentation_part(tmp_path: Pa
 
     assert [page.sections for page in parse(path).pages] == [[], [], []]
     assert [page.sections for page in parse(named).pages] == [["Soil"], ["Soil"], ["Plan"]]
+
+
+def test_text_boxes_around_a_chart_name_its_months_and_series(tmp_path: Path) -> None:
+    def series(colour: str, *values: int) -> str:
+        points = "".join(f'<c:pt idx="{at}"><c:v>{v}</c:v></c:pt>' for at, v in enumerate(values))
+        return (
+            f'<c:ser><c:spPr><a:solidFill><a:srgbClr val="{colour}"/></a:solidFill></c:spPr>'
+            f'<c:val><c:numRef><c:numCache><c:ptCount val="2"/>{points}</c:numCache></c:numRef>'
+            "</c:val></c:ser>"
+        )
+
+    chart = (
+        f'<c:chartSpace xmlns:c="{C}" xmlns:a="{A}"><c:chart><c:plotArea><c:layout>'
+        '<c:manualLayout><c:layoutTarget val="inner"/><c:xMode val="edge"/><c:yMode val="edge"/>'
+        '<c:x val="0"/><c:y val="0"/><c:w val="1"/><c:h val="0.9"/></c:manualLayout></c:layout>'
+        f'<c:barChart><c:barDir val="col"/>{series("1F4E79", 40, 55)}{series("70AD47", 7, 9)}'
+        "</c:barChart></c:plotArea></c:chart></c:chartSpace>"
+    )
+    square = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="9" name="q"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm>'
+        '<a:off x="2100000" y="{y}"/><a:ext cx="100000" cy="100000"/></a:xfrm>'
+        '<a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="{colour}"/></a:solidFill>'
+        "</p:spPr></p:sp>"
+    )
+    slide = (
+        chart_frame("rId1", 0, 0, 2000000, 1000000)
+        + boxed(sp(para("May 31"), x=400000, y=920000), 200000, 100000)
+        + boxed(sp(para("Jun 31"), x=1400000, y=920000), 200000, 100000)
+        + square.format(y=100000, colour="70AD47")
+        + boxed(sp(para("Plums"), x=2250000, y=100000), 400000, 100000)
+        + square.format(y=300000, colour="1F4E79")
+        + boxed(sp(para("Pears"), x=2250000, y=300000), 400000, 100000)
+    )
+    path = tmp_path / "months.pptx"
+    write_pptx(
+        path,
+        [(slide, [("rId1", "chart", "../charts/chart1.xml")])],
+        {"ppt/charts/chart1.xml": chart},
+    )
+
+    page = parse(path).pages[0]
+
+    assert "| Category | Pears | Plums |" in page.markdown
+    assert "| May 31 | 40 | 7 |\n| Jun 31 | 55 | 9 |" in page.markdown
+    assert page.markdown.count("May 31") == 1
+    assert_exact_offsets(page)

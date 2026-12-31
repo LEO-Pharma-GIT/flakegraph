@@ -762,7 +762,13 @@ of letters, arrows or asterisks laid on a bar (significance letters) is written
 beside that category's value, and a short label just above the plot names a
 series that has no name of its own. A scatter or bubble chart shows its x values
 in their own number format, and when it colours points of one series apart, each
-point's colour, and the group a same-coloured legend series names. Chunking, extraction, evidence and search read that text as they read
+point's colour, and the group a same-coloured legend series names. A chart
+without names of its own takes them from the text boxes around it: categories
+from a row of labels under the plot, or a column left of lying bars, when each
+stands at one category's place; months an axis leaves out for room are filled
+in; the points of a scatter over an axis of months are named by month. Series
+are named by the legend's squares or dots in their colour, or by as many names
+at the ends of the lines. Labels that do not fit name nothing. Chunking, extraction, evidence and search read that text as they read
 any other; the blocks are stored with the graph (`blocks`), so a table's rows
 stay queryable as data. A chunk boundary never falls inside a row, and a chunk
 that starts below a table's header carries the table's caption and column
@@ -826,7 +832,10 @@ English never mentions is not taken from a flag. What is kept is appended to the
 the page shows it (read from its picture):", and no chunk boundary cuts a
 sentence. What the page is about, when neither its text nor the file's name
 says so, becomes the last of the page's sections, which every chunk of the page
-carries in its section path.
+carries in its section path. In a document whose file marks no parts,
+such as a deck saved as a PDF, the reading also says which pages are dividers:
+the pages after one carry its title as a section, up to the next divider or to
+where the pages before it go on, seen in a line of their template.
 
 A document's pages are read only when as many were drawn as were parsed.
 Otherwise, or when the worker has no LibreOffice for a deck or the model takes
