@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import ROUND_HALF_UP, Context, Decimal
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -33,6 +34,11 @@ _DECIMALS_RE = re.compile(r"0\.(0+)")
 _SIGNIFICANT_DIGITS = 6
 # Whole numbers below this print without a decimal point or exponent.
 _LARGEST_PLAIN_INTEGER = 1e15
+# Office keeps 15 significant digits of a number. Read at that width, a float
+# is the decimal that was typed (0.575, not 0.57499...), so a half is a half.
+_OFFICE_DIGITS = 15
+# Wide enough for the largest float with its decimals written out.
+_WIDE = Context(prec=400)
 
 
 class TableData(BaseModel):
@@ -189,8 +195,9 @@ def format_value(value: float | None, number_format: str | None) -> str:
     """Write a plotted number the way its format displays it.
 
     Percent formats store fractions (0.25 shows as 25%); a format with fixed
-    decimals keeps them. Without a format a number keeps a few significant
-    digits, and a whole number shows no decimals.
+    decimals keeps them, a half rounding away from zero as Office shows it
+    (0.125 is 13%, where Python would write 12%). Without a format a number
+    keeps a few significant digits, and a whole number shows no decimals.
     """
 
     if value is None or (isinstance(value, float) and not math.isfinite(value)):
@@ -199,13 +206,14 @@ def format_value(value: float | None, number_format: str | None) -> str:
     if fmt.lower() == "general":
         fmt = ""
     percent = bool(_PERCENT_FORMAT_RE.search(fmt))
-    shown = value * 100 if percent else value
     decimals_match = _DECIMALS_RE.search(fmt)
     if decimals_match is None and not ("0" in fmt or "#" in fmt):
-        text = _plain_number(shown)
+        text = _plain_number(value * 100 if percent else value)
     else:
         decimals = len(decimals_match.group(1)) if decimals_match is not None else 0
         grouping = "," if "," in fmt else ""
+        exact = Decimal(f"{value:.{_OFFICE_DIGITS}g}").scaleb(2 if percent else 0, _WIDE)
+        shown = exact.quantize(Decimal(1).scaleb(-decimals), ROUND_HALF_UP, _WIDE)
         text = f"{shown:{grouping}.{decimals}f}"
     return f"{text}%" if percent else text
 
