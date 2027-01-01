@@ -13,7 +13,7 @@ from kg_processor.adapters.ocr.office_charts import (
     read_plot_area,
     read_series_colours,
 )
-from kg_processor.domain.tables import render_chart
+from kg_processor.domain.tables import format_value, render_chart
 
 C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -182,6 +182,28 @@ def test_a_scatter_chart_plots_y_against_numeric_x() -> None:
     assert chart.category_axis_title == "Dose"
     assert chart.value_axis_title == "Response"
     assert "| Trial | 4 | 35 |" in render_chart(chart)
+
+
+@pytest.mark.parametrize(
+    ("value", "number_format", "shown"),
+    [
+        (0.125, "0%", "13%"),  # Python would write 12%
+        (0.575, "0%", "58%"),  # 57.49999999999999 once multiplied as a float
+        (-0.125, "0%", "-13%"),
+        (0.1249, "0%", "12%"),
+        (0.0125, "0.0%", "1.3%"),
+        (0.5, "0", "1"),
+        (2.5, "0", "3"),
+        (1.005, "0.00", "1.01"),
+        (1234567.5, "#,##0", "1,234,568"),
+        (0.125, "0.0%", "12.5%"),
+        (1e300, "0", f"1{'0' * 300}"),
+    ],
+)
+def test_a_half_rounds_away_from_zero_as_office_shows_it(
+    value: float, number_format: str, shown: str
+) -> None:
+    assert format_value(value, number_format) == shown
 
 
 def test_a_scatter_shows_its_x_values_in_their_own_format() -> None:
